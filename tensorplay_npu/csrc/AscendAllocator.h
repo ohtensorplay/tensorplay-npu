@@ -83,5 +83,10 @@ void reset_accumulated_memory_stats(int index);
 // Return every cached, unused segment to the driver.
 void empty_cache();
 
+// Record that the allocation based at ``base`` is used by the stream the
+// calling thread submits to on ``index``.  The block is then reused only
+// after that stream's work has drained.
+void record_stream(int index, void* base);
+
 } // namespace npu
 } // namespace tensorplay

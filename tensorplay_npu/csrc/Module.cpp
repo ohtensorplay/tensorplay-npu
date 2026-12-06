@@ -4,6 +4,7 @@
 
 #include "AscendAllocator.h"
 #include "AscendOpApi.h"
+#include "AscendPinnedAllocator.h"
 #include "AscendRuntime.h"
 #include "CpuFallback.h"
 
@@ -47,6 +48,14 @@ int tp_npu_load_custom_ops(const char* paths) {
 }
 
 void tp_npu_empty_cache() { npu::empty_cache(); }
+
+// Record that the allocation based at ``base`` is used by the current stream
+// of ``index``, so the allocator defers reuse until that stream drains.
+void tp_npu_record_stream(void* base, int index) { npu::record_stream(index, base); }
+
+void tp_npu_empty_pinned_cache() { npu::empty_pinned_cache(); }
+
+int tp_npu_is_pinned_ptr(const void* data) { return npu::is_pinned_ptr(data) ? 1 : 0; }
 
 // Raw handle of the stream the calling thread issues its work on, for a
 // kernel launcher that takes the stream as an opaque pointer.  Zero means the

@@ -21,6 +21,7 @@ __all__ = [
     "device",
     "device_count",
     "empty_cache",
+    "empty_pinned_cache",
     "get_allocator_backend",
     "get_device_name",
     "is_available",
@@ -32,6 +33,7 @@ __all__ = [
     "memory_reserved",
     "memory_stats",
     "memory_stats_as_nested_dict",
+    "record_stream",
     "reset_accumulated_memory_stats",
     "reset_peak_memory_stats",
     "set_device",
@@ -218,6 +220,22 @@ def set_stream(stream) -> None:
     """Make ``stream`` the one the calling thread submits its work to."""
     value = _as_stream(stream)
     _library().tp_npu_set_current_stream(value.device_index, value.npu_stream)
+
+
+def record_stream(tensor, stream=None) -> None:
+    """Mark a tensor's storage as used by ``stream``.
+
+    The allocator keeps one free list per stream, so a block freed on one
+    stream is not reused by work on another until that work drains.  A tensor
+    handed to a second stream must be recorded on it first.  ``stream``
+    defaults to the calling thread's current stream.
+    """
+    device = tensor.device
+    if device.type != "npu":
+        raise TypeError(f"record_stream() expects an npu tensor, got {device.type}")
+    value = current_stream(device) if stream is None else _as_stream(stream)
+    base = int(tensor.data_ptr()) - int(tensor.storage_offset()) * int(tensor.element_size())
+    _library().tp_npu_record_stream(ctypes.c_void_p(base), value.device_index)
 
 
 @contextlib.contextmanager
@@ -408,6 +426,11 @@ def get_allocator_backend() -> str:
 def empty_cache() -> None:
     """Return cached, unused device memory to the driver."""
     _library().tp_npu_empty_cache()
+
+
+def empty_pinned_cache() -> None:
+    """Return cached, unused pinned host memory to the runtime."""
+    _library().tp_npu_empty_pinned_cache()
 
 
 def mem_get_info(device=None) -> tuple[int, int]:

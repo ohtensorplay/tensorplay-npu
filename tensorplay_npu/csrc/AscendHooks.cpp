@@ -4,6 +4,8 @@
 #include <cstring>
 #include <memory>
 
+#include "AscendAllocator.h"
+#include "AscendPinnedAllocator.h"
 #include "AscendRuntime.h"
 #include "PrivateUse1Hooks.h"
 
@@ -47,6 +49,18 @@ struct AscendHooks final : PrivateUse1HooksInterface {
 
     std::pair<size_t, size_t> memory_info(int64_t index) const override {
         return npu::memory_info(index < 0 ? npu::current_device() : static_cast<int>(index));
+    }
+
+    bool is_pinned_ptr(const void* data) const override { return npu::is_pinned_ptr(data); }
+
+    // Host memory that a transfer can use asynchronously.  Declared without
+    // ``override`` so the file also builds against a core whose hook
+    // interface predates these two methods.
+    Allocator* pinned_allocator() const { return npu::pinned_allocator(); }
+
+    void record_stream(int64_t index, void* data) const {
+        const int device = index < 0 ? npu::current_device() : static_cast<int>(index);
+        npu::record_stream(device, data);
     }
 };
 

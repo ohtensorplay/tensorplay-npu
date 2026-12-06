@@ -206,3 +206,87 @@ def test_caching_allocator_alloc_and_delete():
     tp.npu.caching_allocator_delete(pointer)
     # Deleting twice is a no-op.
     tp.npu.caching_allocator_delete(pointer)
+
+# -- pinned host memory ------------------------------------------------------
+
+def _pin_or_skip(tensor):
+    try:
+        return tensor.pin_memory()
+    except RuntimeError as error:
+        pytest.skip(f"the installed core predates the pinned host allocator: {error}")
+
+
+def test_pin_memory_is_reported_and_preserves_values():
+    host = tp.arange(8, dtype=tp.float32)
+    assert host.is_pinned() is False
+    pinned = _pin_or_skip(host)
+    assert pinned.is_pinned() is True
+    assert pinned.device.type == "cpu"
+    assert pinned.tolist() == host.tolist()
+
+
+def test_pinned_blocks_are_reused():
+    nbytes = (1 << 20) + 4096
+    first = _pin_or_skip(tp.empty(nbytes, dtype=tp.uint8))
+    address = first.data_ptr()
+    del first
+    second = _pin_or_skip(tp.empty(nbytes, dtype=tp.uint8))
+    assert second.data_ptr() == address
+    del second
+    tp.npu.empty_pinned_cache()
+
+
+def test_a_pinned_source_transfers_with_non_blocking():
+    host = tp.arange(1024, dtype=tp.float32)
+    pinned = _pin_or_skip(host)
+    device = pinned.to("npu", non_blocking=True)
+    tp.npu.synchronize()
+    assert device.to("cpu").tolist() == host.tolist()
+
+
+def test_an_unpinned_source_still_transfers_correctly():
+    host = tp.arange(16, dtype=tp.float32)
+    assert host.is_pinned() is False
+    device = host.to("npu", non_blocking=True)
+    assert device.to("cpu").tolist() == host.tolist()
+
+
+# -- cross-stream recording --------------------------------------------------
+
+def test_record_stream_is_available_on_npu_tensors():
+    tensor = tp.empty(4, dtype=tp.float32, device="npu")
+    assert hasattr(tp.npu, "record_stream")
+    assert hasattr(tensor, "record_stream")
+    stream = tp.npu.current_stream()
+    tensor.record_stream(stream)
+    tensor.record_stream(stream)  # recording the same stream twice is a no-op
+
+
+def test_record_stream_defers_reuse_until_the_stream_drains():
+    tp.npu.empty_cache()
+    stream = tp.npu.Stream()
+    with tp.npu.stream(stream):
+        work = tp.arange(1 << 22, dtype=tp.float32, device="npu")
+        for _ in range(32):
+            work = work + 1
+
+    block = tp.empty(32 << 20, dtype=tp.uint8, device="npu")
+    reserved = tp.npu.memory_reserved()
+    tp.npu.record_stream(block, stream)
+    del block
+    busy = stream.query() is False
+    replacement = tp.empty(32 << 20, dtype=tp.uint8, device="npu")
+    if busy:
+        # The freed block is still read by the other stream, so the allocator
+        # had to reserve a second segment instead of handing it out again.
+        assert tp.npu.memory_reserved() > reserved
+    drained = tp.npu.memory_reserved()
+
+    stream.synchronize()
+    del replacement
+    another = tp.empty(32 << 20, dtype=tp.uint8, device="npu")
+    # Once the stream has drained, the recorded block is reusable, so the
+    # reserved total stays where it was.
+    assert tp.npu.memory_reserved() == drained
+    del another, work
+    tp.npu.synchronize()

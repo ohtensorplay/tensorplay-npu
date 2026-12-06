@@ -131,6 +131,29 @@ print(z.cpu().shape, float(loss.cpu()))
 
 ## 自定义算子（Ascend C）
 
+Python 声明层由 `tensorplay_npu.library` 提供：它包了 `tensorplay.library` 的
+`custom_op` / `register_kernel` / `register_fake` / `register_autograd` /
+`register_vmap` / `register_autocast`，并把 `"npu"`、`"privateuseone"`、
+`"PrivateUse1"` 统一成同一个设备槽。参考实现与 NPU 内核可以挂在同一个算子上，
+不需要改框架：
+
+```python
+import tensorplay as tp
+from tensorplay_npu import library
+
+@library.custom_op("acme::scaled_relu", mutates_args=())
+def scaled_relu(x: tp.Tensor, scale: float) -> tp.Tensor:
+    return (x * scale).relu()
+
+@library.register_kernel("acme::scaled_relu")   # 默认注册到 NPU 槽
+def _scaled_relu_npu(x, scale):
+    return (x * scale).relu()
+
+@library.register_fake("acme::scaled_relu")
+def _scaled_relu_meta(x, scale):
+    return x.new_empty(x.shape)
+```
+
 Ascend 没有 "fatbin + host 直接 launch" 这条路：算子要么作为 `aclnn` 入口被
 调用，要么由 `bisheng` 编成设备镜像后进入算子库。因此这里有两级入口。
 
@@ -272,9 +295,19 @@ tp.npu.default_stream().wait_event(ready)  # 只有之后提交的工作会等�
 在某个流为当前流时释放的块只再次服务于该流，因此复用排在使用过它的工作之后。
 `empty_cache` 把整段空闲内存归还驱动。
 
-本构建中的主机拷贝是同步的（固定主机内存分配器与逐张量跨流记录所需的钩子不在
-仓库外设备槽位内），因此 `non_blocking=True` 与阻塞拷贝表现相同；若张量要在
-第二个流上使用，需要先显式记录事件再让该流读取。
+CPU 张量可以用 `t.pin_memory()` 移入固定主机内存，`t.is_pinned()` 报告其存储
+是否已固定。源或目标为固定内存时，`non_blocking=True` 会把拷贝排入流而不让主机
+等待：`device_tensor = host.to("npu", non_blocking=True)`。其他主机内存或
+非连续源仍会让拷贝等待，因为这些字节可能无法活过调用。固定块像设备段一样被缓存；
+若释放时仍有流经过它拷贝，要等该流排空后才回到缓存。
+`tp.npu.empty_pinned_cache()` 释放缓存的固定块。
+
+交给第二个流使用的张量必须先在该流上记录：`t.record_stream(s)`（或
+`tp.npu.record_stream(t, s)`）。分配器随后会把该块移出空闲表，直到该流记录的
+工作完成。
+
+固定主机内存以及每次访问数据指针时的自动记录都来自仓库外设备槽位的钩子。早于
+这些钩子构建的 wheel 在重新构建前仍保持旧的阻塞行为。
 
 ## 性能
 

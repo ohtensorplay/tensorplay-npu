@@ -7,6 +7,7 @@
 
 #include "AscendAllocator.h"
 #include "AscendOpApi.h"
+#include "AscendPinnedAllocator.h"
 #include "AscendRuntime.h"
 #include "AscendTensor.h"
 #include "Dispatcher.h"
@@ -41,7 +42,7 @@ Tensor to_host_dense(const Tensor& src) {
     return host;
 }
 
-void host_to_device(Tensor& self, const Tensor& src) {
+void host_to_device(Tensor& self, const Tensor& src, bool non_blocking) {
     // Shape and dtype are settled on the host, so only dense bytes move.
     Tensor host = src;
     if (host.sizes().vec() != self.sizes().vec()) host = host.expand(self.sizes().vec());
@@ -49,21 +50,38 @@ void host_to_device(Tensor& self, const Tensor& src) {
     host = host.contiguous();
     const size_t nbytes = static_cast<size_t>(self.numel()) * elementSize(self.dtype());
     const int index = index_of(self.device());
+    // Only pinned host memory can stay alive safely after the call returns.
+    const bool async = non_blocking && host.is_pinned();
     if (self.is_contiguous()) {
-        copy_to_device(self.data_ptr(), host.data_ptr(), nbytes, index);
+        if (async) {
+            copy_to_device_async(self.data_ptr(), host.data_ptr(), nbytes, index);
+            record_pinned_stream(index, const_cast<void*>(host.impl()->storage().data()));
+        } else {
+            copy_to_device(self.data_ptr(), host.data_ptr(), nbytes, index);
+        }
         return;
     }
     Tensor staging = empty_on(self.sizes().vec(), self.dtype(), index);
-    copy_to_device(staging.data_ptr(), host.data_ptr(), nbytes, index);
+    if (async) {
+        copy_to_device_async(staging.data_ptr(), host.data_ptr(), nbytes, index);
+        record_pinned_stream(index, const_cast<void*>(host.impl()->storage().data()));
+    } else {
+        copy_to_device(staging.data_ptr(), host.data_ptr(), nbytes, index);
+    }
     strided_copy(self, staging);
 }
 
-void device_to_host(Tensor& self, const Tensor& src) {
+void device_to_host(Tensor& self, const Tensor& src, bool non_blocking) {
+    const int index = index_of(src.device());
     if (self.is_contiguous() && src.is_contiguous() && self.dtype() == src.dtype() &&
         self.sizes().vec() == src.sizes().vec()) {
-        copy_to_host(self.data_ptr(), src.data_ptr(),
-                     static_cast<size_t>(self.numel()) * elementSize(self.dtype()),
-                     index_of(src.device()));
+        const size_t nbytes = static_cast<size_t>(self.numel()) * elementSize(self.dtype());
+        if (non_blocking && self.is_pinned()) {
+            copy_to_host_async(self.data_ptr(), src.data_ptr(), nbytes, index);
+            record_pinned_stream(index, const_cast<void*>(self.impl()->storage().data()));
+        } else {
+            copy_to_host(self.data_ptr(), src.data_ptr(), nbytes, index);
+        }
         return;
     }
     host_copy_into(self, to_host_dense(src));
@@ -72,7 +90,7 @@ void device_to_host(Tensor& self, const Tensor& src) {
 void device_to_device(Tensor& self, const Tensor& src) {
     const int index = index_of(self.device());
     if (index_of(src.device()) != index) {
-        host_to_device(self, to_host_dense(src));
+        host_to_device(self, to_host_dense(src), false);
         return;
     }
     Tensor source = src;
@@ -112,7 +130,6 @@ Tensor empty_memory_format_kernel(const std::vector<int64_t>& size, std::optiona
 }
 
 Tensor& copy_kernel(Tensor& self, const Tensor& src, bool non_blocking) {
-    (void)non_blocking;
     if (self.numel() == 0) return self;
     const bool self_npu = self.device().is_privateuse1();
     const bool src_npu = src.device().is_privateuse1();
@@ -122,9 +139,9 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src, bool non_blocking) {
     if (self_npu && src_npu) {
         device_to_device(self, src);
     } else if (self_npu) {
-        host_to_device(self, src);
+        host_to_device(self, src, non_blocking);
     } else {
-        device_to_host(self, src);
+        device_to_host(self, src, non_blocking);
     }
     return self;
 }
@@ -143,7 +160,7 @@ Tensor& fill_kernel(Tensor& self, const Scalar& value) {
         DispatchStub<Tensor&, Tensor&, const Scalar&>::call("fill_.Scalar", DispatchKey::CPU,
                                                             host, value);
     }
-    host_to_device(self, host);
+    host_to_device(self, host, false);
     return self;
 }
 

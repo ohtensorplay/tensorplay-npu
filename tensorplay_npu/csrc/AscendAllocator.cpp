@@ -28,6 +28,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "Allocator.h"
@@ -73,6 +74,8 @@ struct Handle {
     size_t requested;
     void* segment;  // Segment*, opaque here to keep the layout simple
     size_t offset;
+    aclrtStream stream;              // the stream the block was taken on
+    std::vector<aclrtStream> uses;   // other streams that touched the bytes
 };
 
 struct Block {
@@ -94,8 +97,17 @@ struct Segment {
     int64_t reported_inactive_bytes = 0;
 };
 
+// A block that was freed while another stream still had work on it: the
+// events below are recorded on those streams, and the block returns to its
+// stream's free list only once they have all completed.
+struct Pending {
+    Handle* handle;
+    std::vector<uint64_t> events;
+};
+
 struct DevicePool {
     std::vector<std::unique_ptr<Segment>> segments;
+    std::vector<Pending> pending;
     MemoryStats stats;
 };
 
@@ -160,8 +172,14 @@ public:
 
     void empty_cache() {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (int index = 0; index < device_count(); ++index) release_cached(index);
+        for (int index = 0; index < device_count(); ++index) {
+            synchronize(index);
+            drain(pools_.at(index));
+            release_cached(index);
+        }
     }
+
+    void record(int index, void* base, aclrtStream s) { record_locked(index, base, s); }
 
 private:
     static void reset_peak(PoolStats& pool) {
@@ -205,11 +223,14 @@ private:
         std::lock_guard<std::mutex> lock(mutex_);
         DevicePool& pool = pools_.at(index);
         const bool small = is_small_request(size);
+        drain(pool);
 
         if (Segment* seg = find_free(pool, s, small, size)) {
             size_t offset = 0;
             reserve(pool, size, requested, *seg, offset);
-            return make_handle(index, requested, *seg, offset);
+            Handle* handle = make_handle(index, requested, *seg, offset);
+            live_[block_ptr(*handle)] = handle;
+            return handle;
         }
 
         void* ptr = nullptr;
@@ -243,7 +264,9 @@ private:
         size_t offset = 0;
         reserve(pool, size, requested, seg, offset);
         pool.segments.push_back(std::move(owned));
-        return make_handle(index, requested, seg, offset);
+        Handle* handle = make_handle(index, requested, seg, offset);
+        live_[block_ptr(*handle)] = handle;
+        return handle;
     }
 
     // Best-fit free block of the segment set ``(device, stream, pool)`` large
@@ -303,6 +326,8 @@ private:
 
     void give_back(Handle* handle) {
         const int index = handle->device;
+        void* data = block_ptr(*handle);
+        const size_t requested = handle->requested;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             DevicePool& pool = pools_.at(index);
@@ -315,15 +340,86 @@ private:
             bump(pool.stats, seg->small, &PoolStats::active_bytes,
                  -static_cast<int64_t>(block.size));
             bump(pool.stats, seg->small, &PoolStats::requested_bytes,
-                 -static_cast<int64_t>(block.requested));
-            block.free = true;
-            block.requested = 0;
-            merge_free(*seg, handle->offset);
-            refresh_segment(pool, *seg);
+                 -static_cast<int64_t>(requested));
+            live_.erase(data);
+
+            if (handle->uses.empty()) {
+                finish_free(pool, handle);
+                delete handle;
+            } else {
+                // Another stream's work may still read the block.  Order its
+                // free behind that work and hand the block back when the
+                // recorded events complete.
+                Pending pending;
+                pending.handle = handle;
+                for (aclrtStream used : handle->uses) {
+                    const uint64_t event = event_create();
+                    if (event == 0) {
+                        // No event: drain that stream before reusing the block.
+                        stream_synchronize(index, used);
+                        continue;
+                    }
+                    event_record_on_stream(event, index, used);
+                    pending.events.push_back(event);
+                }
+                handle->uses.clear();
+                if (pending.events.empty()) {
+                    finish_free(pool, handle);
+                    delete handle;
+                } else {
+                    pool.pending.push_back(std::move(pending));
+                }
+            }
         }
-        prof::mem_record_free(block_ptr(*handle), static_cast<int64_t>(handle->requested),
+        prof::mem_record_free(data, static_cast<int64_t>(requested),
                               /*cuda=*/true, index, /*stream=*/-1);
-        delete handle;
+    }
+
+    // Mark a live allocation as used by ``s``.  Blocks taken on a stream stay
+    // in that stream's free list, so another stream is recorded here and the
+    // free is deferred until it drains.
+    void record_locked(int index, void* base, aclrtStream s) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = live_.find(base);
+        if (it == live_.end()) return;
+        Handle* handle = it->second;
+        if (s == handle->stream) return;
+        const auto& uses = handle->uses;
+        if (std::find(uses.begin(), uses.end(), s) == uses.end()) {
+            handle->uses.push_back(s);
+        }
+    }
+
+    // Return a block whose streams have drained to its pool.
+    static void finish_free(DevicePool& pool, Handle* handle) {
+        Segment* seg = static_cast<Segment*>(handle->segment);
+        Block& block = seg->blocks.at(handle->offset);
+        block.free = true;
+        block.requested = 0;
+        merge_free(*seg, handle->offset);
+        refresh_segment(pool, *seg);
+    }
+
+    // Recycle blocks whose recorded work has completed.
+    static void drain(DevicePool& pool) {
+        auto it = pool.pending.begin();
+        while (it != pool.pending.end()) {
+            bool ready = true;
+            for (uint64_t event : it->events) {
+                if (!event_query(event)) {
+                    ready = false;
+                    break;
+                }
+            }
+            if (!ready) {
+                ++it;
+                continue;
+            }
+            for (uint64_t event : it->events) event_destroy(event);
+            finish_free(pool, it->handle);
+            delete it->handle;
+            it = pool.pending.erase(it);
+        }
     }
 
     // Coalesce the free block at ``offset`` with a free neighbour.
@@ -418,6 +514,7 @@ public:
 private:
     mutable std::mutex mutex_;
     mutable std::array<DevicePool, kMaxDevices> pools_;
+    mutable std::unordered_map<void*, Handle*> live_;  // allocation base -> handle
 };
 
 static ::tensorplay::detail::AllocatorRegisterer g_register_allocator(
@@ -436,6 +533,11 @@ void reset_accumulated_memory_stats(int index) {
 }
 
 void empty_cache() { CachingAllocator::instance().empty_cache(); }
+
+void record_stream(int index, void* base) {
+    if (base == nullptr) return;
+    CachingAllocator::instance().record(index, base, current_stream(index));
+}
 
 void write_memory_stats(int index, int64_t* out) {
     const MemoryStats stats = memory_stats(index);

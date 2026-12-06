@@ -72,6 +72,10 @@ void synchronize(int index);
 // they return once the bytes have landed.
 void copy_to_device(void* device_dst, const void* host_src, size_t nbytes, int index);
 void copy_to_host(void* host_dst, const void* device_src, size_t nbytes, int index);
+// The same copies, only enqueued on the current stream.  Only pinned host
+// memory may be used: the caller must keep it alive until the stream drains.
+void copy_to_device_async(void* device_dst, const void* host_src, size_t nbytes, int index);
+void copy_to_host_async(void* host_dst, const void* device_src, size_t nbytes, int index);
 void copy_on_device(void* dst, const void* src, size_t nbytes, int index);
 
 // Fill ``nbytes`` of device memory with the repeating byte ``value``.

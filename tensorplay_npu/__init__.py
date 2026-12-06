@@ -67,6 +67,19 @@ def _build(verbose: bool) -> ctypes.CDLL:
     return _builder.build(verbose=verbose)
 
 
+def _tensor_record_stream(self, stream) -> None:
+    """Marks the tensor's storage as in use on ``stream``.
+
+    The caching allocator reuses a freed block for allocations running on the
+    stream the block was allocated on.  When a tensor is handed to work on
+    another stream, mark it first so the allocator defers reuse of the block
+    until that stream's recorded work has drained.
+    """
+    from . import runtime
+
+    runtime.record_stream(self, stream)
+
+
 def load(verbose: bool = False) -> None:
     """Build (once) and load the native backend, then name the device."""
     global _LIB
@@ -84,6 +97,10 @@ def load(verbose: bool = False) -> None:
         lib.tp_npu_memory_stat_count.restype = ctypes.c_int
         lib.tp_npu_reset_peak_memory_stats.argtypes = [ctypes.c_int]
         lib.tp_npu_reset_accumulated_memory_stats.argtypes = [ctypes.c_int]
+        lib.tp_npu_empty_pinned_cache.restype = None
+        lib.tp_npu_record_stream.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.tp_npu_is_pinned_ptr.argtypes = [ctypes.c_void_p]
+        lib.tp_npu_is_pinned_ptr.restype = ctypes.c_int
         lib.tp_npu_current_stream.argtypes = [ctypes.c_int]
         lib.tp_npu_current_stream.restype = ctypes.c_uint64
         lib.tp_npu_default_stream.argtypes = [ctypes.c_int]
@@ -118,6 +135,8 @@ def load(verbose: bool = False) -> None:
         from . import runtime
 
         tp._register_device_module("npu", runtime)
+        if not hasattr(tp.Tensor, "record_stream"):
+            tp.Tensor.record_stream = _tensor_record_stream
 
         custom = os.environ.get("TENSORPLAY_NPU_CUSTOM_OPS")
         if custom:

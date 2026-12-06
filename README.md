@@ -140,6 +140,29 @@ model runs**; data types the device does not take (integers, `float64`,
 
 ## Custom operators (Ascend C)
 
+`tensorplay_npu.library` is the Python declaration layer: it wraps
+`tensorplay.library` (`custom_op`, `register_kernel`, `register_fake`,
+`register_autograd`, `register_vmap`, `register_autocast`) and canonicalises
+`"npu"`, `"privateuseone"` and `"PrivateUse1"` to one slot. A portable body
+and an NPU kernel can coexist on the same operator:
+
+```python
+import tensorplay as tp
+from tensorplay_npu import library
+
+@library.custom_op("acme::scaled_relu", mutates_args=())
+def scaled_relu(x: tp.Tensor, scale: float) -> tp.Tensor:
+    return (x * scale).relu()
+
+@library.register_kernel("acme::scaled_relu")   # defaults to the NPU slot
+def _scaled_relu_npu(x, scale):
+    return (x * scale).relu()
+
+@library.register_fake("acme::scaled_relu")
+def _scaled_relu_meta(x, scale):
+    return x.new_empty(x.shape)
+```
+
 Ascend has no "fatbin launched from the host" path: an operator is either an
 `aclnn` entry point or a device image produced by `bisheng`.  That gives two
 levels of entry.
@@ -281,11 +304,23 @@ a block freed while one stream is current serves that stream again, so the
 reuse stays ordered behind the work that read it.  `empty_cache` returns
 whole free segments to the driver.
 
-Host copies are synchronous in this build (the block for a pinned host
-allocator and for per-tensor cross-stream recording lives outside the
-out-of-tree device slot), so `non_blocking=True` behaves like a blocking copy
-and a tensor used on a second stream needs an explicit event before that
-stream's work reads it.
+A CPU tensor can be moved to pinned host memory with `t.pin_memory()`;
+`t.is_pinned()` reports whether its storage is pinned.  A pinned source or
+destination lets `non_blocking=True` queue the copy without the host waiting:
+`device_tensor = host.to("npu", non_blocking=True)`.  Any other host memory, or
+a non-contiguous source, makes the copy wait, because those bytes may not
+outlive the call.  Pinned blocks are cached like device segments, and a block
+freed while a stream still copies through it returns to the cache only after
+that stream drains; `tp.npu.empty_pinned_cache()` releases the cached blocks.
+
+A tensor handed to work on a second stream must be recorded on that stream
+first: `t.record_stream(s)` (or `tp.npu.record_stream(t, s)`).  The allocator
+then keeps the block out of the free list until the stream's recorded work has
+completed.
+
+Pinned host memory and the automatic record on every data access come from
+hooks in the out-of-tree device slot.  A wheel built before those hooks keeps
+the older blocking behavior until it is rebuilt.
 
 ## Performance
 

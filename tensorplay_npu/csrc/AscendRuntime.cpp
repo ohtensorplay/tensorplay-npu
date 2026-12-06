@@ -178,6 +178,20 @@ void copy_to_host(void* host_dst, const void* device_src, size_t nbytes, int ind
     TP_ACL_CHECK(aclrtSynchronizeStream(s));
 }
 
+void copy_to_device_async(void* device_dst, const void* host_src, size_t nbytes, int index) {
+    if (nbytes == 0) return;
+    DeviceGuard guard(index);
+    TP_ACL_CHECK(aclrtMemcpyAsync(device_dst, nbytes, const_cast<void*>(host_src), nbytes,
+                                  ACL_MEMCPY_HOST_TO_DEVICE, stream(index)));
+}
+
+void copy_to_host_async(void* host_dst, const void* device_src, size_t nbytes, int index) {
+    if (nbytes == 0) return;
+    DeviceGuard guard(index);
+    TP_ACL_CHECK(aclrtMemcpyAsync(host_dst, nbytes, const_cast<void*>(device_src), nbytes,
+                                  ACL_MEMCPY_DEVICE_TO_HOST, stream(index)));
+}
+
 void copy_on_device(void* dst, const void* src, size_t nbytes, int index) {
     if (nbytes == 0) return;
     DeviceGuard guard(index);
