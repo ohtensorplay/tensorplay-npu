@@ -116,6 +116,26 @@ def test_pointwise_integer():
     run(lambda a, b: a + b * 2, x, y)
 
 
+def test_backward_graph():
+    def fn(w, x):
+        return (x @ w).relu().sum()
+
+    compiled = compile_graph(fn)
+    x = tp.randn(8, 16, device="npu")
+    weight = tp.randn(16, 32, device="npu")
+    weight.requires_grad_(True)
+    reference = weight.detach().clone()
+    reference.requires_grad_(True)
+
+    loss = compiled(weight, x)
+    loss.backward()
+    expected = fn(reference, x)
+    expected.backward()
+    tp.npu.synchronize()
+    close(loss, expected, tol=1e-5, name="loss")
+    close(weight.grad, reference.grad, tol=1e-5, name="grad")
+
+
 def test_strided_input():
     base = tp.randn(16, 64, device="npu")
     x = base.transpose(0, 1)

@@ -475,7 +475,10 @@ def _install_libdevice() -> None:
     and transcendental arithmetic in a kernel resolves to a real device call.
     """
 
-    from triton.language.extra import cann
+    try:
+        from triton.language.extra import cann
+    except ImportError:
+        return
 
     libdevice = getattr(cann, "libdevice", None)
     if libdevice is None:
@@ -732,11 +735,17 @@ def register_stax_npu_backend() -> bool:
         get_device_op_overrides("cpu")
         register_device_op_overrides("npu", NpuDeviceOpOverrides())
 
-        # 4. What the device's work is scheduled and printed through.
+        # 4. What the device's work is scheduled and printed through.  The
+        #    scheduling is registered as a class, because a caller asking
+        #    whether work is written as a device program is answered by asking
+        #    what the class is derived from.
+        class NpuScheduling(stax_triton.TritonScheduling):
+            """Work written as Triton programs for the NPU device."""
+
         init_backend_registration()
         register_backend_for_device(
             "npu",
-            lambda scheduling: stax_triton.TritonScheduling(scheduling),
+            NpuScheduling,
             stax_wrapper.PythonWrapperCodegen,
         )
 
