@@ -15,26 +15,40 @@ The native part is compiled against the installed CANN toolkit the first
 time it is loaded (``$ASCEND_TOOLKIT_HOME``, default
 ``/usr/local/Ascend/cann-8.5.0``) and cached under
 ``~/.cache/tensorplay_extensions``.
+
+New operators are built, not loaded by hand: :mod:`tensorplay_npu.utils.cpp_extension`
+compiles host C++ and AscendC ``.asc`` sources with ``bisheng``, while
+:func:`load_custom_ops` registers a pre-built CANN custom-op package.
 """
 
 from __future__ import annotations
 
 import ctypes
-import glob
 import os
 import threading
 
-__all__ = ["ascend_home", "is_loaded", "load"]
+from . import _build as _builder, utils
+from .utils import AscendExtension, BuildExtension, resolve_symbol
+
+__all__ = [
+    "ascend_home",
+    "is_loaded",
+    "load",
+    "load_custom_ops",
+    "resolve_symbol",
+    "AscendExtension",
+    "BuildExtension",
+    "utils",
+]
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_CSRC = os.path.join(_HERE, "csrc")
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 _LIB: ctypes.CDLL | None = None
 
 
 def ascend_home() -> str:
     """Root of the CANN toolkit the backend builds against."""
-    return os.environ.get("ASCEND_TOOLKIT_HOME") or "/usr/local/Ascend/cann-8.5.0"
+    return _builder.ascend_home()
 
 
 def is_loaded() -> bool:
@@ -48,23 +62,7 @@ def _library() -> ctypes.CDLL:
 
 
 def _build(verbose: bool) -> ctypes.CDLL:
-    from tensorplay.utils import cpp_extension
-
-    home = ascend_home()
-    if not os.path.isfile(os.path.join(home, "include", "acl", "acl.h")):
-        raise RuntimeError(f"Ascend toolkit not found under {home} (set ASCEND_TOOLKIT_HOME)")
-    libdir = os.path.join(home, "lib64")
-    return cpp_extension.load(
-        "tensorplay_npu",
-        sorted(glob.glob(os.path.join(_CSRC, "*.cpp"))),
-        extra_cflags=["-O3", "-DNDEBUG", "-Wno-deprecated-declarations"],
-        # aclCreateTensor and friends are the operator-side tensor API of
-        # libnnopbase, not the runtime API of libascendcl.
-        extra_ldflags=[f"-L{libdir}", "-lascendcl", "-lnnopbase", "-lopapi",
-                       f"-Wl,-rpath,{libdir}"],
-        extra_include_paths=[_CSRC, os.path.join(home, "include")],
-        verbose=verbose,
-    )
+    return _builder.build(verbose=verbose)
 
 
 def load(verbose: bool = False) -> None:
@@ -90,8 +88,65 @@ def load(verbose: bool = False) -> None:
 
         tp._register_device_module("npu", runtime)
 
+        custom = os.environ.get("TENSORPLAY_NPU_CUSTOM_OPS")
+        if custom:
+            load_custom_ops(
+                *(path for path in custom.split(":") if path), verbose=verbose
+            )
+
 
 def _autoload() -> None:
     """``tensorplay.backends`` entry point: load when the toolkit is present."""
     if os.path.isfile(os.path.join(ascend_home(), "include", "acl", "acl.h")):
         load()
+
+
+def _resolve_custom_path(spec: str) -> str:
+    """Absolute path for a custom-op library, searching vendor install dirs."""
+    if os.path.sep in spec or spec.startswith("."):
+        path = os.path.abspath(spec)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"custom operator library not found: {spec}")
+        return path
+    search = [
+        *_builder.custom_op_dirs(),
+        os.path.join(ascend_home(), "lib64"),
+        os.path.join(ascend_home(), "lib"),
+    ]
+    for directory in search:
+        candidate = os.path.join(directory, spec)
+        if os.path.isfile(candidate):
+            return candidate
+    raise FileNotFoundError(
+        f"custom operator library {spec!r} not found; searched "
+        + ", ".join(search)
+    )
+
+
+def load_custom_ops(*paths: str, verbose: bool = False) -> list[str]:
+    """Register Ascend C custom operator libraries, making their aclnn entry
+    points reachable like the toolkit operators.
+
+    Each path is a shared library built with the CANN custom-op project
+    (``libcust_ops.so`` style); a bare name is searched in the toolkit and in
+    ``opp/vendors/*/op_api/lib``, where the custom-op project installs it.
+    After loading, call the op through ``tensorplay``'s dispatch or a kernel
+    wrapper that names ``aclnn<Op>``.
+    """
+    if not paths:
+        raise ValueError("load_custom_ops() needs at least one library path")
+    lib = _library()
+    entry = getattr(lib, "tp_npu_load_custom_ops", None)
+    if entry is None:  # a backend built before custom-op support
+        raise RuntimeError("the loaded NPU backend does not support custom operators")
+    resolved = [_resolve_custom_path(path) for path in paths]
+    if verbose:
+        for path in resolved:
+            print(f"loading custom operators from {path}")
+    entry.argtypes = [ctypes.c_char_p]
+    entry.restype = ctypes.c_int
+    if entry(":".join(resolved)) != 0:
+        raise RuntimeError(
+            f"loading the custom operator libraries failed: {', '.join(resolved)}"
+        )
+    return resolved

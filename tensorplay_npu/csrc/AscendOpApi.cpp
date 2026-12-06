@@ -40,7 +40,46 @@ SymbolTable& symbol_table() {
     return table;
 }
 
+// Ascend C custom operators (built with the CANN custom-op project) ship a
+// shared library exporting the same two aclnn entry points as the toolkit
+// operator libraries.  Loading it here puts ``aclnnMyOp`` and
+// ``aclnnMyOpGetWorkspaceSize`` within reach of ``OpApi``, so a pre-built
+// custom-op package joins the toolkit operator lookup.
+void load_custom_op_libraries(const char* paths, SymbolTable& table) {
+    for (const char* p = paths; *p != '\0';) {
+        while (*p == ':') ++p;
+        const char* start = p;
+        while (*p != '\0' && *p != ':') ++p;
+        if (p == start) break;
+        const std::string path(start, p);
+        void* handle = path.find('/') != std::string::npos
+                           ? dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL)
+                           : open_library(path.c_str());
+        TP_CHECK(handle != nullptr, "cannot load the custom operator library ", path,
+                 ": ", dlerror());
+        // A custom library can satisfy names that failed to resolve earlier,
+        // and misses are cached, so drop the cache on every load.
+        table.resolved.clear();
+        table.libraries.push_back(handle);
+    }
+}
+
+void load_env_custom_op_libraries(SymbolTable& table) {
+    static std::once_flag once;
+    std::call_once(once, [&table] {
+        if (const char* env = std::getenv("TENSORPLAY_NPU_CUSTOM_OPS"))
+            load_custom_op_libraries(env, table);
+    });
+}
+
 } // namespace
+
+void load_custom_op_libraries(const char* paths) {
+    TP_CHECK(paths != nullptr, "no custom operator library paths given");
+    SymbolTable& table = symbol_table();
+    std::lock_guard<std::mutex> guard(table.lock);
+    load_custom_op_libraries(paths, table);
+}
 
 void* op_api_symbol(const char* name) {
     SymbolTable& table = symbol_table();
@@ -52,6 +91,7 @@ void* op_api_symbol(const char* name) {
             if (void* handle = open_library(library)) table.libraries.push_back(handle);
         }
     }
+    load_env_custom_op_libraries(table);
     void* address = nullptr;
     for (void* handle : table.libraries) {
         address = dlsym(handle, name);
@@ -170,6 +210,7 @@ AclArgs::~AclArgs() {
     for (aclTensor* tensor : tensors_) aclDestroyTensor(tensor);
     for (aclScalar* scalar : scalars_) aclDestroyScalar(scalar);
     for (aclIntArray* array : arrays_) aclDestroyIntArray(array);
+    for (aclBoolArray* array : bool_arrays_) aclDestroyBoolArray(array);
 }
 
 AclTensorRef AclArgs::tensor(const Tensor& t) {
@@ -214,6 +255,15 @@ AclTensorRef AclArgs::tensor(const Tensor& t) {
     view.ndim = static_cast<int32_t>(ndim);
     std::memcpy(view.sizes, dims, sizeof(int64_t) * static_cast<size_t>(ndim));
     std::memcpy(view.strides, strides, sizeof(int64_t) * static_cast<size_t>(ndim));
+    return view;
+}
+
+AclMaybeTensorRef AclArgs::maybe_tensor(const std::optional<Tensor>& t) {
+    AclMaybeTensorRef view;
+    if (t.has_value() && t->defined()) {
+        view.tensor = tensor(*t);
+        view.defined = true;
+    }
     return view;
 }
 
@@ -292,6 +342,20 @@ AclIntArrayRef AclArgs::ints(const std::vector<int64_t>& values) {
     AclIntArrayRef view;
     view.ptr = created;
     view.values = values.data();
+    view.size = static_cast<int64_t>(values.size());
+    return view;
+}
+
+AclBoolArrayRef AclArgs::bools(const std::vector<bool>& values) {
+    bool_storage_.push_back(std::unique_ptr<bool[]>(new bool[values.size() + 1]));
+    bool* storage = bool_storage_.back().get();
+    for (size_t i = 0; i < values.size(); ++i) storage[i] = values[i];
+    aclBoolArray* created = aclCreateBoolArray(storage, values.size());
+    TP_CHECK(created != nullptr, "aclCreateBoolArray failed");
+    bool_arrays_.push_back(created);
+    AclBoolArrayRef view;
+    view.ptr = created;
+    view.values = storage;
     view.size = static_cast<int64_t>(values.size());
     return view;
 }

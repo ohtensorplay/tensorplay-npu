@@ -8,6 +8,9 @@
 #include <aclnn/acl_meta.h>
 
 #include <cstdint>
+#include <cstring>
+#include <memory>
+#include <optional>
 #include <vector>
 
 #include "AscendRuntime.h"
@@ -22,6 +25,12 @@ constexpr int kMaxAclDims = 8;
 
 // acl element type for ``dtype``; false when the device has none.
 bool acl_dtype_of(DType dtype, aclDataType* data_type);
+
+// Load shared libraries that export Ascend C custom operators (built with
+// the CANN custom-op project), so their ``aclnnXxx`` entry points resolve
+// for ``OpApi``.  ``paths`` is a ':'-separated list of library paths or
+// bare names; it is also seeded from ``$TENSORPLAY_NPU_CUSTOM_OPS``.
+void load_custom_op_libraries(const char* paths);
 
 // The floating types the native math kernels compute in.
 inline bool is_native_float(DType dtype) {
@@ -74,6 +83,21 @@ struct AclIntArrayRef {
     operator aclIntArray*() const { return ptr; }
 };
 
+struct AclBoolArrayRef {
+    aclBoolArray* ptr = nullptr;
+    const bool* values = nullptr;
+    int64_t size = 0;
+    operator aclBoolArray*() const { return ptr; }
+};
+
+// An optional tensor argument: absent arguments hand the operator a null
+// pointer, which is how aclnn spells "not provided".
+struct AclMaybeTensorRef {
+    AclTensorRef tensor;
+    bool defined = false;
+    operator aclTensor*() const { return defined ? tensor.ptr : nullptr; }
+};
+
 // Owns the acl descriptors created for one launch.
 class AclArgs {
 public:
@@ -87,16 +111,22 @@ public:
     // that is a transposed or sliced view is read without a repack.  A
     // negative stride has no such descriptor and is refused.
     AclTensorRef tensor(const Tensor& t);
+    // ``t`` when it holds a value, a null pointer otherwise.
+    AclMaybeTensorRef maybe_tensor(const std::optional<Tensor>& t);
     // ``value`` narrowed to ``dtype``.
     AclScalarRef scalar(const Scalar& value, DType dtype);
     // ``values`` must outlive the launch (a temporary is fine: the view is
     // read before the call returns).
     AclIntArrayRef ints(const std::vector<int64_t>& values);
+    // Boolean flags, for operators whose arguments are `bool[]`.
+    AclBoolArrayRef bools(const std::vector<bool>& values);
 
 private:
     std::vector<aclTensor*> tensors_;
     std::vector<aclScalar*> scalars_;
     std::vector<aclIntArray*> arrays_;
+    std::vector<aclBoolArray*> bool_arrays_;
+    std::vector<std::unique_ptr<bool[]>> bool_storage_;
 };
 
 namespace detail {
@@ -116,6 +146,14 @@ struct acl_arg<AclScalarRef> {
 template <>
 struct acl_arg<AclIntArrayRef> {
     using type = aclIntArray*;
+};
+template <>
+struct acl_arg<AclBoolArrayRef> {
+    using type = aclBoolArray*;
+};
+template <>
+struct acl_arg<AclMaybeTensorRef> {
+    using type = aclTensor*;
 };
 
 template <typename A>
@@ -148,9 +186,30 @@ inline void hash_arg(uint64_t& h, const AclIntArrayRef& a) {
     for (int64_t i = 0; i < a.size; ++i) hash_mix(h, static_cast<uint64_t>(a.values[i]));
 }
 
+inline void hash_arg(uint64_t& h, const AclBoolArrayRef& a) {
+    hash_mix(h, static_cast<uint64_t>(a.size));
+    for (int64_t i = 0; i < a.size; ++i) hash_mix(h, a.values[i] ? 1u : 0u);
+}
+
+inline void hash_arg(uint64_t& h, const AclMaybeTensorRef& t) {
+    hash_mix(h, t.defined ? 1u : 0u);
+    if (t.defined) hash_arg(h, t.tensor);
+}
+
 inline void hash_arg(uint64_t& h, int64_t v) { hash_mix(h, static_cast<uint64_t>(v)); }
 inline void hash_arg(uint64_t& h, int32_t v) { hash_mix(h, static_cast<uint64_t>(v)); }
 inline void hash_arg(uint64_t& h, bool v) { hash_mix(h, v ? 1u : 0u); }
+inline void hash_arg(uint64_t& h, double v) {
+    uint64_t bits = 0;
+    static_assert(sizeof(bits) == sizeof(v), "double is not 64 bits");
+    std::memcpy(&bits, &v, sizeof(bits));
+    hash_mix(h, bits);
+}
+inline void hash_arg(uint64_t& h, float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    hash_mix(h, static_cast<uint64_t>(bits));
+}
 inline void hash_arg(uint64_t& h, aclDataType v) { hash_mix(h, static_cast<uint64_t>(v)); }
 inline void hash_arg(uint64_t& h, const char* v) {
     for (; v != nullptr && *v != '\0'; ++v) hash_mix(h, static_cast<unsigned char>(*v));
@@ -176,6 +235,9 @@ template <typename A>
 inline void note_tensor_addr(const ExecCacheApi&, const A&) {}
 inline void note_tensor_addr(const ExecCacheApi& cache, const AclTensorRef& t) {
     cache.add_tensor_addr(t.storage);
+}
+inline void note_tensor_addr(const ExecCacheApi& cache, const AclMaybeTensorRef& t) {
+    if (t.defined) cache.add_tensor_addr(t.tensor.storage);
 }
 template <typename... A>
 inline void note_tensor_addrs(const ExecCacheApi& cache, A... args) {

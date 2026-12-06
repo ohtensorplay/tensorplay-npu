@@ -1,7 +1,7 @@
 #pragma once
 
 // Tensor helpers shared by the kernels of this backend: device allocation,
-// strided copies and the host staging every layout change goes through.
+// strided copies and the host staging a layout change falls back to.
 
 #include <cstdint>
 #include <vector>
@@ -25,6 +25,17 @@ inline bool has_negative_stride(const Tensor& t) {
     const IntArrayRef strides = t.stride();
     for (int64_t stride : strides) {
         if (stride < 0) return true;
+    }
+    return false;
+}
+
+// A broadcast view repeats elements through a zero stride, which the device
+// copy cannot express as a one-to-one descriptor.
+inline bool has_zero_stride(const Tensor& t) {
+    const IntArrayRef sizes = t.sizes();
+    const IntArrayRef strides = t.stride();
+    for (size_t i = 0; i < strides.size(); ++i) {
+        if (strides[i] == 0 && sizes[i] > 1) return true;
     }
     return false;
 }

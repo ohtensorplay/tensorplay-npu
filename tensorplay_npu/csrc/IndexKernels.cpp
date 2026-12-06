@@ -1,0 +1,555 @@
+// Indexing, selection and scan operators: argmax/argmin, cumulative
+// reductions, gather/scatter/index_select, sort/topk and gcd, through the
+// Ascend operator library.
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "AscendOpApi.h"
+#include "AscendTensor.h"
+#include "CpuFallback.h"
+#include "Dispatcher.h"
+#include "tensorplay/ops/KernelSignatures.h"
+
+namespace tensorplay {
+namespace npu {
+
+namespace {
+
+namespace sig = kernel_signatures;
+
+int64_t axis_of(int64_t dim, int64_t rank) {
+    const int64_t axis = dim < 0 ? dim + rank : dim;
+    TP_CHECK(axis >= 0 && axis < rank, "dimension ", dim, " out of range for rank ", rank);
+    return axis;
+}
+
+bool on_device(const Tensor& t) {
+    return t.device().is_privateuse1() && t.dim() <= kMaxAclDims && !has_negative_stride(t);
+}
+
+bool is_index_dtype(DType dtype) {
+    return dtype == DType::Int64 || dtype == DType::Int32;
+}
+
+// The device copy of an operand that may be strided.
+Tensor dense(const Tensor& t) { return t.is_contiguous() ? t : contiguous_on_device(t); }
+
+// -- argmax / argmin --------------------------------------------------------
+
+// Integer types the ordering operator reads, so an extreme-value index can
+// come from a one-element top-k instead of the host.
+inline bool topk_comparable(DType dtype) {
+    return dtype == DType::Int8 || dtype == DType::UInt8 || dtype == DType::Int16 ||
+           dtype == DType::Int32 || dtype == DType::Int64;
+}
+
+// The index of the extreme value through a one-element top-k.  The value
+// order is identical to argmax/argmin; ties may name a later occurrence than
+// the host would, which accelerators do not guarantee either.
+Tensor arg_extreme_topk(const Tensor& self, std::optional<int64_t> dim, bool keepdim,
+                        bool want_max) {
+    static const OpApi api("aclnnTopk");
+    if (!api.valid() || !on_device(self) || self.numel() == 0) {
+        return want_max ? cpu_fallback::Kernel<"argmax", sig::argmax>::call(self, dim, keepdim)
+                        : cpu_fallback::Kernel<"argmin", sig::argmin>::call(self, dim, keepdim);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    if (!dim.has_value()) {
+        const Tensor flat = x.dim() == 1 ? x : x.view({x.numel()});
+        Tensor values = empty_on({1}, x.dtype(), index);
+        Tensor idx = empty_on({1}, DType::Int64, index);
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(flat);
+        const AclTensorRef vr = args.tensor(values);
+        const AclTensorRef ir = args.tensor(idx);
+        api.run(index, xr, int64_t(1), int64_t(0), want_max, true, vr, ir);
+        return idx.view({});
+    }
+    const int64_t axis = axis_of(dim.value(), x.dim());
+    std::vector<int64_t> k_shape = x.sizes().vec();
+    k_shape[static_cast<size_t>(axis)] = 1;
+    Tensor values = empty_on(k_shape, x.dtype(), index);
+    Tensor idx = empty_on(k_shape, DType::Int64, index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef vr = args.tensor(values);
+    const AclTensorRef ir = args.tensor(idx);
+    api.run(index, xr, int64_t(1), axis, want_max, true, vr, ir);
+    if (keepdim) return idx;
+    std::vector<int64_t> squeezed;
+    squeezed.reserve(static_cast<size_t>(idx.dim() - 1));
+    for (int64_t i = 0; i < idx.dim(); ++i) {
+        if (i != axis) squeezed.push_back(idx.sizes()[static_cast<size_t>(i)]);
+    }
+    return idx.view(squeezed);
+}
+
+// Flattened or per-axis index of the first extreme value.  The operator
+// reads FLOAT/FLOAT16; bfloat16 widens to float32 exactly.  Some builds also
+// accept the integer types, so those try the operator first and drop to the
+// one-element top-k if it refuses.
+Tensor arg_extreme(const Tensor& self, std::optional<int64_t> dim, bool keepdim,
+                   const OpApi& api, bool want_max) {
+    const bool bfloat = self.dtype() == DType::BFloat16;
+    const bool integer = topk_comparable(self.dtype());
+    bool native = on_device(self) &&
+                  (self.dtype() == DType::Float32 || self.dtype() == DType::Float16 ||
+                   bfloat || integer) &&
+                  self.numel() > 0 && api.valid();
+    if (native && dim.has_value()) {
+        const int64_t axis = dim.value() < 0 ? dim.value() + self.dim() : dim.value();
+        native = axis >= 0 && axis < self.dim();
+    }
+    if (!native) {
+        if (integer) return arg_extreme_topk(self, dim, keepdim, want_max);
+        return want_max
+                   ? cpu_fallback::Kernel<"argmax", sig::argmax>::call(self, dim, keepdim)
+                   : cpu_fallback::Kernel<"argmin", sig::argmin>::call(self, dim, keepdim);
+    }
+    const int index = index_of(self.device());
+    const Tensor dense_self = dense(self);
+    const Tensor x = bfloat ? cast_on_device(dense_self, DType::Float32) : dense_self;
+    if (!dim.has_value()) {
+        const Tensor flat = x.dim() == 1 ? x : x.view({x.numel()});
+        Tensor out = empty_on({1}, DType::Int64, index);
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(flat);
+        const AclTensorRef or_ = args.tensor(out);
+        try {
+            api.run(index, xr, int64_t(0), false, or_);
+        } catch (...) {
+            if (integer) return arg_extreme_topk(self, dim, keepdim, want_max);
+            throw;
+        }
+        return out.view({});
+    }
+    const int64_t axis = axis_of(dim.value(), x.dim());
+    std::vector<int64_t> out_shape;
+    for (int64_t i = 0; i < x.dim(); ++i) {
+        if (i == axis) {
+            if (keepdim) out_shape.push_back(1);
+        } else {
+            out_shape.push_back(x.sizes()[static_cast<size_t>(i)]);
+        }
+    }
+    Tensor out = empty_on(out_shape, DType::Int64, index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef or_ = args.tensor(out);
+    try {
+        api.run(index, xr, axis, keepdim, or_);
+    } catch (...) {
+        if (integer) return arg_extreme_topk(self, dim, keepdim, want_max);
+        throw;
+    }
+    return out;
+}
+
+Tensor argmax_kernel(const Tensor& self, std::optional<int64_t> dim, bool keepdim) {
+    static const OpApi api("aclnnArgMax");
+    return arg_extreme(self, dim, keepdim, api, true);
+}
+
+Tensor argmin_kernel(const Tensor& self, std::optional<int64_t> dim, bool keepdim) {
+    static const OpApi api("aclnnArgMin");
+    return arg_extreme(self, dim, keepdim, api, false);
+}
+
+// -- cumulative scans -------------------------------------------------------
+
+// Accumulation promotes integer inputs and bools to int64, as the front end
+// documents for cumsum/cumprod when no dtype is named.
+DType scan_dtype(const Tensor& self, std::optional<DType> dtype) {
+    if (dtype.has_value() && dtype.value() != DType::Undefined) return dtype.value();
+    if (isIntegralType(self.dtype(), /*includeBool=*/true)) return DType::Int64;
+    return self.dtype();
+}
+
+Tensor cumsum_kernel(const Tensor& self, int64_t dim, std::optional<DType> dtype) {
+    static const OpApi api("aclnnCumsum");
+    const DType out_dtype = scan_dtype(self, dtype);
+    aclDataType acl_out = ACL_DT_UNDEFINED;
+    if (!on_device(self) || !api.valid() || self.numel() == 0 ||
+        !acl_dtype_of(out_dtype, &acl_out)) {
+        return cpu_fallback::Kernel<"cumsum", sig::cumsum>::call(self, dim, dtype);
+    }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) {
+        return cpu_fallback::Kernel<"cumsum", sig::cumsum>::call(self, dim, dtype);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    Tensor out = empty_on(self.sizes().vec(), out_dtype, index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef or_ = args.tensor(out);
+    api.run(index, xr, axis, acl_out, or_);
+    return out;
+}
+
+Tensor cumprod_kernel(const Tensor& self, int64_t dim, std::optional<DType> dtype) {
+    static const OpApi api("aclnnCumprod");
+    const DType out_dtype = scan_dtype(self, dtype);
+    aclDataType acl_out = ACL_DT_UNDEFINED;
+    if (!on_device(self) || !api.valid() || self.numel() == 0 ||
+        !acl_dtype_of(out_dtype, &acl_out)) {
+        return cpu_fallback::Kernel<"cumprod", sig::cumprod>::call(self, dim, dtype);
+    }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) {
+        return cpu_fallback::Kernel<"cumprod", sig::cumprod>::call(self, dim, dtype);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    Tensor out = empty_on(self.sizes().vec(), out_dtype, index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclScalarRef dimr = args.scalar(Scalar(axis), DType::Int32);
+    const AclTensorRef or_ = args.tensor(out);
+    api.run(index, xr, dimr, acl_out, or_);
+    return out;
+}
+
+std::tuple<Tensor, Tensor> cum_extreme(const Tensor& self, int64_t dim, const OpApi& api,
+                                        bool want_max) {
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    const bool native = on_device(self) && api.valid() && self.numel() > 0 && axis >= 0 &&
+                        axis < self.dim();
+    if (!native) {
+        return want_max ? cpu_fallback::Kernel<"cummax", sig::cummax>::call(self, dim)
+                        : cpu_fallback::Kernel<"cummin", sig::cummin>::call(self, dim);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    Tensor values = empty_on(self.sizes().vec(), self.dtype(), index);
+    Tensor indices = empty_on(self.sizes().vec(), DType::Int64, index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef vr = args.tensor(values);
+    const AclTensorRef ir = args.tensor(indices);
+    api.run(index, xr, axis, vr, ir);
+    return {values, indices};
+}
+
+std::tuple<Tensor, Tensor> cummax_kernel(const Tensor& self, int64_t dim) {
+    static const OpApi api("aclnnCummax");
+    return cum_extreme(self, dim, api, true);
+}
+
+std::tuple<Tensor, Tensor> cummin_kernel(const Tensor& self, int64_t dim) {
+    static const OpApi api("aclnnCummin");
+    return cum_extreme(self, dim, api, false);
+}
+
+Tensor gather_kernel(const Tensor& self, int64_t dim, const Tensor& index) {
+    static const OpApi api("aclnnGather");
+    const bool native = on_device(self) && on_device(index) && api.valid() &&
+                        is_index_dtype(index.dtype()) && self.dim() == index.dim() &&
+                        self.dim() > 0 && self.numel() > 0;
+    if (!native) {
+        return cpu_fallback::Kernel<"gather", sig::gather>::call(self, dim, index);
+    }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) {
+        return cpu_fallback::Kernel<"gather", sig::gather>::call(self, dim, index);
+    }
+    const int i = index_of(self.device());
+    const Tensor x = dense(self);
+    const Tensor idx = dense(index);
+    Tensor out = empty_on(index.sizes().vec(), self.dtype(), i);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef ir = args.tensor(idx);
+    const AclTensorRef or_ = args.tensor(out);
+    api.run(i, xr, axis, ir, or_);
+    return out;
+}
+
+Tensor index_select_kernel(const Tensor& self, int64_t dim, const Tensor& index) {
+    static const OpApi api("aclnnIndexSelect");
+    const bool native = on_device(self) && on_device(index) && api.valid() &&
+                        is_index_dtype(index.dtype()) && (index.dim() == 0 || index.dim() == 1) &&
+                        self.dim() > 0;
+    if (!native) {
+        return cpu_fallback::Kernel<"index_select", sig::index_select>::call(self, dim, index);
+    }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) {
+        return cpu_fallback::Kernel<"index_select", sig::index_select>::call(self, dim, index);
+    }
+    const int i = index_of(self.device());
+    const Tensor x = dense(self);
+    const Tensor idx = dense(index);
+    std::vector<int64_t> shape = self.sizes().vec();
+    shape[static_cast<size_t>(axis)] = index.dim() == 0 ? 1 : index.numel();
+    Tensor out = empty_on(shape, self.dtype(), i);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef ir = args.tensor(idx);
+    const AclTensorRef or_ = args.tensor(out);
+    api.run(i, xr, axis, ir, or_);
+    return out;
+}
+
+bool native_scatter(const Tensor& self, const Tensor& index, const Tensor& src) {
+    return on_device(self) && on_device(index) && on_device(src) &&
+           is_index_dtype(index.dtype()) && self.dtype() == src.dtype() &&
+           self.dim() == index.dim() && self.dim() == src.dim() && self.dim() > 0;
+}
+
+Tensor scatter_impl(const Tensor& self, int64_t dim, const Tensor& index, const Tensor& src,
+                    int64_t reduce, bool add) {
+    static const OpApi api("aclnnScatter");
+    if (!native_scatter(self, index, src) || !api.valid()) {
+        return add ? cpu_fallback::Kernel<"scatter_add", sig::scatter_add>::call(self, dim, index,
+                                                                                  src)
+                   : cpu_fallback::Kernel<"scatter.src", sig::scatter__src>::call(self, dim, index,
+                                                                                  src);
+    }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) {
+        return add ? cpu_fallback::Kernel<"scatter_add", sig::scatter_add>::call(self, dim, index,
+                                                                                  src)
+                   : cpu_fallback::Kernel<"scatter.src", sig::scatter__src>::call(self, dim, index,
+                                                                                  src);
+    }
+    const int i = index_of(self.device());
+    const Tensor base = dense(self);
+    const Tensor idx = dense(index);
+    const Tensor source = dense(src);
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), i);
+    AclArgs args;
+    const AclTensorRef br = args.tensor(base);
+    const AclTensorRef ir = args.tensor(idx);
+    const AclTensorRef sr = args.tensor(source);
+    const AclTensorRef or_ = args.tensor(out);
+    api.run(i, br, axis, ir, sr, reduce, or_);
+    return out;
+}
+
+Tensor scatter_src_kernel(const Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
+    return scatter_impl(self, dim, index, src, 0, false);
+}
+
+Tensor scatter_value_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                            const Scalar& value) {
+    static const OpApi api("aclnnScatterValue");
+    if (!on_device(self) || !on_device(index) || !api.valid() || !is_index_dtype(index.dtype()) ||
+        self.dim() != index.dim() || self.dim() == 0) {
+        return cpu_fallback::Kernel<"scatter.value", sig::scatter__value>::call(self, dim, index,
+                                                                                value);
+    }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) {
+        return cpu_fallback::Kernel<"scatter.value", sig::scatter__value>::call(self, dim, index,
+                                                                                value);
+    }
+    const int i = index_of(self.device());
+    const Tensor base = dense(self);
+    const Tensor idx = dense(index);
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), i);
+    AclArgs args;
+    const AclTensorRef br = args.tensor(base);
+    const AclTensorRef ir = args.tensor(idx);
+    const AclTensorRef or_ = args.tensor(out);
+    api.run(i, br, axis, ir, args.scalar(value, self.dtype()), int64_t(0), or_);
+    return out;
+}
+
+Tensor scatter_add_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                          const Tensor& src) {
+    return scatter_impl(self, dim, index, src, 1, true);
+}
+
+// ``scatter_reduce`` with the original values included: the operator's own
+// reduce codes cover sums and products; amax/amin have no dimensional form in
+// the library, so the host implementation handles them.
+Tensor scatter_reduce_impl(const Tensor& self, int64_t dim, const Tensor& index,
+                           const Tensor& src, const std::string& reduce, bool include_self,
+                           bool two) {
+    static const OpApi api("aclnnScatter");
+    int64_t mode = -1;
+    if (reduce == "sum") mode = 1;
+    else if (reduce == "prod") mode = 2;
+    bool native = include_self && mode >= 0 && native_scatter(self, index, src) && api.valid();
+    if (native) {
+        const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+        native = self.dim() > 0 && axis >= 0 && axis < self.dim();
+    }
+    if (!native) {
+        return two ? cpu_fallback::Kernel<"scatter_reduce.two", sig::scatter_reduce__two>::call(
+                         self, dim, index, src, reduce, include_self)
+                   : cpu_fallback::Kernel<"scatter_reduce", sig::scatter_reduce>::call(
+                         self, dim, index, src, reduce, include_self);
+    }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    const int i = index_of(self.device());
+    const Tensor base = dense(self);
+    const Tensor idx = dense(index);
+    const Tensor source = dense(src);
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), i);
+    AclArgs args;
+    const AclTensorRef br = args.tensor(base);
+    const AclTensorRef ir = args.tensor(idx);
+    const AclTensorRef sr = args.tensor(source);
+    const AclTensorRef or_ = args.tensor(out);
+    api.run(i, br, axis, ir, sr, mode, or_);
+    return out;
+}
+
+Tensor scatter_reduce_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                             const Tensor& src, const std::string& reduce, bool include_self) {
+    return scatter_reduce_impl(self, dim, index, src, reduce, include_self, false);
+}
+
+Tensor scatter_reduce_two_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                                 const Tensor& src, const std::string& reduce,
+                                 bool include_self) {
+    return scatter_reduce_impl(self, dim, index, src, reduce, include_self, true);
+}
+
+// -- gcd --------------------------------------------------------------------
+
+Tensor gcd_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnGcd");
+    const bool native = on_device(self) && on_device(other) && api.valid() &&
+                        self.dtype() == other.dtype() &&
+                        (self.dtype() == DType::Int32 || self.dtype() == DType::Int16);
+    if (!native) {
+        return cpu_fallback::Kernel<"gcd", sig::gcd>::call(self, other);
+    }
+    // Broadcast to the result shape the front end expects.
+    std::vector<int64_t> shape = self.sizes().vec();
+    const auto& os = other.sizes();
+    if (os.size() > shape.size()) shape.insert(shape.begin(), os.size() - shape.size(), 1);
+    const size_t offset = shape.size() - os.size();
+    for (size_t i = 0; i < os.size(); ++i) {
+        const size_t j = offset + i;
+        if (shape[j] != os[i]) {
+            if (shape[j] == 1) {
+                shape[j] = os[i];
+            } else if (os[i] != 1) {
+                return cpu_fallback::Kernel<"gcd", sig::gcd>::call(self, other);
+            }
+        }
+    }
+    const int i = index_of(self.device());
+    const Tensor a = dense(self);
+    const Tensor b = dense(other);
+    Tensor out = empty_on(shape, self.dtype(), i);
+    AclArgs args;
+    const AclTensorRef ar = args.tensor(a);
+    const AclTensorRef br = args.tensor(b);
+    const AclTensorRef or_ = args.tensor(out);
+    api.run(i, ar, br, or_);
+    return out;
+}
+
+// -- sort / topk ------------------------------------------------------------
+
+bool sortable(DType dtype) {
+    return dtype == DType::Float16 || dtype == DType::Float32 || dtype == DType::Int8 ||
+           dtype == DType::Int16 || dtype == DType::Int32 || dtype == DType::Int64 ||
+           dtype == DType::UInt8;
+}
+
+std::tuple<Tensor, Tensor> sort_impl(const Tensor& self, int64_t dim, bool descending,
+                                     bool stable) {
+    static const OpApi api("aclnnSort");
+    const bool bfloat = self.dtype() == DType::BFloat16;
+    bool native = on_device(self) && api.valid() &&
+                  (sortable(self.dtype()) || bfloat) && self.numel() > 0;
+    if (native) {
+        const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+        native = axis >= 0 && axis < self.dim();
+    }
+    if (!native) {
+        return stable
+                   ? cpu_fallback::Kernel<"sort.stable", sig::sort__stable>::call(
+                         self, std::optional<bool>(true), dim, descending)
+                   : cpu_fallback::Kernel<"sort", sig::sort>::call(self, dim, descending);
+    }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    const int i = index_of(self.device());
+    const Tensor dense_self = dense(self);
+    const Tensor x = bfloat ? cast_on_device(dense_self, DType::Float32) : dense_self;
+    Tensor values = empty_on(self.sizes().vec(), bfloat ? DType::Float32 : self.dtype(), i);
+    Tensor indices = empty_on(self.sizes().vec(), DType::Int64, i);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef vr = args.tensor(values);
+    const AclTensorRef ir = args.tensor(indices);
+    api.run(i, xr, stable, axis, descending, vr, ir);
+    if (bfloat) values = cast_on_device(values, DType::BFloat16);
+    return {values, indices};
+}
+
+std::tuple<Tensor, Tensor> sort_kernel(const Tensor& self, int64_t dim, bool descending) {
+    return sort_impl(self, dim, descending, false);
+}
+
+std::tuple<Tensor, Tensor> sort_stable_kernel(const Tensor& self, std::optional<bool> stable,
+                                              int64_t dim, bool descending) {
+    return sort_impl(self, dim, descending, stable.value_or(false));
+}
+
+std::tuple<Tensor, Tensor> topk_kernel(const Tensor& self, int64_t k, int64_t dim, bool largest,
+                                       bool sorted, int64_t impl) {
+    static const OpApi api("aclnnTopk");
+    const bool bfloat = self.dtype() == DType::BFloat16;
+    bool native = on_device(self) && api.valid() && self.numel() > 0 && k >= 0 &&
+                  (bfloat || sortable(self.dtype()));
+    if (native) {
+        const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+        native = axis >= 0 && axis < self.dim() && k <= self.sizes()[static_cast<size_t>(axis)];
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"topk", sig::topk>::call(self, k, dim, largest, sorted, impl);
+    }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    const int i = index_of(self.device());
+    const Tensor dense_self = dense(self);
+    const Tensor x = bfloat ? cast_on_device(dense_self, DType::Float32) : dense_self;
+    std::vector<int64_t> shape = self.sizes().vec();
+    shape[static_cast<size_t>(axis)] = k;
+    Tensor values = empty_on(shape, bfloat ? DType::Float32 : self.dtype(), i);
+    Tensor indices = empty_on(shape, DType::Int64, i);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef vr = args.tensor(values);
+    const AclTensorRef ir = args.tensor(indices);
+    api.run(i, xr, k, axis, largest, sorted, vr, ir);
+    if (bfloat) values = cast_on_device(values, DType::BFloat16);
+    return {values, indices};
+}
+
+} // namespace
+
+TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
+    m.impl("argmax", static_cast<sig::argmax*>(&argmax_kernel));
+    m.impl("argmin", static_cast<sig::argmin*>(&argmin_kernel));
+    m.impl("cumsum", static_cast<sig::cumsum*>(&cumsum_kernel));
+    m.impl("cumprod", static_cast<sig::cumprod*>(&cumprod_kernel));
+    m.impl("cummax", static_cast<sig::cummax*>(&cummax_kernel));
+    m.impl("cummin", static_cast<sig::cummin*>(&cummin_kernel));
+    m.impl("gather", static_cast<sig::gather*>(&gather_kernel));
+    m.impl("index_select", static_cast<sig::index_select*>(&index_select_kernel));
+    m.impl("scatter.src", static_cast<sig::scatter__src*>(&scatter_src_kernel));
+    m.impl("scatter.value", static_cast<sig::scatter__value*>(&scatter_value_kernel));
+    m.impl("scatter_add", static_cast<sig::scatter_add*>(&scatter_add_kernel));
+    m.impl("scatter_reduce", static_cast<sig::scatter_reduce*>(&scatter_reduce_kernel));
+    m.impl("scatter_reduce.two",
+           static_cast<sig::scatter_reduce__two*>(&scatter_reduce_two_kernel));
+    m.impl("gcd", static_cast<sig::gcd*>(&gcd_kernel));
+    m.impl("sort", static_cast<sig::sort*>(&sort_kernel));
+    m.impl("sort.stable", static_cast<sig::sort__stable*>(&sort_stable_kernel));
+    m.impl("topk", static_cast<sig::topk*>(&topk_kernel));
+}
+
+} // namespace npu
+} // namespace tensorplay

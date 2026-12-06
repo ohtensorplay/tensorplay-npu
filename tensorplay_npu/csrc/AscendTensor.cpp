@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "AscendOpApi.h"
 #include "Dispatcher.h"
 #include "LocalDispatchKeySet.h"
 
@@ -77,6 +78,25 @@ void strided_copy(const Tensor& dst, const Tensor& src) {
         copy_on_device(dst.data_ptr(), src.data_ptr(),
                        static_cast<size_t>(dst.numel()) * esz, index);
         return;
+    }
+    // The operator library moves between arbitrary positive strides on the
+    // device itself, so a layout change stays on the device when both sides
+    // are device tensors.
+    if (dst.device().is_privateuse1() && src.device().is_privateuse1() &&
+        !has_negative_stride(dst) && !has_negative_stride(src) &&
+        !has_zero_stride(dst) && !has_zero_stride(src)) {
+        static const OpApi copy_api("aclnnInplaceCopy");
+        if (copy_api.valid()) {
+            try {
+                AclArgs args;
+                const AclTensorRef dst_ref = args.tensor(dst);
+                const AclTensorRef src_ref = args.tensor(src);
+                copy_api.run(index, dst_ref, src_ref);
+                return;
+            } catch (...) {
+                // Shape or types the operator refuses keep the host path.
+            }
+        }
     }
     // The layout work happens on the host: both sides move as the byte box
     // their view can name, so a strided write keeps the bytes between the

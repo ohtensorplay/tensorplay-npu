@@ -44,7 +44,7 @@ npu = "tensorplay_npu:_autoload"
 npu = "tensorplay_npu.compiler.backend:backend"
 
 [tool.setuptools]
-packages = ["tensorplay_npu", "tensorplay_npu.compiler"]
+packages = ["tensorplay_npu", "tensorplay_npu.compiler", "tensorplay_npu.utils"]
 
 [tool.setuptools.package-data]
 # The native sources ship with the package and are compiled against the

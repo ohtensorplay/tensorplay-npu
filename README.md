@@ -128,6 +128,8 @@ The backend implements the hot paths natively on the device:
 | Binary | `add`/`sub`/`mul`/`div` with broadcasting, in-place and scalar forms, `pow` (tensor-scalar), `rsub` |
 | Unary | `exp`, `log`, `sqrt`, `rsqrt`, `neg`, `abs`, `relu`, `sigmoid`, `tanh`, `silu`, `gelu` and their backward kernels |
 | Blas | `mm`, `addmm`, `bmm`, `matmul`, `linear` (transposed operands read in place) |
+| Normalization | `rms_norm` (with `_fused_rms_norm` and its backward), `native_layer_norm` (with backward), `nll_loss` / `nll_loss_forward` / `nll_loss_backward` over channel-first 1-D–5-D input |
+| Indexing | `argmax`/`argmin`, `gather`, `index_select`, `scatter.src`/`.value`, `scatter_add`, `scatter_reduce` (`sum`/`prod` on device, `amin`/`amax` on the host), `cumsum`/`cumprod`, `cummax`/`cummin`, `sort`/`topk`, `gcd` |
 | Reduce | `sum`, `mean`, `softmax`/`log_softmax` with backward |
 | Profiling | per-operation device time, device memory events |
 
@@ -135,6 +137,47 @@ The device computes in `float32`, `float16` and `bfloat16`.  Everything else
 runs on the host through `cpu_fallback::register_host_fallbacks`, so **every
 model runs**; data types the device does not take (integers, `float64`,
 `bool`) take the host path as well.
+
+## Custom operators (Ascend C)
+
+Ascend has no "fatbin launched from the host" path: an operator is either an
+`aclnn` entry point or a device image produced by `bisheng`.  That gives two
+levels of entry.
+
+**Write an AscendC kernel**: `tensorplay_npu.utils.cpp_extension` compiles
+`.asc` (`bisheng -x asc --npu-arch=...`) and `.cpp` (host g++), and links the
+result with `bisheng`.  JIT uses `load` / `load_inline`; AOT uses
+`AscendExtension` + `BuildExtension`.  The SoC target must be explicit:
+`npu_arch="dav-2201"`, `TP_NPU_ARCH`, or derived from `ASCEND_SOC_VERSION`
+(910 -> `dav-2201`, 950 -> `dav-3510`); an unknown SoC is an error rather than
+a possibly wrong binary.  `dlink=True` compiles `.asc` with `-dc` for
+cross-translation-unit device symbols.
+
+**Reuse a pre-built custom-op package**: register the `libcust_ops.so` produced
+by the CANN custom-op project through `load_custom_ops` below.
+
+
+Operators the toolkit does not ship can still run on the device as Ascend C
+custom operators: shared libraries built with the CANN custom-op project that
+export the same two `aclnn` entry points as the toolkit operator libraries.
+Register them and their entry points join the operator-library lookup:
+
+```python
+import tensorplay_npu
+
+tensorplay_npu.load()  # the backend must be loaded first
+tensorplay_npu.load_custom_ops("libcust_ops.so")
+# or a full path: tensorplay_npu.load_custom_ops("/opt/ops/libcust_myop.so")
+```
+
+`load_custom_ops` takes one or more library paths or bare names, and bare names
+are searched like the toolkit libraries.  After loading, call the op through
+TensorPlay's dispatch or a kernel wrapper that names `aclnn<Op>`: a wrapper
+compiled against this backend resolves `aclnnMyOp` from the custom library the
+same way it resolves `aclnnAdd` from the toolkit.  Libraries can also be seeded
+through the `TENSORPLAY_NPU_CUSTOM_OPS` environment variable, a `:`-separated
+list read on first use, and every load drops the resolved-symbol cache so names
+that failed to resolve earlier are still satisfied afterwards.
 
 ## Graph compilation (Ascend)
 
@@ -223,6 +266,17 @@ cd <tensorplay-repo>
 python benchmark/bench_npu_vs_torch.py --per-case
 ```
 
+### CANN-Bench case coverage
+
+The `cann-bench` level-2 sets and `tasks/level3/top_k` — RmsNorm,
+CrossEntropyLoss, ArgMax, Cummin, Gather, Gcd, Scatter and TopK — run on the
+device.  158 of 160 golden cases agree exactly or within tolerance.  The two
+Gcd exceptions are int16/int32 inputs where the benchmark's golden widens to
+int64 to avoid overflow, so the result for the original dtype differs from
+that reference.  Scatter `amin`/`amax` run on the host; the device has no
+corresponding operator and the Gcd timing is not reported because the device
+int16 kernel hangs.
+
 ## Profiling
 
 ```python
@@ -254,6 +308,8 @@ event pairs are the device timeline.
 | `tensorplay_npu/csrc/UnaryKernels.cpp` | exp/log/sqrt/..., activations and their backward kernels |
 | `tensorplay_npu/csrc/MatmulKernels.cpp` | `mm`, `addmm`, `bmm`, `matmul`, `linear` |
 | `tensorplay_npu/csrc/ReduceKernels.cpp` | `sum`, `mean`, softmax/log-softmax with backward |
+| `tensorplay_npu/csrc/NormalizationKernels.cpp` | RMSNorm, LayerNorm and NLLLoss forward/backward |
+| `tensorplay_npu/csrc/IndexKernels.cpp` | argmax/argmin, scans, gather/scatter/index_select, sort/topk, gcd |
 | `tensorplay_npu/csrc/NPUProfiler.cpp` | profiler device time: an event pair around each operation |
 | `tensorplay_npu/csrc/Module.cpp` | C entry points: host fallbacks, memory statistics |
 | `tensorplay_npu/compiler/` | graph backend: ONNX down-lowering, the ATC build, a content-addressed model cache, NPU execution |

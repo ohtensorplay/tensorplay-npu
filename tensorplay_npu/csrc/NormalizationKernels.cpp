@@ -1,0 +1,641 @@
+// Normalization and loss operators: RMSNorm, LayerNorm and the negative
+// log-likelihood forward/backward pair behind cross entropy, through the
+// Ascend operator library.
+//
+// The composite front ends (``rms_norm``, ``nll_loss``) keep a device kernel
+// of their own so inference never drops to the host; under autograd the
+// composite implementation runs instead and reaches the fused primitives
+// below, whose derivatives the generated autograd layer knows.
+
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <vector>
+
+#include "AscendOpApi.h"
+#include "AscendTensor.h"
+#include "CpuFallback.h"
+#include "Dispatcher.h"
+#include "tensorplay/ops/KernelSignatures.h"
+
+namespace tensorplay {
+namespace npu {
+
+namespace {
+
+namespace sig = kernel_signatures;
+
+// Product of a shape's entries.
+int64_t product(const std::vector<int64_t>& shape) {
+    int64_t n = 1;
+    for (int64_t d : shape) n *= d;
+    return n;
+}
+
+// The trailing dimensions a normalized shape names must be exactly the
+// trailing dimensions of the input.
+bool trailing_shape_matches(const Tensor& input, const std::vector<int64_t>& normalized) {
+    if (normalized.empty() || static_cast<int64_t>(normalized.size()) > input.dim()) return false;
+    const int64_t offset = input.dim() - static_cast<int64_t>(normalized.size());
+    for (size_t i = 0; i < normalized.size(); ++i) {
+        if (input.sizes()[static_cast<size_t>(offset) + i] != normalized[i]) return false;
+    }
+    return true;
+}
+
+bool native_float_on_device(const Tensor& t) {
+    return t.device().is_privateuse1() && is_native_float(t.dtype()) && t.dim() <= kMaxAclDims &&
+           !has_negative_stride(t);
+}
+
+// ``t`` filled with one scalar value; used where an operator requires an
+// operand the front end left out (an all-ones gamma for weightless RMSNorm).
+Tensor full_on(const std::vector<int64_t>& shape, DType dtype, int index, const Scalar& value) {
+    Tensor out = empty_on(shape, dtype, index);
+    if (out.numel() == 0) return out;
+    static const OpApi fill("aclnnInplaceFillScalar");
+    TP_CHECK(fill.valid(), "aclnnInplaceFillScalar is missing from the operator library");
+    AclArgs args;
+    const AclTensorRef self = args.tensor(out);
+    fill.run(index, self, args.scalar(value, dtype));
+    return out;
+}
+
+// An all-ones vector of ``width`` handed to operators that require the
+// operand the front end omitted.  The tensor is constant, so one copy per
+// width/type/device is reused instead of filling it on every call; the slot
+// is deliberately leaked so its storage outlives the runtime teardown.
+Tensor ones_on(int64_t width, DType dtype, int index) {
+    static std::mutex mutex;
+    static Tensor* slot = new Tensor();
+    static int64_t cached_width = -1;
+    static int cached_device = -1;
+    static DType cached_dtype = DType::Undefined;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (slot->defined() && cached_width == width && cached_device == index &&
+        cached_dtype == dtype) {
+        return *slot;
+    }
+    *slot = width == 0 ? empty_on({0}, dtype, index)
+                       : full_on({width}, dtype, index, Scalar(1.0));
+    cached_width = width;
+    cached_device = index;
+    cached_dtype = dtype;
+    return *slot;
+}
+
+// The default epsilon the composite front end uses when none is given: the
+// machine epsilon of the type the normalization computes in.
+double default_eps(DType dtype) {
+    return dtype == DType::Float64 ? 2.220446049250313e-16 : 1.1920928955078125e-07;
+}
+
+const OpApi& rms_norm_api() {
+    static const OpApi api("aclnnRmsNorm");
+    return api;
+}
+
+const OpApi& rms_norm_grad_api() {
+    static const OpApi api("aclnnRmsNormGrad");
+    return api;
+}
+
+// Flatten the normalized dimensions of a contiguous tensor into one axis.
+Tensor flatten_trailing(const Tensor& x, int64_t count) {
+    const int64_t prefix = x.dim() - count;
+    std::vector<int64_t> flat;
+    flat.reserve(static_cast<size_t>(prefix) + 1);
+    for (int64_t i = 0; i < prefix; ++i) flat.push_back(x.sizes()[static_cast<size_t>(i)]);
+    if (count == 1) {
+        flat.push_back(x.sizes()[static_cast<size_t>(x.dim() - 1)]);
+    } else {
+        std::vector<int64_t> tail;
+        tail.reserve(static_cast<size_t>(count));
+        for (int64_t i = prefix; i < x.dim(); ++i)
+            tail.push_back(x.sizes()[static_cast<size_t>(i)]);
+        flat.push_back(product(tail));
+    }
+    return x.view(flat);
+}
+
+// RMSNorm over the trailing ``count`` dimensions; returns the normalized
+// tensor and the reciprocal RMS, with the trailing dimensions read as ones.
+std::tuple<Tensor, Tensor> rms_norm_impl(const Tensor& input, const std::vector<int64_t>& shape,
+                                         const std::optional<Tensor>& weight,
+                                         std::optional<double> eps) {
+    const int64_t count = static_cast<int64_t>(shape.size());
+    TP_CHECK(trailing_shape_matches(input, shape), "rms_norm: the normalized shape is not a "
+                                                   "trailing shape of the input");
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    const Tensor x = input.is_contiguous() ? input : contiguous_on_device(input);
+    const Tensor xf = flatten_trailing(x, count);
+    const int64_t width = xf.sizes()[static_cast<size_t>(xf.dim() - 1)];
+
+    Tensor gamma = ones_on(width, dtype, index);
+    if (weight.has_value() && weight->defined()) {
+        const Tensor& w = *weight;
+        TP_CHECK(w.dtype() == dtype, "rms_norm: weight dtype must match the input");
+        TP_CHECK(w.numel() == width, "rms_norm: weight size must match the normalized width");
+        gamma = w.is_contiguous() ? w : contiguous_on_device(w);
+        gamma = gamma.view({width});
+    }
+
+    std::vector<int64_t> rstd_shape;
+    rstd_shape.reserve(static_cast<size_t>(input.dim()));
+    for (int64_t i = 0; i < input.dim() - count; ++i)
+        rstd_shape.push_back(input.sizes()[static_cast<size_t>(i)]);
+    for (int64_t i = 0; i < count; ++i) rstd_shape.push_back(1);
+
+    Tensor yf = empty_on(xf.sizes().vec(), dtype, index);
+    std::vector<int64_t> rstd_flat_shape = xf.sizes().vec();
+    rstd_flat_shape.back() = 1;
+    // The operator keeps the reciprocal RMS in float32 for reduced-precision
+    // inputs.
+    Tensor rstd_flat = empty_on(rstd_flat_shape, DType::Float32, index);
+    if (yf.numel() != 0) {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(xf);
+        const AclTensorRef gr = args.tensor(gamma);
+        const AclTensorRef yr = args.tensor(yf);
+        const AclTensorRef rr = args.tensor(rstd_flat);
+        rms_norm_api().run(index, xr, gr, eps.value_or(default_eps(dtype)), yr, rr);
+    }
+    return {yf.view(input.sizes().vec()), rstd_flat.view(rstd_shape)};
+}
+
+Tensor rms_norm_kernel(const Tensor& input, const std::vector<int64_t>& shape,
+                       const std::optional<Tensor>& weight, std::optional<double> eps) {
+    bool native = native_float_on_device(input) && input.is_contiguous() &&
+                  input.numel() > 0 && trailing_shape_matches(input, shape) &&
+                  rms_norm_api().valid();
+    if (native && weight.has_value() && weight->defined()) {
+        native = native_float_on_device(*weight) && weight->dtype() == input.dtype() &&
+                 weight->is_contiguous() && weight->numel() == product(shape);
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"rms_norm", sig::rms_norm>::call(input, shape, weight, eps);
+    }
+    return std::get<0>(rms_norm_impl(input, shape, weight, eps));
+}
+
+std::tuple<Tensor, Tensor> fused_rms_norm_kernel(const Tensor& input,
+                                                 const std::vector<int64_t>& shape,
+                                                 const std::optional<Tensor>& weight,
+                                                 std::optional<double> eps) {
+    bool native = native_float_on_device(input) && input.is_contiguous() &&
+                  input.numel() > 0 && trailing_shape_matches(input, shape) &&
+                  rms_norm_api().valid();
+    if (native && weight.has_value() && weight->defined()) {
+        native = native_float_on_device(*weight) && weight->dtype() == input.dtype() &&
+                 weight->is_contiguous() && weight->numel() == product(shape);
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"_fused_rms_norm", sig::_fused_rms_norm>::call(
+            input, shape, weight, eps);
+    }
+    return rms_norm_impl(input, shape, weight, eps);
+}
+
+std::tuple<Tensor, Tensor> fused_rms_norm_backward_kernel(
+    const Tensor& grad_out, const Tensor& input, const std::vector<int64_t>& shape,
+    const Tensor& rstd, const std::optional<Tensor>& weight, const std::vector<bool>& mask) {
+    const bool want_x = mask.size() > 0 && mask[0];
+    const bool want_w = mask.size() > 1 && mask[1];
+    const bool native = native_float_on_device(input) && input.is_contiguous() &&
+                        input.numel() > 0 && native_float_on_device(grad_out) &&
+                        grad_out.dtype() == input.dtype() && native_float_on_device(rstd) &&
+                        trailing_shape_matches(input, shape) &&
+                        rms_norm_grad_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"_fused_rms_norm_backward",
+                                    sig::_fused_rms_norm_backward>::call(
+            grad_out, input, shape, rstd, weight, mask);
+    }
+    const int64_t count = static_cast<int64_t>(shape.size());
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    const Tensor x = input.is_contiguous() ? input : contiguous_on_device(input);
+    const Tensor xf = flatten_trailing(x, count);
+    const int64_t width = xf.sizes()[static_cast<size_t>(xf.dim() - 1)];
+    const Tensor dy = grad_out.is_contiguous() ? grad_out : contiguous_on_device(grad_out);
+    const Tensor dyf = flatten_trailing(dy, count);
+
+    Tensor gamma = ones_on(width, dtype, index);
+    std::vector<int64_t> normalized;
+    normalized.reserve(static_cast<size_t>(count));
+    for (int64_t i = 0; i < count; ++i)
+        normalized.push_back(input.sizes()[static_cast<size_t>(input.dim() - count + i)]);
+    if (weight.has_value() && weight->defined()) {
+        const Tensor& w = *weight;
+        TP_CHECK(w.dtype() == dtype, "rms_norm: weight dtype must match the input");
+        gamma = w.is_contiguous() ? w : contiguous_on_device(w);
+        gamma = gamma.view({width});
+    }
+
+    std::vector<int64_t> rstd_flat_shape = xf.sizes().vec();
+    rstd_flat_shape.back() = 1;
+    const Tensor rstd_flat = rstd.is_contiguous()
+                                 ? rstd.view(rstd_flat_shape)
+                                 : contiguous_on_device(rstd).view(rstd_flat_shape);
+    Tensor dxf = empty_on(xf.sizes().vec(), dtype, index);
+    Tensor dwf = empty_on({width}, dtype, index);
+    if (dxf.numel() != 0) {
+        AclArgs args;
+        const AclTensorRef dyr = args.tensor(dyf);
+        const AclTensorRef xr = args.tensor(xf);
+        const AclTensorRef rr = args.tensor(rstd_flat);
+        const AclTensorRef gr = args.tensor(gamma);
+        const AclTensorRef dxr = args.tensor(dxf);
+        const AclTensorRef dwr = args.tensor(dwf);
+        rms_norm_grad_api().run(index, dyr, xr, rr, gr, dxr, dwr);
+    }
+    Tensor grad_input = want_x ? dxf.view(input.sizes().vec()) : Tensor();
+    Tensor grad_weight;
+    if (want_w) {
+        grad_weight = weight.has_value() && weight->defined()
+                          ? dwf.view(normalized)
+                          : Tensor();
+    }
+    return {grad_input, grad_weight};
+}
+
+const OpApi& layer_norm_api() {
+    static const OpApi api("aclnnLayerNorm");
+    return api;
+}
+
+const OpApi& layer_norm_backward_api() {
+    static const OpApi api("aclnnLayerNormBackward");
+    return api;
+}
+
+std::tuple<Tensor, Tensor, Tensor> layer_norm_impl(const Tensor& input,
+                                                   const std::vector<int64_t>& shape,
+                                                   const std::optional<Tensor>& weight,
+                                                   const std::optional<Tensor>& bias, double eps) {
+    const int64_t count = static_cast<int64_t>(shape.size());
+    TP_CHECK(trailing_shape_matches(input, shape), "layer_norm: the normalized shape is not a "
+                                                   "trailing shape of the input");
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    const Tensor x = input.is_contiguous() ? input : contiguous_on_device(input);
+
+    std::vector<int64_t> stats_shape;
+    stats_shape.reserve(static_cast<size_t>(input.dim()));
+    for (int64_t i = 0; i < input.dim() - count; ++i)
+        stats_shape.push_back(input.sizes()[static_cast<size_t>(i)]);
+    for (int64_t i = 0; i < count; ++i) stats_shape.push_back(1);
+
+    Tensor y = empty_on(input.sizes().vec(), dtype, index);
+    // The mean and reciprocal standard deviation stay in float32 for
+    // reduced-precision inputs.
+    Tensor mean = empty_on(stats_shape, DType::Float32, index);
+    Tensor rstd = empty_on(stats_shape, DType::Float32, index);
+    if (x.numel() != 0) {
+        std::optional<Tensor> w = weight;
+        std::optional<Tensor> b = bias;
+        if (w.has_value() && w->defined() && !w->is_contiguous()) w = contiguous_on_device(*w);
+        if (b.has_value() && b->defined() && !b->is_contiguous()) b = contiguous_on_device(*b);
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(x);
+        const AclIntArrayRef sr = args.ints(shape);
+        const AclMaybeTensorRef wr = args.maybe_tensor(w);
+        const AclMaybeTensorRef br = args.maybe_tensor(b);
+        const AclTensorRef yr = args.tensor(y);
+        const AclTensorRef mr = args.tensor(mean);
+        const AclTensorRef rr = args.tensor(rstd);
+        layer_norm_api().run(index, xr, sr, wr, br, eps, yr, mr, rr);
+    }
+    return {y, mean, rstd};
+}
+
+std::tuple<Tensor, Tensor, Tensor> layer_norm_kernel(const Tensor& input,
+                                                    const std::vector<int64_t>& normalized_shape,
+                                                    const std::optional<Tensor>& weight,
+                                                    const std::optional<Tensor>& bias, double eps) {
+    bool native = native_float_on_device(input) && input.is_contiguous() &&
+                  input.numel() > 0 && trailing_shape_matches(input, normalized_shape) &&
+                  layer_norm_api().valid();
+    if (native && weight.has_value() && weight->defined()) {
+        native = native_float_on_device(*weight) && weight->dtype() == input.dtype();
+    }
+    if (native && bias.has_value() && bias->defined()) {
+        native = native_float_on_device(*bias) && bias->dtype() == input.dtype();
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"native_layer_norm", sig::native_layer_norm>::call(
+            input, normalized_shape, weight, bias, eps);
+    }
+    return layer_norm_impl(input, normalized_shape, weight, bias, eps);
+}
+
+std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_kernel(
+    const Tensor& grad_out, const Tensor& input, const std::vector<int64_t>& normalized_shape,
+    const Tensor& mean, const Tensor& rstd, const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias, const std::vector<bool>& mask) {
+    const bool want_x = mask.size() > 0 && mask[0];
+    const bool want_w = mask.size() > 1 && mask[1];
+    const bool want_b = mask.size() > 2 && mask[2];
+    const bool native = native_float_on_device(input) && input.is_contiguous() &&
+                        input.numel() > 0 && native_float_on_device(grad_out) &&
+                        grad_out.dtype() == input.dtype() && native_float_on_device(mean) &&
+                        native_float_on_device(rstd) &&
+                        trailing_shape_matches(input, normalized_shape) &&
+                        layer_norm_backward_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"native_layer_norm_backward",
+                                    sig::native_layer_norm_backward>::call(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, mask);
+    }
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    const Tensor x = input.is_contiguous() ? input : contiguous_on_device(input);
+    const Tensor dy = grad_out.is_contiguous() ? grad_out : contiguous_on_device(grad_out);
+
+    Tensor dx = empty_on(input.sizes().vec(), dtype, index);
+    Tensor dw = empty_on(normalized_shape, dtype, index);
+    Tensor db = empty_on(normalized_shape, dtype, index);
+    std::optional<Tensor> w = weight;
+    std::optional<Tensor> b = bias;
+    if (w.has_value() && w->defined() && !w->is_contiguous()) w = contiguous_on_device(*w);
+    if (b.has_value() && b->defined() && !b->is_contiguous()) b = contiguous_on_device(*b);
+    if (dx.numel() != 0) {
+        const Tensor mc = mean.is_contiguous() ? mean : contiguous_on_device(mean);
+        const Tensor rc = rstd.is_contiguous() ? rstd : contiguous_on_device(rstd);
+        AclArgs args;
+        const AclTensorRef dyr = args.tensor(dy);
+        const AclTensorRef xr = args.tensor(x);
+        const AclIntArrayRef sr = args.ints(normalized_shape);
+        const AclTensorRef mr = args.tensor(mc);
+        const AclTensorRef rr = args.tensor(rc);
+        const AclMaybeTensorRef wr = args.maybe_tensor(w);
+        const AclMaybeTensorRef br = args.maybe_tensor(b);
+        const AclBoolArrayRef or_ = args.bools(mask);
+        const AclTensorRef dxr = args.tensor(dx);
+        const AclTensorRef dwr = args.tensor(dw);
+        const AclTensorRef dbr = args.tensor(db);
+        layer_norm_backward_api().run(index, dyr, xr, sr, mr, rr, wr, br, or_, dxr, dwr, dbr);
+    }
+    return {want_x ? dx : Tensor(), want_w ? dw : Tensor(), want_b ? db : Tensor()};
+}
+
+const OpApi& nll_loss_api() {
+    static const OpApi api("aclnnNLLLoss");
+    return api;
+}
+
+const OpApi& nll_loss_backward_api() {
+    static const OpApi api("aclnnNLLLossBackward");
+    return api;
+}
+
+// Number of classes along the channel dimension: C for (N, C, ..), or the
+// only dimension for a 1-D input.
+int64_t nll_classes(const Tensor& self) {
+    return self.dim() == 1 ? self.sizes()[0] : self.sizes()[1];
+}
+
+bool native_nll_loss(const Tensor& self, const Tensor& target, const std::optional<Tensor>& weight,
+                     const OpApi& api) {
+    if (!self.device().is_privateuse1() || !target.device().is_privateuse1()) return false;
+    if (!is_native_float(self.dtype()) || self.dim() == 0 || self.numel() == 0) return false;
+    if (target.dtype() != DType::Int64) return false;
+    // NLLLoss reads channel-first input: (N, C) or (N, C, d1..dk), with the
+    // target (N) or (N, d1..dk); a 1-D input takes a scalar target.
+    if (target.dim() != self.dim() - 1) return false;
+    if (self.dim() == 1) {
+        if (target.numel() != 1) return false;
+    } else {
+        if (target.sizes()[0] != self.sizes()[0]) return false;
+        for (int64_t i = 2; i < self.dim(); ++i) {
+            if (target.sizes()[static_cast<size_t>(i - 1)] != self.sizes()[static_cast<size_t>(i)])
+                return false;
+        }
+    }
+    if (has_negative_stride(self) || has_negative_stride(target)) return false;
+    if (weight.has_value() && weight->defined()) {
+        if (!weight->device().is_privateuse1() || !is_native_float(weight->dtype()) ||
+            weight->dim() != 1 || weight->numel() != nll_classes(self)) {
+            return false;
+        }
+    }
+    return api.valid();
+}
+
+// Spatial dimensions move behind the channel one so the operator sees a
+// matrix, then fold back after the reduction.
+std::vector<int64_t> fold_perm(int64_t rank) {
+    std::vector<int64_t> perm;
+    perm.reserve(static_cast<size_t>(rank));
+    perm.push_back(0);
+    for (int64_t i = 2; i < rank; ++i) perm.push_back(i);
+    perm.push_back(1);
+    return perm;
+}
+
+// The channel-first operands folded to the two-dimensional form the operator
+// reads: spatial dimensions join the batch, leaving (M, C) and (M,).
+struct NllFolded {
+    Tensor x;
+    Tensor target;
+    std::vector<int64_t> output_shape;
+    int64_t batch = 0;
+};
+
+NllFolded fold_nll(const Tensor& self, const Tensor& target) {
+    NllFolded folded;
+    const Tensor x = self.is_contiguous() ? self : contiguous_on_device(self);
+    const Tensor t = target.is_contiguous() ? target : contiguous_on_device(target);
+    folded.output_shape = target.sizes().vec();
+    if (self.dim() <= 2) {
+        folded.x = self.dim() == 1 ? x.view({1, x.sizes()[0]}) : x;
+        folded.target = t.view({t.numel()});
+        folded.batch = folded.target.numel();
+        return folded;
+    }
+    // (N, C, d1..dk) -> (N, d1..dk, C) -> (N * prod(d), C)
+    const Tensor moved = x.permute(fold_perm(self.dim()));
+    const Tensor flat = contiguous_on_device(moved);
+    std::vector<int64_t> flat_shape;
+    flat_shape.push_back(x.sizes()[0]);
+    for (int64_t i = 2; i < self.dim(); ++i)
+        flat_shape.push_back(x.sizes()[static_cast<size_t>(i)]);
+    flat_shape.push_back(x.sizes()[1]);
+    folded.x = flat.view(flat_shape).view({-1, x.sizes()[1]});
+    folded.target = t.view({t.numel()});
+    folded.batch = folded.target.numel();
+    return folded;
+}
+
+// Gradient in the original rank from one shaped like the folded operands.
+Tensor unfold_nll_grad(const Tensor& flat, const Tensor& self) {
+    if (self.dim() <= 2) return flat.view(self.sizes().vec());
+    std::vector<int64_t> moved_shape;
+    moved_shape.push_back(self.sizes()[0]);
+    for (int64_t i = 2; i < self.dim(); ++i)
+        moved_shape.push_back(self.sizes()[static_cast<size_t>(i)]);
+    moved_shape.push_back(self.sizes()[1]);
+    const std::vector<int64_t> perm = fold_perm(self.dim());
+    std::vector<int64_t> inverse(perm.size(), 0);
+    for (size_t i = 0; i < perm.size(); ++i)
+        inverse[static_cast<size_t>(perm[i])] = static_cast<int64_t>(i);
+    const Tensor moved = flat.view(moved_shape).permute(inverse);
+    return contiguous_on_device(moved).view(self.sizes().vec());
+}
+
+std::tuple<Tensor, Tensor> nll_loss_forward_impl(const Tensor& self, const Tensor& target,
+                                                 const std::optional<Tensor>& weight,
+                                                 int64_t reduction, int64_t ignore_index) {
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    const NllFolded folded = fold_nll(self, target);
+    std::optional<Tensor> w = weight;
+    if (w.has_value() && w->defined() && !w->is_contiguous()) w = contiguous_on_device(*w);
+    if (!w.has_value() || !w->defined()) {
+        // The operator requires a class-weight tensor; all-ones is the
+        // unweighted loss the front end describes.
+        w = ones_on(nll_classes(self), dtype, index);
+    }
+
+    const bool scalar_out = reduction != 0;
+    Tensor out = empty_on(scalar_out ? std::vector<int64_t>{1}
+                                     : std::vector<int64_t>{folded.batch},
+                          dtype, index);
+    Tensor total = empty_on({1}, dtype, index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(folded.x);
+    const AclTensorRef tr = args.tensor(folded.target);
+    const AclMaybeTensorRef wr = args.maybe_tensor(w);
+    const AclTensorRef or_ = args.tensor(out);
+    const AclTensorRef twr = args.tensor(total);
+    nll_loss_api().run(index, xr, tr, wr, reduction, ignore_index, or_, twr);
+    // The loss and total weight are scalars; the operator's descriptors carry
+    // one element, so the views hand back the same storage with the scalar
+    // rank.
+    const Tensor loss = scalar_out ? out.view({}) : out.view(folded.output_shape);
+    return {loss, total.view({})};
+}
+
+std::tuple<Tensor, Tensor> nll_loss_kernel(const Tensor& self, const Tensor& target,
+                                           const std::optional<Tensor>& weight, int64_t reduction,
+                                           int64_t ignore_index) {
+    if (!native_nll_loss(self, target, weight, nll_loss_api())) {
+        return cpu_fallback::Kernel<"nll_loss", sig::nll_loss>::call(self, target, weight,
+                                                                     reduction, ignore_index);
+    }
+    return nll_loss_forward_impl(self, target, weight, reduction, ignore_index);
+}
+
+std::tuple<Tensor, Tensor> nll_loss_forward_kernel(const Tensor& self, const Tensor& target,
+                                                   const std::optional<Tensor>& weight,
+                                                   int64_t reduction, int64_t ignore_index) {
+    if (!native_nll_loss(self, target, weight, nll_loss_api())) {
+        return cpu_fallback::Kernel<"nll_loss_forward", sig::nll_loss_forward>::call(
+            self, target, weight, reduction, ignore_index);
+    }
+    return nll_loss_forward_impl(self, target, weight, reduction, ignore_index);
+}
+
+Tensor nll_loss_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                const Tensor& target, const std::optional<Tensor>& weight,
+                                int64_t reduction, int64_t ignore_index,
+                                const Tensor& total_weight) {
+    const bool native = native_nll_loss(self, target, weight, nll_loss_backward_api()) &&
+                        total_weight.defined() && total_weight.device().is_privateuse1() &&
+                        is_native_float(total_weight.dtype()) && !has_negative_stride(self) &&
+                        !has_negative_stride(target);
+    if (!native) {
+        return cpu_fallback::Kernel<"nll_loss_backward", sig::nll_loss_backward>::call(
+            grad_output, self, target, weight, reduction, ignore_index, total_weight);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    const NllFolded folded = fold_nll(self, target);
+    Tensor dx = empty_on(self.sizes().vec(), dtype, index);
+    if (dx.numel() != 0) {
+        const Tensor go = grad_output.is_contiguous() ? grad_output
+                                                      : contiguous_on_device(grad_output);
+        const Tensor grad =
+            reduction == 0 ? go.view({folded.batch}) : go;
+        const Tensor tw = total_weight.is_contiguous() ? total_weight
+                                                       : contiguous_on_device(total_weight);
+        std::optional<Tensor> w = weight;
+        if (w.has_value() && w->defined() && !w->is_contiguous()) w = contiguous_on_device(*w);
+        if (!w.has_value() || !w->defined()) {
+            w = ones_on(nll_classes(self), dtype, index);
+        }
+        Tensor dx_flat = empty_on(folded.x.sizes().vec(), dtype, index);
+        AclArgs args;
+        const AclTensorRef gor = args.tensor(grad);
+        const AclTensorRef xr = args.tensor(folded.x);
+        const AclTensorRef tr = args.tensor(folded.target);
+        const AclMaybeTensorRef wr = args.maybe_tensor(w);
+        const AclTensorRef twr = args.tensor(tw);
+        const AclTensorRef dxr = args.tensor(dx_flat);
+        nll_loss_backward_api().run(index, gor, xr, tr, wr, reduction, ignore_index, twr, dxr);
+        dx = unfold_nll_grad(dx_flat, self);
+    }
+    return dx;
+}
+
+// ``nll_loss2d`` is the same reduction for the four-dimensional shape; the
+// front end routes 4-D input here instead of the generic operator.  Like the
+// generic operator it reports the loss together with the total weight.
+std::tuple<Tensor, Tensor> nll_loss2d_kernel(const Tensor& self, const Tensor& target,
+                                             const std::optional<Tensor>& weight,
+                                             int64_t reduction, int64_t ignore_index) {
+    if (!native_nll_loss(self, target, weight, nll_loss_api())) {
+        return cpu_fallback::Kernel<"nll_loss2d", sig::nll_loss2d>::call(
+            self, target, weight, reduction, ignore_index);
+    }
+    return nll_loss_forward_impl(self, target, weight, reduction, ignore_index);
+}
+
+std::tuple<Tensor, Tensor> nll_loss2d_forward_kernel(const Tensor& self, const Tensor& target,
+                                                     const std::optional<Tensor>& weight,
+                                                     int64_t reduction, int64_t ignore_index) {
+    if (!native_nll_loss(self, target, weight, nll_loss_api())) {
+        return cpu_fallback::Kernel<"nll_loss2d_forward", sig::nll_loss2d_forward>::call(
+            self, target, weight, reduction, ignore_index);
+    }
+    return nll_loss_forward_impl(self, target, weight, reduction, ignore_index);
+}
+
+Tensor nll_loss2d_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                  const Tensor& target, const std::optional<Tensor>& weight,
+                                  int64_t reduction, int64_t ignore_index,
+                                  const Tensor& total_weight) {
+    const bool native = native_nll_loss(self, target, weight, nll_loss_backward_api()) &&
+                        total_weight.defined() && total_weight.device().is_privateuse1() &&
+                        is_native_float(total_weight.dtype()) && !has_negative_stride(self) &&
+                        !has_negative_stride(target);
+    if (!native) {
+        return cpu_fallback::Kernel<"nll_loss2d_backward", sig::nll_loss2d_backward>::call(
+            grad_output, self, target, weight, reduction, ignore_index, total_weight);
+    }
+    return nll_loss_backward_kernel(grad_output, self, target, weight, reduction, ignore_index,
+                                    total_weight);
+}
+
+} // namespace
+
+TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUNormalizationKernels) {
+    m.impl("rms_norm", static_cast<sig::rms_norm*>(&rms_norm_kernel));
+    m.impl("_fused_rms_norm", static_cast<sig::_fused_rms_norm*>(&fused_rms_norm_kernel));
+    m.impl("_fused_rms_norm_backward",
+           static_cast<sig::_fused_rms_norm_backward*>(&fused_rms_norm_backward_kernel));
+    m.impl("native_layer_norm", static_cast<sig::native_layer_norm*>(&layer_norm_kernel));
+    m.impl("native_layer_norm_backward",
+           static_cast<sig::native_layer_norm_backward*>(&layer_norm_backward_kernel));
+    m.impl("nll_loss", static_cast<sig::nll_loss*>(&nll_loss_kernel));
+    m.impl("nll_loss_forward", static_cast<sig::nll_loss_forward*>(&nll_loss_forward_kernel));
+    m.impl("nll_loss_backward", static_cast<sig::nll_loss_backward*>(&nll_loss_backward_kernel));
+    m.impl("nll_loss2d", static_cast<sig::nll_loss2d*>(&nll_loss2d_kernel));
+    m.impl("nll_loss2d_forward", static_cast<sig::nll_loss2d_forward*>(&nll_loss2d_forward_kernel));
+    m.impl("nll_loss2d_backward",
+           static_cast<sig::nll_loss2d_backward*>(&nll_loss2d_backward_kernel));
+}
+
+} // namespace npu
+} // namespace tensorplay

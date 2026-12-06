@@ -276,6 +276,31 @@ std::optional<Tensor> rsub_scalar(const Tensor& self, double value, double alpha
 }
 
 Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) {
+    // An Ascend C custom operator registered through load_custom_ops takes
+    // precedence: when its entry points are resolvable it serves plain
+    // elementwise addition (alpha == 1) before the toolkit operator.
+    static const OpApi custom_add("aclnnAddCustom");
+    if (custom_add.valid() && alpha == 1.0) {
+        const DType dtype = self.dtype();
+        if (self.device().is_privateuse1() && other.device().is_privateuse1() &&
+            other.dtype() == dtype && (dtype == DType::Float16 || dtype == DType::Float32) &&
+            !has_negative_stride(self) && !has_negative_stride(other) &&
+            self.dim() <= kMaxAclDims) {
+            const int index = index_of(self.device());
+            const Tensor x = compute_operand(self, dtype);
+            const Tensor y = compute_operand(other, dtype);
+            Tensor out =
+                empty_on(broadcast_shapes(x.sizes(), y.sizes()), dtype, index);
+            if (out.numel() > 0) {
+                AclArgs args;
+                const AclTensorRef xr = args.tensor(x);
+                const AclTensorRef yr = args.tensor(y);
+                const AclTensorRef outr = args.tensor(out);
+                custom_add.run(index, xr, yr, outr);
+            }
+            return out;
+        }
+    }
     if (auto r = binary(self, other, alpha.toDouble(), BinOp::Add, std::nullopt)) return *r;
     return cpu_fallback::Kernel<"add.Tensor", sig::add__Tensor>::call(self, other, alpha);
 }

@@ -319,7 +319,11 @@ def test_profiler_reports_device_time():
         for _ in range(3):
             (a @ a).relu()
     rows = {row.key: row for row in prof.key_averages()}
-    assert rows["mm"].count == 3 and rows["mm"].device_time_total > 0
+    # The core reports matrix multiplication under the dispatcher name, which
+    # has been both ``mm`` and ``matmul`` across releases.
+    mm = rows.get("mm") or rows.get("matmul")
+    assert mm is not None, sorted(rows)
+    assert mm.count == 3 and mm.device_time_total > 0
     assert rows["relu"].device_time_total > 0
     assert "NPU" in prof.key_averages().table(sort_by="device_time_total", row_limit=5)
 

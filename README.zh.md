@@ -120,12 +120,69 @@ print(z.cpu().shape, float(loss.cpu()))
 | 二元 | `add`/`sub`/`mul`/`div`（广播、原地、标量形式）、`pow`（张量-标量）、`rsub` |
 | 一元 | `exp`、`log`、`sqrt`、`rsqrt`、`neg`、`abs`、`relu`、`sigmoid`、`tanh`、`silu`、`gelu` 及其反向内核 |
 | Blas | `mm`、`addmm`、`bmm`、`matmul`、`linear`（原地读转置） |
+| 归一化 | `rms_norm`（含 `_fused_rms_norm` 及其反向）、`native_layer_norm` 及反向、`nll_loss` / `nll_loss_forward` / `nll_loss_backward`（channel-first 1–5 维） |
+| 索引 | `argmax`/`argmin`、`gather`、`index_select`、`scatter.src`/`.value`、`scatter_add`、`scatter_reduce`（`sum`/`prod` 在设备，`amin`/`amax` 在主机）、`cumsum`/`cumprod`、`cummax`/`cummin`、`sort`/`topk`、`gcd` |
 | 归约 | `sum`、`mean`、`softmax`/`log_softmax` 及反向 |
 | 性能剖析 | 逐算子设备时间、设备内存事件 |
 
 设备以 `float32`、`float16` 和 `bfloat16` 计算。其余算子通过
 `cpu_fallback::register_host_fallbacks` 在主机上运行，因此**任何模型都能跑通**；
 设备不支持的数据类型（整数、`float64`、`bool`）同样走主机路径。
+
+## 自定义算子（Ascend C）
+
+Ascend 没有 "fatbin + host 直接 launch" 这条路：算子要么作为 `aclnn` 入口被
+调用，要么由 `bisheng` 编成设备镜像后进入算子库。因此这里有两级入口。
+
+**自己写 AscendC kernel**：`tensorplay_npu.utils.cpp_extension` 编译 `.asc`
+（`bisheng -x asc --npu-arch=...`）与 `.cpp`（宿主 g++），最终链接也由
+`bisheng` 执行。JIT 用 `load` / `load_inline`，AOT 用 `AscendExtension` +
+`BuildExtension`。目标 SoC 必须明确：`npu_arch="dav-2201"`、环境变量
+`TP_NPU_ARCH`，或由 `ASCEND_SOC_VERSION`（910 → `dav-2201`，950 → `dav-3510`）
+推导；未知 SoC 直接报错，不生成可能错误的二进制。`dlink=True` 让 `.asc` 以
+`-dc` 编译，供跨翻译单元的设备符号使用。
+
+```python
+from tensorplay_npu.utils.cpp_extension import AscendExtension, BuildExtension
+from setuptools import setup
+
+setup(
+    name="my_ops",
+    ext_modules=[AscendExtension(
+        "my_ops",
+        sources=["bindings.cpp", "my_ops.asc"],
+        npu_arch="dav-2201",
+        extra_compile_args={"cxx": ["-O2"], "bisheng": ["-O3"]},
+    )],
+    cmdclass={"build_ext": BuildExtension},
+)
+```
+
+产物是普通 `.so`，其中导出的 `aclnn<Op>` 与工具链算子库的入口同构，因此
+TensorPlay 的派发与内核包装器可以按名字解析它。
+
+**复用已编好的 custom-op 包**：CANN custom-op 工程产出的 `libcust_ops.so`
+直接注册，见下文 `load_custom_ops`。
+
+
+工具链没有提供的算子，也可以作为 Ascend C 自定义算子在设备上运行：用 CANN
+custom-op 项目构建的共享库，导出与工具链算子库相同的两个 `aclnn` 入口点。
+注册之后，其入口点即进入算子库查找范围：
+
+```python
+import tensorplay_npu
+
+tensorplay_npu.load()  # 需先加载后端
+tensorplay_npu.load_custom_ops("libcust_ops.so")
+# 或传完整路径：tensorplay_npu.load_custom_ops("/opt/ops/libcust_myop.so")
+```
+
+`load_custom_ops` 接受一个或多个库路径或库名；库名会依次在工具链目录与
+`opp/vendors/*/op_api/lib`（custom-op 工程的安装位置）中查找。加载之后，通过 TensorPlay 的派发机制，或通过命名了 `aclnn<Op>` 的
+内核包装器来调用算子：针对本后端编译的包装器，从自定义库解析 `aclnnMyOp`
+的方式与从工具链解析 `aclnnAdd` 完全相同。库也可以通过
+`TENSORPLAY_NPU_CUSTOM_OPS` 环境变量注入（冒号分隔的列表，首次使用时读取）；
+每次加载都会清空已解析符号的缓存，因此此前解析失败的名称在之后仍能被满足。
 
 ## 图编译（Ascend）
 
@@ -209,6 +266,15 @@ cd <tensorplay仓库>
 python benchmark/bench_npu_vs_torch.py --per-case
 ```
 
+### CANN-Bench 用例覆盖
+
+`cann-bench` 的 level-2 用例集与 `tasks/level3/top_k`——RmsNorm、
+CrossEntropyLoss、ArgMax、Cummin、Gather、Gcd、Scatter 与 TopK——均在设备上
+运行。golden 的 160 个用例中有 158 个精确一致或在容差内一致。两个 Gcd 例外
+是 int16/int32 输入：基准的 golden 改用 int64 计算以避免溢出，因此原 dtype
+的结果与该参考不同。Scatter 的 `amin`/`amax` 在主机执行，设备端没有对应算子；
+Gcd 未给出耗时，因为设备上的 int16 内核会挂起。
+
 ## 性能剖析
 
 ```python
@@ -238,6 +304,8 @@ print(prof.key_averages().table(sort_by="device_time_total", row_limit=10))
 | `tensorplay_npu/csrc/UnaryKernels.cpp` | exp/log/sqrt/...、激活及其反向内核 |
 | `tensorplay_npu/csrc/MatmulKernels.cpp` | `mm`、`addmm`、`bmm`、`matmul`、`linear` |
 | `tensorplay_npu/csrc/ReduceKernels.cpp` | `sum`、`mean`、softmax/log-softmax 及反向 |
+| `tensorplay_npu/csrc/NormalizationKernels.cpp` | RMSNorm、LayerNorm、NLLLoss 的前向与反向 |
+| `tensorplay_npu/csrc/IndexKernels.cpp` | argmax/argmin、扫描、gather/scatter/index_select、sort/topk、gcd |
 | `tensorplay_npu/csrc/NPUProfiler.cpp` | 剖析器设备时间：每个算子前后一对事件 |
 | `tensorplay_npu/csrc/Module.cpp` | C 入口点：主机 fallback、内存统计 |
 | `tensorplay_npu/compiler/` | 图后端：ONNX 下沉、ATC 构建、内容寻址的模型缓存、NPU 执行 |

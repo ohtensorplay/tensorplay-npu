@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "AscendAllocator.h"
+#include "AscendOpApi.h"
 #include "AscendRuntime.h"
 #include "CpuFallback.h"
 
@@ -33,6 +34,17 @@ void tp_npu_memory_stats(int index, int64_t* out) {
 }
 
 void tp_npu_reset_peak_memory_stats(int index) { npu::reset_peak_memory_stats(index); }
+
+// Register shared libraries exporting Ascend C custom operators so their
+// aclnn entry points resolve; ``paths`` is ':'-separated.
+int tp_npu_load_custom_ops(const char* paths) {
+    try {
+        npu::load_custom_op_libraries(paths);
+        return 0;
+    } catch (...) {
+        return 2;
+    }
+}
 
 void tp_npu_empty_cache() { npu::empty_cache(); }
 
