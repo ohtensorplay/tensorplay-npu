@@ -146,5 +146,43 @@ std::pair<size_t, size_t> memory_info(int index) {
     return {free_bytes, total_bytes};
 }
 
+const char* device_name() {
+    runtime_init();
+    const char* name = aclrtGetSocName();
+    return name == nullptr ? "" : name;
+}
+
+uint64_t event_create() {
+    runtime_init();
+    aclrtEvent event = nullptr;
+    if (aclrtCreateEvent(&event) != ACL_SUCCESS) return 0;
+    return reinterpret_cast<uint64_t>(event);
+}
+
+void event_record(uint64_t event, int index) {
+    if (event == 0) return;
+    DeviceGuard guard(index);
+    TP_ACL_CHECK(aclrtRecordEvent(reinterpret_cast<aclrtEvent>(event), stream(index)));
+}
+
+void event_synchronize(uint64_t event) {
+    if (event == 0) return;
+    TP_ACL_CHECK(aclrtSynchronizeEvent(reinterpret_cast<aclrtEvent>(event)));
+}
+
+double event_elapsed_ms(uint64_t start, uint64_t end) {
+    if (start == 0 || end == 0) return 0.0;
+    float milliseconds = 0.0f;
+    TP_ACL_CHECK(aclrtEventElapsedTime(
+        &milliseconds, reinterpret_cast<aclrtEvent>(start),
+        reinterpret_cast<aclrtEvent>(end)));
+    return static_cast<double>(milliseconds);
+}
+
+void event_destroy(uint64_t event) {
+    if (event == 0) return;
+    (void)aclrtDestroyEvent(reinterpret_cast<aclrtEvent>(event));
+}
+
 } // namespace npu
 } // namespace tensorplay

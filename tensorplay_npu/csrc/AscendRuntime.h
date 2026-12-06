@@ -66,5 +66,17 @@ void memset_on_device(void* dst, int32_t value, size_t nbytes, int index);
 // (free, total) bytes of device ``index``.
 std::pair<size_t, size_t> memory_info(int index);
 
+// Name of the SoC this build of the runtime is running on, as the vendor
+// reports it (for example ``Ascend910B4``); empty when it cannot be read.
+const char* device_name();
+
+// Device events: a timestamp recorded on the stream, for timing intervals.
+// The handle is the runtime's own event object; zero means it was not created.
+uint64_t event_create();
+void event_record(uint64_t event, int index);
+void event_synchronize(uint64_t event);
+double event_elapsed_ms(uint64_t start, uint64_t end);
+void event_destroy(uint64_t event);
+
 } // namespace npu
 } // namespace tensorplay

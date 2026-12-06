@@ -48,4 +48,27 @@ int tp_npu_load_custom_ops(const char* paths) {
 
 void tp_npu_empty_cache() { npu::empty_cache(); }
 
+// Raw handle of the stream this backend issues work on, for a kernel launcher
+// that takes the stream as an opaque pointer.  Zero means the stream could not
+// be created.
+uint64_t tp_npu_current_stream(int index) {
+    try {
+        return reinterpret_cast<uint64_t>(npu::stream(index));
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Name the vendor reports for the SoC, or an empty string when unavailable.
+const char* tp_npu_device_name() { return npu::device_name(); }
+
+// Stream-timestamped events used to time compiled kernels.
+uint64_t tp_npu_event_create() { return npu::event_create(); }
+void tp_npu_event_record(uint64_t event, int index) { npu::event_record(event, index); }
+void tp_npu_event_synchronize(uint64_t event) { npu::event_synchronize(event); }
+double tp_npu_event_elapsed_ms(uint64_t start, uint64_t end) {
+    return npu::event_elapsed_ms(start, end);
+}
+void tp_npu_event_destroy(uint64_t event) { npu::event_destroy(event); }
+
 } // extern "C"

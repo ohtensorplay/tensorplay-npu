@@ -80,6 +80,15 @@ def load(verbose: bool = False) -> None:
         lib.tp_npu_device_count.restype = ctypes.c_int
         lib.tp_npu_memory_stats.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int64)]
         lib.tp_npu_reset_peak_memory_stats.argtypes = [ctypes.c_int]
+        lib.tp_npu_current_stream.argtypes = [ctypes.c_int]
+        lib.tp_npu_current_stream.restype = ctypes.c_uint64
+        lib.tp_npu_device_name.restype = ctypes.c_char_p
+        lib.tp_npu_event_create.restype = ctypes.c_uint64
+        lib.tp_npu_event_record.argtypes = [ctypes.c_uint64, ctypes.c_int]
+        lib.tp_npu_event_synchronize.argtypes = [ctypes.c_uint64]
+        lib.tp_npu_event_elapsed_ms.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
+        lib.tp_npu_event_elapsed_ms.restype = ctypes.c_double
+        lib.tp_npu_event_destroy.argtypes = [ctypes.c_uint64]
         _LIB = lib
 
         tp.utils.rename_privateuse1_backend("npu")
@@ -93,6 +102,13 @@ def load(verbose: bool = False) -> None:
             load_custom_ops(
                 *(path for path in custom.split(":") if path), verbose=verbose
             )
+
+        # The compiler writes Triton programs for this device when the Ascend
+        # build of Triton is installed; without it the device keeps the graph
+        # executor and this registration is skipped.
+        from . import _stax_npu
+
+        _stax_npu.register_stax_npu_backend()
 
 
 def _autoload() -> None:
