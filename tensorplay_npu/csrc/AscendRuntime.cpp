@@ -11,8 +11,11 @@ namespace {
 
 constexpr int kMaxDevices = 64;
 
-std::array<std::atomic<aclrtStream>, kMaxDevices> g_streams{};
+std::array<std::atomic<aclrtStream>, kMaxDevices> g_default_streams{};
 std::mutex g_stream_lock;
+// The stream each thread selected per device; a null entry means the
+// device's default stream.
+thread_local std::array<aclrtStream, kMaxDevices> t_current_streams{};
 
 // Bringing the runtime up is a process-wide, one-time step.  A process in
 // which another library already did it answers with an error here; the
@@ -85,23 +88,75 @@ DeviceGuard::~DeviceGuard() {
     }
 }
 
-aclrtStream stream(int index) {
+aclrtStream default_stream(int index) {
     check_index(index);
-    aclrtStream s = g_streams[index].load(std::memory_order_acquire);
+    aclrtStream s = g_default_streams[index].load(std::memory_order_acquire);
     if (s != nullptr) return s;
     std::lock_guard<std::mutex> lock(g_stream_lock);
-    s = g_streams[index].load(std::memory_order_relaxed);
+    s = g_default_streams[index].load(std::memory_order_relaxed);
     if (s == nullptr) {
         DeviceGuard guard(index);
         TP_ACL_CHECK(aclrtCreateStream(&s));
-        g_streams[index].store(s, std::memory_order_release);
+        g_default_streams[index].store(s, std::memory_order_release);
     }
     return s;
 }
 
+aclrtStream current_stream(int index) {
+    check_index(index);
+    aclrtStream s = t_current_streams[index];
+    return s != nullptr ? s : default_stream(index);
+}
+
+void set_current_stream(int index, aclrtStream value) {
+    check_index(index);
+    TP_CHECK(value != nullptr, "cannot select a null NPU stream");
+    t_current_streams[index] = value;
+}
+
+aclrtStream create_stream(int index) {
+    check_index(index);
+    DeviceGuard guard(index);
+    aclrtStream s = nullptr;
+    TP_ACL_CHECK(aclrtCreateStream(&s));
+    return s;
+}
+
+void destroy_stream(int index, aclrtStream value) {
+    if (value == nullptr) return;
+    check_index(index);
+    DeviceGuard guard(index);
+    TP_ACL_CHECK(aclrtDestroyStream(value));
+}
+
+bool stream_query(int index, aclrtStream value) {
+    if (value == nullptr) return true;
+    check_index(index);
+    DeviceGuard guard(index);
+    aclrtStreamStatus status = ACL_STREAM_STATUS_COMPLETE;
+    TP_ACL_CHECK(aclrtStreamQuery(value, &status));
+    return status == ACL_STREAM_STATUS_COMPLETE;
+}
+
+void stream_synchronize(int index, aclrtStream value) {
+    if (value == nullptr) return;
+    check_index(index);
+    DeviceGuard guard(index);
+    TP_ACL_CHECK(aclrtSynchronizeStream(value));
+}
+
+void stream_wait_event(int index, aclrtStream value, uint64_t event) {
+    if (value == nullptr || event == 0) return;
+    check_index(index);
+    DeviceGuard guard(index);
+    TP_ACL_CHECK(aclrtStreamWaitEvent(value, reinterpret_cast<aclrtEvent>(event)));
+}
+
+aclrtStream stream(int index) { return current_stream(index); }
+
 void synchronize(int index) {
     DeviceGuard guard(index);
-    TP_ACL_CHECK(aclrtSynchronizeStream(stream(index)));
+    TP_ACL_CHECK(aclrtSynchronizeDevice());
 }
 
 void copy_to_device(void* device_dst, const void* host_src, size_t nbytes, int index) {
@@ -152,10 +207,13 @@ const char* device_name() {
     return name == nullptr ? "" : name;
 }
 
-uint64_t event_create() {
+uint64_t event_create(bool blocking) {
     runtime_init();
     aclrtEvent event = nullptr;
-    if (aclrtCreateEvent(&event) != ACL_SUCCESS) return 0;
+    const aclError ret = blocking
+        ? aclrtCreateEventWithFlag(&event, ACL_EVENT_SYNC)
+        : aclrtCreateEvent(&event);
+    if (ret != ACL_SUCCESS) return 0;
     return reinterpret_cast<uint64_t>(event);
 }
 
@@ -165,9 +223,22 @@ void event_record(uint64_t event, int index) {
     TP_ACL_CHECK(aclrtRecordEvent(reinterpret_cast<aclrtEvent>(event), stream(index)));
 }
 
+void event_record_on_stream(uint64_t event, int index, aclrtStream value) {
+    if (event == 0 || value == nullptr) return;
+    DeviceGuard guard(index);
+    TP_ACL_CHECK(aclrtRecordEvent(reinterpret_cast<aclrtEvent>(event), value));
+}
+
 void event_synchronize(uint64_t event) {
     if (event == 0) return;
     TP_ACL_CHECK(aclrtSynchronizeEvent(reinterpret_cast<aclrtEvent>(event)));
+}
+
+bool event_query(uint64_t event) {
+    if (event == 0) return true;
+    aclrtEventRecordedStatus status = ACL_EVENT_RECORDED_STATUS_COMPLETE;
+    TP_ACL_CHECK(aclrtQueryEventStatus(reinterpret_cast<aclrtEvent>(event), &status));
+    return status == ACL_EVENT_RECORDED_STATUS_COMPLETE;
 }
 
 double event_elapsed_ms(uint64_t start, uint64_t end) {

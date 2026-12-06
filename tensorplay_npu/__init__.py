@@ -27,17 +27,19 @@ import ctypes
 import os
 import threading
 
-from . import _build as _builder, utils
+from . import _build as _builder
+from . import utils
 from .utils import AscendExtension, BuildExtension, resolve_symbol
 
 __all__ = [
+    "AscendExtension",
+    "BuildExtension",
     "ascend_home",
     "is_loaded",
+    "library",
     "load",
     "load_custom_ops",
     "resolve_symbol",
-    "AscendExtension",
-    "BuildExtension",
     "utils",
 ]
 
@@ -79,13 +81,33 @@ def load(verbose: bool = False) -> None:
             raise RuntimeError("registering the NPU host fallbacks failed")
         lib.tp_npu_device_count.restype = ctypes.c_int
         lib.tp_npu_memory_stats.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int64)]
+        lib.tp_npu_memory_stat_count.restype = ctypes.c_int
         lib.tp_npu_reset_peak_memory_stats.argtypes = [ctypes.c_int]
+        lib.tp_npu_reset_accumulated_memory_stats.argtypes = [ctypes.c_int]
         lib.tp_npu_current_stream.argtypes = [ctypes.c_int]
         lib.tp_npu_current_stream.restype = ctypes.c_uint64
+        lib.tp_npu_default_stream.argtypes = [ctypes.c_int]
+        lib.tp_npu_default_stream.restype = ctypes.c_uint64
+        lib.tp_npu_stream_create.argtypes = [ctypes.c_int]
+        lib.tp_npu_stream_create.restype = ctypes.c_uint64
+        lib.tp_npu_stream_destroy.argtypes = [ctypes.c_uint64, ctypes.c_int]
+        lib.tp_npu_set_current_stream.argtypes = [ctypes.c_int, ctypes.c_uint64]
+        lib.tp_npu_stream_synchronize.argtypes = [ctypes.c_uint64, ctypes.c_int]
+        lib.tp_npu_stream_query.argtypes = [ctypes.c_uint64, ctypes.c_int]
+        lib.tp_npu_stream_query.restype = ctypes.c_int
+        lib.tp_npu_stream_wait_event.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int
+        ]
         lib.tp_npu_device_name.restype = ctypes.c_char_p
+        lib.tp_npu_event_create.argtypes = [ctypes.c_int]
         lib.tp_npu_event_create.restype = ctypes.c_uint64
         lib.tp_npu_event_record.argtypes = [ctypes.c_uint64, ctypes.c_int]
+        lib.tp_npu_event_record_on_stream.argtypes = [
+            ctypes.c_uint64, ctypes.c_int, ctypes.c_uint64
+        ]
         lib.tp_npu_event_synchronize.argtypes = [ctypes.c_uint64]
+        lib.tp_npu_event_query.argtypes = [ctypes.c_uint64]
+        lib.tp_npu_event_query.restype = ctypes.c_int
         lib.tp_npu_event_elapsed_ms.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
         lib.tp_npu_event_elapsed_ms.restype = ctypes.c_double
         lib.tp_npu_event_destroy.argtypes = [ctypes.c_uint64]
@@ -166,3 +188,15 @@ def load_custom_ops(*paths: str, verbose: bool = False) -> list[str]:
             f"loading the custom operator libraries failed: {', '.join(resolved)}"
         )
     return resolved
+
+
+def __getattr__(name: str):
+    # Keep ``import tensorplay_npu`` cheap: the custom-op helpers import
+    # ``tensorplay.library`` only when the caller reaches for them.
+    if name == "library":
+        import importlib
+
+        module = importlib.import_module(f"{__name__}.library")
+        globals()["library"] = module
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

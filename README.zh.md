@@ -238,6 +238,44 @@ f = tp.compile(region, backend="stax", fullgraph=True, strict_native=True)
 而不是让该部分走解释器；不设置时，编译器未覆盖的区域会回落到解释器。这条路径
 需要安装昇腾版 Triton，未安装时注册会被跳过，设备上编译执行仍走图引擎。
 
+## 流与内存
+
+每个设备都有一个首次使用时创建的默认流。每个线程选择自己的工作提交到哪个流，
+初始为默认流；算子、拷贝与分配器的复用都跟随所选流，因此提交到某个流的任务
+与它保持程序顺序。
+
+```python
+s = tp.npu.Stream()
+with tp.npu.stream(s):
+    y = (x @ w).relu()
+s.synchronize()
+
+ready = s.record_event()
+tp.npu.default_stream().wait_event(ready)  # 只有之后提交的工作会等待
+```
+
+`Event.record` 在流上标记一个时间点；`Event.wait`（或 `Stream.wait_event`）
+让另一个流排在它之后，而主机不等待；`Event.query` 询问记录点之前的工作是否
+完成，`Event.synchronize` 阻塞等待。`tp.npu.current_stream()` 返回调用线程
+当前所选流的 `Stream` 对象（`int()` 得到底层 `aclrtStream` 句柄）。
+
+分配器通过 `tp.npu.memory_stats(device)` 报告统计，键是点分路径，例如
+`allocated_bytes.all.current`、`reserved_bytes.small_pool.peak`；
+`memory_stats_as_nested_dict` 返回按指标、池（`all`、`small_pool`、
+`large_pool`）和字段（`current`、`peak`、`allocated`、`freed`）分组的同一组
+数字。`memory_allocated`、`memory_reserved`、`max_memory_allocated` 和
+`max_memory_reserved` 读取 `all` 池；`reset_peak_memory_stats` 与
+`reset_accumulated_memory_stats` 分别重置对应字段。
+
+不超过 1 MiB 的请求共享 2 MiB 段，1–10 MiB 的请求共享 20 MiB 段，更大的请求
+获得自己的一段并按 2 MiB 向上取整。释放的块会与相邻空闲块合并。块按流复用：
+在某个流为当前流时释放的块只再次服务于该流，因此复用排在使用过它的工作之后。
+`empty_cache` 把整段空闲内存归还驱动。
+
+本构建中的主机拷贝是同步的（固定主机内存分配器与逐张量跨流记录所需的钩子不在
+仓库外设备槽位内），因此 `non_blocking=True` 与阻塞拷贝表现相同；若张量要在
+第二个流上使用，需要先显式记录事件再让该流读取。
+
 ## 性能
 
 TensorPlay 仓库中的 `benchmark/bench_npu_vs_torch.py` 在同一张卡上，以每个框架

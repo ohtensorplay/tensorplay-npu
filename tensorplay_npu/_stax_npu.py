@@ -724,7 +724,7 @@ def register_stax_npu_backend() -> bool:
                 return "tp.npu.current_device()"
 
             def current_stream(self) -> str:
-                return "tp.npu.current_stream()"
+                return "tp.npu.current_stream().npu_stream"
 
             def kernel_header(self) -> str:
                 return "import triton"

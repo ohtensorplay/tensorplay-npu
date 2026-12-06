@@ -241,6 +241,52 @@ to the interpreter.  This path needs the Ascend build of Triton installed;
 without it the registration is skipped and the Graph Engine stays the compiled
 path for the device.
 
+## Streams and memory
+
+Every device has a default stream, created on first use.  Each thread selects
+the stream its work is submitted to and starts on the default; operators,
+copies and the allocator's reuse all follow the selected stream, so work
+handed to a stream stays in program order with it.
+
+```python
+s = tp.npu.Stream()
+with tp.npu.stream(s):
+    y = (x @ w).relu()
+s.synchronize()
+
+ready = s.record_event()
+tp.npu.default_stream().wait_event(ready)  # only future work waits
+```
+
+`Event.record` marks a point on a stream; `Event.wait` (or
+`Stream.wait_event`) orders another stream behind it without a host wait;
+`Event.query` asks whether the work before the record has finished and
+`Event.synchronize` waits for it.  `tp.npu.current_stream()` returns the
+calling thread's selected stream as a `Stream` (`int()` gives the raw
+`aclrtStream` handle).
+
+The allocator reports itself through `tp.npu.memory_stats(device)`, a flat map
+of dotted keys such as `allocated_bytes.all.current` and
+`reserved_bytes.small_pool.peak`; `memory_stats_as_nested_dict` returns the
+same numbers grouped by metric, pool (`all`, `small_pool`, `large_pool`) and
+field (`current`, `peak`, `allocated`, `freed`).  `memory_allocated`,
+`memory_reserved`, `max_memory_allocated` and `max_memory_reserved` read the
+`all` pool, and `reset_peak_memory_stats` / `reset_accumulated_memory_stats`
+reset the corresponding fields.
+
+Requests up to 1 MiB share 2 MiB segments, requests between 1 and 10 MiB share
+20 MiB segments, and larger ones get a segment of their own rounded to 2 MiB.
+A freed block coalesces with a free neighbour.  Blocks are reused per stream:
+a block freed while one stream is current serves that stream again, so the
+reuse stays ordered behind the work that read it.  `empty_cache` returns
+whole free segments to the driver.
+
+Host copies are synchronous in this build (the block for a pinned host
+allocator and for per-tensor cross-stream recording lives outside the
+out-of-tree device slot), so `non_blocking=True` behaves like a blocking copy
+and a tensor used on a second stream needs an explicit event before that
+stream's work reads it.
+
 ## Performance
 
 `benchmark/bench_npu_vs_torch.py` in the TensorPlay repository runs this

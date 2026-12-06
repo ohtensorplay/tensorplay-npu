@@ -47,11 +47,25 @@ private:
     int current_;
 };
 
-// The stream all work on ``index`` is issued to.  One stream per device
-// keeps kernels, copies and allocator reuse in program order.
+// Streams.  Every device has a default stream, created on first use, and
+// each thread selects the stream its work is issued to; the selection starts
+// out as the device's default.  ``stream`` is that selected stream, so the
+// kernels, copies and allocator reuse of a thread stay in program order.
+aclrtStream default_stream(int index);
+aclrtStream current_stream(int index);
+void set_current_stream(int index, aclrtStream value);
+// A stream of the thread's own, independent of the default one; the caller
+// destroys it with ``destroy_stream`` once no work is queued on it.
+aclrtStream create_stream(int index);
+void destroy_stream(int index, aclrtStream value);
+bool stream_query(int index, aclrtStream value);
+void stream_synchronize(int index, aclrtStream value);
+// Make every later operation on ``value`` wait for ``event``; the call itself
+// does not wait.
+void stream_wait_event(int index, aclrtStream value, uint64_t event);
 aclrtStream stream(int index);
 
-// Block until all work issued to the device's stream has finished.
+// Block until all work issued to the device has finished.
 void synchronize(int index);
 
 // Byte copies between the host and a device, ordered on the device's stream;
@@ -72,9 +86,11 @@ const char* device_name();
 
 // Device events: a timestamp recorded on the stream, for timing intervals.
 // The handle is the runtime's own event object; zero means it was not created.
-uint64_t event_create();
+uint64_t event_create(bool blocking = false);
 void event_record(uint64_t event, int index);
+void event_record_on_stream(uint64_t event, int index, aclrtStream value);
 void event_synchronize(uint64_t event);
+bool event_query(uint64_t event);
 double event_elapsed_ms(uint64_t start, uint64_t end);
 void event_destroy(uint64_t event);
 
