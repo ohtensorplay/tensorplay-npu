@@ -221,6 +221,26 @@ naming it in `tensorplay.compile` explains what to install.  A region the
 converter cannot build stays on its interpreter, so a coverage gap never
 fails the whole compile.
 
+## Triton compilation (Stax)
+
+`tensorplay.compile(fn, backend="stax")` lowers a captured region to Triton
+programs and runs them on the NPU through the Ascend build of Triton; the
+Graph Engine and the ATC converter above are not involved.  Pointwise,
+broadcast, reduction, softmax and matrix-multiply regions are written as
+device kernels, covering low-precision and integer element types, transposed
+inputs, dynamic shapes and backward graphs.
+
+```python
+f = tp.compile(region, backend="stax", fullgraph=True, strict_native=True)
+```
+
+`strict_native=True` asks for a built kernel for every part of the region and
+raises when one cannot be produced, rather than letting that part run through
+the interpreter.  Without it, a region the compiler does not cover falls back
+to the interpreter.  This path needs the Ascend build of Triton installed;
+without it the registration is skipped and the Graph Engine stays the compiled
+path for the device.
+
 ## Performance
 
 `benchmark/bench_npu_vs_torch.py` in the TensorPlay repository runs this

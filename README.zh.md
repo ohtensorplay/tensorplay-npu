@@ -223,6 +223,21 @@ print(f(x, w, b).device)          # npu
 标记为不可用，在 `tensorplay.compile` 中指名它时会提示需要安装的内容。转换器
 无法构建的区域会退回其解释器执行，因此覆盖率缺口不会让整次编译失败。
 
+## Triton 编译（Stax）
+
+`tensorplay.compile(fn, backend="stax")` 将被捕获的区域下沉为 Triton 程序，并
+通过昇腾版 Triton 在 NPU 上执行；不经过上文的图引擎与 ATC 转换器。逐元素、
+广播、归约、softmax 与矩阵乘区域都会写成设备内核，覆盖低精度与整型元素类型、
+转置输入、动态形状以及反向图。
+
+```python
+f = tp.compile(region, backend="stax", fullgraph=True, strict_native=True)
+```
+
+`strict_native=True` 要求区域的每一部分都产出已构建的内核，无法产出时直接报错，
+而不是让该部分走解释器；不设置时，编译器未覆盖的区域会回落到解释器。这条路径
+需要安装昇腾版 Triton，未安装时注册会被跳过，设备上编译执行仍走图引擎。
+
 ## 性能
 
 TensorPlay 仓库中的 `benchmark/bench_npu_vs_torch.py` 在同一张卡上，以每个框架
