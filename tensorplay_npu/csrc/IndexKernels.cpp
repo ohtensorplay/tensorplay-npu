@@ -948,6 +948,103 @@ Tensor& index_fill_tensor_inplace_kernel(Tensor& self, int64_t dim, const Tensor
     return index_fill_scalar_inplace_kernel(self, dim, index, scalar_of_tensor(value));
 }
 
+// -- searchsorted -----------------------------------------------------------
+
+bool searchsorted_dtype(DType dtype) {
+    return dtype == DType::Float16 || dtype == DType::Float32 || dtype == DType::Int8 ||
+           dtype == DType::Int16 || dtype == DType::Int32 || dtype == DType::Int64 ||
+           dtype == DType::UInt8;
+}
+
+bool searchsorted_side_ok(bool right, const std::optional<std::string>& side) {
+    if (!side.has_value()) return true;
+    if (*side != "left" && *side != "right") return false;
+    // The two spellings may not name opposite sides.
+    return !right || *side == "right";
+}
+
+bool searchsorted_side_right(bool right, const std::optional<std::string>& side) {
+    return side.has_value() ? *side == "right" : right;
+}
+
+// The sorted axis is the innermost one, so the search values carry the same
+// leading axes as the sequence; their last axis may differ.
+bool searchsorted_shape_ok(const Tensor& sorted_sequence, const Tensor& self) {
+    if (sorted_sequence.dim() != self.dim()) return false;
+    for (int64_t d = 0; d + 1 < sorted_sequence.dim(); ++d) {
+        if (sorted_sequence.sizes()[static_cast<size_t>(d)] !=
+            self.sizes()[static_cast<size_t>(d)]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool searchsorted_ready(const Tensor& sorted_sequence, const Tensor& self,
+                        bool right, const std::optional<std::string>& side,
+                        const std::optional<Tensor>& sorter) {
+    if (!on_device(sorted_sequence) || !on_device(self) ||
+        !searchsorted_dtype(sorted_sequence.dtype()) ||
+        sorted_sequence.dtype() != self.dtype() || sorted_sequence.dim() < 1 ||
+        !searchsorted_shape_ok(sorted_sequence, self) ||
+        !searchsorted_side_ok(right, side)) {
+        return false;
+    }
+    if (sorter.has_value() && (sorter->dtype() != DType::Int64 ||
+                               !on_device(*sorter) || sorter->numel() == 0)) {
+        return false;
+    }
+    return true;
+}
+
+Tensor searchsorted_tensor_kernel(const Tensor& sorted_sequence, const Tensor& self,
+                                  bool out_int32, bool right,
+                                  const std::optional<std::string>& side,
+                                  const std::optional<Tensor>& sorter) {
+    static const OpApi api("aclnnSearchSorted");
+    if (!api.valid() || !searchsorted_ready(sorted_sequence, self, right, side, sorter)) {
+        return cpu_fallback::Kernel<"searchsorted.Tensor", sig::searchsorted__Tensor>::call(
+            sorted_sequence, self, out_int32, right, side, sorter);
+    }
+    const int i = index_of(self.device());
+    const DType out_dtype = out_int32 ? DType::Int32 : DType::Int64;
+    Tensor out = empty_on(self.sizes().vec(), out_dtype, i);
+    if (self.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef seqr = args.tensor(sorted_sequence);
+    const AclTensorRef selfr = args.tensor(self);
+    const AclMaybeTensorRef sorterr = args.maybe_tensor(sorter);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(i, seqr, selfr, out_int32, searchsorted_side_right(right, side), sorterr, outr);
+    return out;
+}
+
+Tensor searchsorted_scalar_kernel(const Tensor& sorted_sequence, const Scalar& self,
+                                  bool out_int32, bool right,
+                                  const std::optional<std::string>& side,
+                                  const std::optional<Tensor>& sorter) {
+    static const OpApi api("aclnnSearchSorteds");
+    const bool ready =
+        on_device(sorted_sequence) && searchsorted_dtype(sorted_sequence.dtype()) &&
+        sorted_sequence.dim() >= 1 && searchsorted_side_ok(right, side) &&
+        (!sorter.has_value() || (sorter->dtype() == DType::Int64 && on_device(*sorter) &&
+                                 sorter->numel() > 0));
+    if (!api.valid() || !ready) {
+        return cpu_fallback::Kernel<"searchsorted.Scalar", sig::searchsorted__Scalar>::call(
+            sorted_sequence, self, out_int32, right, side, sorter);
+    }
+    const int i = index_of(sorted_sequence.device());
+    const DType out_dtype = out_int32 ? DType::Int32 : DType::Int64;
+    Tensor out = empty_on({1}, out_dtype, i);
+    AclArgs args;
+    const AclTensorRef seqr = args.tensor(sorted_sequence);
+    const AclScalarRef selfr = args.scalar(self, sorted_sequence.dtype());
+    const AclMaybeTensorRef sorterr = args.maybe_tensor(sorter);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(i, seqr, selfr, out_int32, searchsorted_side_right(right, side), sorterr, outr);
+    return out.view({});
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
@@ -982,6 +1079,10 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
     m.impl("gcd", static_cast<sig::gcd*>(&gcd_kernel));
     m.impl("sort", static_cast<sig::sort*>(&sort_kernel));
     m.impl("sort.stable", static_cast<sig::sort__stable*>(&sort_stable_kernel));
+    m.impl("searchsorted.Tensor",
+           static_cast<sig::searchsorted__Tensor*>(&searchsorted_tensor_kernel));
+    m.impl("searchsorted.Scalar",
+           static_cast<sig::searchsorted__Scalar*>(&searchsorted_scalar_kernel));
     m.impl("topk", static_cast<sig::topk*>(&topk_kernel));
     m.impl("take", static_cast<sig::take*>(&take_kernel));
     m.impl("index_copy", static_cast<sig::index_copy*>(&index_copy_kernel));
