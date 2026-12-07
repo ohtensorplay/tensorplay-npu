@@ -2787,3 +2787,57 @@ def test_bernoulli_inplace():
     got = rand(4).to("npu")
     got.bernoulli_(probs.to("npu"))
     same(got, tp.bernoulli(probs), "bernoulli_ probability tensor")
+
+
+# -- P44: outer product, determinants and the Cholesky factor ------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_ger(dtype, tol):
+    a = rand(7, dtype=dtype)
+    b = rand(5, seed=1, dtype=dtype)
+    got = tp.ger(a.to("npu"), b.to("npu"))
+    assert tuple(got.shape) == (7, 5)
+    close(got, tp.ger(a, b), tol, "ger")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float16, 4e-3)])
+def test_slogdet(dtype, tol):
+    base = rand(3, 4, 4, dtype=dtype)
+    spd = base.matmul(base.transpose(1, 2)).add(tp.eye(4).to(dtype).mul(2.0))
+    got_sign, got_log = tp.slogdet(spd.to("npu"))
+    want_sign, want_log = tp.slogdet(spd)
+    assert tuple(got_sign.shape) == (3,)
+    close(got_sign, want_sign, tol, "slogdet sign")
+    close(got_log, want_log, tol, "slogdet log")
+    s2, l2 = tp.slogdet(spd[0].to("npu"))
+    assert tuple(s2.shape) == ()
+    close(s2, want_sign[0], tol, "slogdet 2d sign")
+    close(l2, want_log[0], tol, "slogdet 2d log")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float16, 4e-3)])
+def test_linalg_cholesky(dtype, tol):
+    base = rand(2, 5, 5, dtype=dtype)
+    spd = base.matmul(base.transpose(1, 2)).add(tp.eye(5).to(dtype).mul(3.0))
+    close(tp.linalg_cholesky(spd.to("npu")), tp.linalg_cholesky(spd), tol, "cholesky")
+    close(tp.linalg.cholesky(spd.to("npu"), upper=True),
+          tp.linalg.cholesky(spd, upper=True), tol, "cholesky upper")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_ndtri(dtype, tol):
+    p = tp.tensor([0.05, 0.25, 0.5, 0.75, 0.95], dtype=dtype)
+    got = tp.ndtri(p.to("npu"))
+    assert got.device.type == "npu"
+    close(got, tp.ndtri(p), tol, "ndtri")
+
+
+def test_xlog1py():
+    x = rand(4, 6).mul(3)
+    y = rand(4, 6, seed=1).mul(2).sub(1)
+    xn, yn = x.to("npu"), y.to("npu")
+    close(tp.xlog1py(xn, yn), tp.xlog1py(x, y), 1e-5, "xlog1py")
+    zero = tp.zeros(4, 6)
+    got = tp.xlog1py(zero.to("npu"), tp.full((4, 6), -1.0).to("npu"))
+    assert got.device.type == "npu"
+    same(got, tp.xlog1py(zero, tp.full((4, 6), -1.0)), "xlog1py zero times")

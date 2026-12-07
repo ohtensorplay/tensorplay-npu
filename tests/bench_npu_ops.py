@@ -525,6 +525,17 @@ def main():
     cpu_ms, _ = bench(tp.divide, xa_cpu, xb_cpu, rounding_mode="floor")
     report("div floor(8,1024,1024)", npu_ms, cpu_ms)
 
+    ga = tp.randn(4096, device="npu")
+    gb = tp.randn(4096, device="npu")
+    npu_ms, _ = bench(tp.ger, ga, gb)
+    cpu_ms, _ = bench(tp.ger, ga.cpu(), gb.cpu())
+    report("ger(4096,4096)", npu_ms, cpu_ms)
+
+    sq = tp.randn(16, 128, 128, device="npu")
+    npu_ms, _ = bench(tp.slogdet, sq)
+    cpu_ms, _ = bench(tp.slogdet, sq.cpu())
+    report("slogdet 16x128x128", npu_ms, cpu_ms)
+
     npu_ms, _ = bench(tp._foreach_lerp, params, grads, 0.01)
     cpu_ms, _ = bench(tp._foreach_lerp, params_cpu, grads_cpu, 0.01)
     report("foreach_lerp 64 x (1024,1024)", npu_ms, cpu_ms)
