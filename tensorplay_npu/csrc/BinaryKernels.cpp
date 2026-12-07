@@ -1835,6 +1835,16 @@ Tensor& true_divide__scalar_kernel(Tensor& self, const Scalar& other) {
                                                                                       other);
 }
 
+// -- xlog1py -------------------------------------------------------------------
+
+// ``x * log1p(y)``, with the product that keeps a zero multiplier at zero
+// even where the logarithm leaves the finite range.
+Tensor xlog1py_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnXlog1py");
+    if (auto result = pair_op(self, other, api, std::nullopt)) return *result;
+    return cpu_fallback::Kernel<"xlog1py", sig::xlog1py>::call(self, other);
+}
+
 // -- reversed subtraction and the division rounding modes ---------------------
 
 // ``rsub`` is the subtraction whose left operand is the second argument;
@@ -2111,6 +2121,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
            static_cast<sig::floor_divide___Scalar*>(&floor_divide__scalar_kernel));
     m.impl("atan2", static_cast<sig::atan2*>(&atan2_kernel));
     m.impl("atan2_", static_cast<sig::atan2_*>(&atan2__kernel));
+    m.impl("xlog1py", static_cast<sig::xlog1py*>(&xlog1py_kernel));
     m.impl("hypot", static_cast<sig::hypot*>(&hypot_kernel));
     m.impl("hypot_", static_cast<sig::hypot_*>(&hypot__kernel));
     m.impl("lerp", static_cast<sig::lerp*>(&lerp_scalar_kernel));

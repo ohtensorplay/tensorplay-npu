@@ -371,6 +371,24 @@ std::tuple<Tensor, Tensor> nanmedian_dim_kernel(const Tensor& self, int64_t dim,
     return cpu_fallback::Kernel<"nanmedian.dim", sig::nanmedian__dim>::call(self, dim, keepdim);
 }
 
+// The form that writes the pair into caller-provided outputs: the values and
+// their positions are the same pair the plain form returns, so the write is a
+// copy into the layouts those outputs already carry.
+std::tuple<Tensor, Tensor> nanmedian_dim_values_kernel(const Tensor& self, int64_t dim,
+                                                       bool keepdim, Tensor& values,
+                                                       Tensor& indices) {
+    if (!on_device(self) || !values.device().is_privateuse1() ||
+        !indices.device().is_privateuse1()) {
+        return cpu_fallback::Kernel<"nanmedian.dim_values",
+                                    sig::nanmedian__dim_values>::call(self, dim, keepdim, values,
+                                                                      indices);
+    }
+    std::tuple<Tensor, Tensor> pair = nanmedian_dim_kernel(self, dim, keepdim);
+    strided_copy(values, std::get<0>(pair));
+    strided_copy(indices, std::get<1>(pair));
+    return std::make_tuple(values, indices);
+}
+
 // -- unique -----------------------------------------------------------------
 
 // The three-output launch: the operator reports the real number of distinct
@@ -508,6 +526,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUSelectKernels) {
     m.impl("median.dim", static_cast<sig::median__dim*>(&median_dim_kernel));
     m.impl("nanmedian", static_cast<sig::nanmedian*>(&nanmedian_kernel));
     m.impl("nanmedian.dim", static_cast<sig::nanmedian__dim*>(&nanmedian_dim_kernel));
+    m.impl("nanmedian.dim_values",
+           static_cast<sig::nanmedian__dim_values*>(&nanmedian_dim_values_kernel));
     m.impl("_unique2", static_cast<sig::_unique2*>(&unique2_kernel));
     m.impl("_unique", static_cast<sig::_unique*>(&unique_dimless_kernel));
     m.impl("kthvalue", static_cast<sig::kthvalue*>(&kthvalue_kernel));

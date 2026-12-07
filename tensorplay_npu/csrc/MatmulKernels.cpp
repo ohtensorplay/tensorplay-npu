@@ -383,6 +383,81 @@ Tensor inverse_kernel(const Tensor& self) {
     return half ? cast_on_device(out, DType::Float16) : out;
 }
 
+// -- ger ----------------------------------------------------------------------
+
+// The outer product of two vectors is the rank-one matrix their lengths
+// describe; the operands stay one-dimensional.
+Tensor ger_kernel(const Tensor& self, const Tensor& vec2) {
+    static const OpApi api("aclnnGer");
+    const DType dtype = binary_result_dtype(self, vec2);
+    const bool native = self.device().is_privateuse1() && vec2.device().is_privateuse1() &&
+                        self.dim() == 1 && vec2.dim() == 1 && is_native_float(dtype) &&
+                        !has_negative_stride(self) && !has_negative_stride(vec2) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"ger", sig::ger>::call(self, vec2);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on({self.sizes()[0], vec2.sizes()[0]}, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ar = args.tensor(compute_operand(self, dtype));
+    const AclTensorRef br = args.tensor(compute_operand(vec2, dtype));
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, ar, br, outr);
+    return out;
+}
+
+// -- slogdet and the Cholesky factor ------------------------------------------
+
+// The sign and the logarithm of the absolute determinant, one pair per batch
+// entry of the square matrices.
+std::tuple<Tensor, Tensor> slogdet_kernel(const Tensor& self) {
+    static const OpApi api("aclnnSlogdet");
+    const bool native = self.device().is_privateuse1() && self.dim() >= 2 &&
+                        self.dim() <= kMaxAclDims && is_native_float(self.dtype()) &&
+                        !has_negative_stride(self) &&
+                        self.sizes()[self.dim() - 1] == self.sizes()[self.dim() - 2] &&
+                        api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"slogdet", sig::slogdet>::call(self);
+    }
+    std::vector<int64_t> shape(self.sizes().begin(), self.sizes().end() - 2);
+    const int index = index_of(self.device());
+    Tensor sign = empty_on(shape, self.dtype(), index);
+    Tensor logabsdet = empty_on(shape, self.dtype(), index);
+    if (sign.numel() > 0) {
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        const AclTensorRef signr = shape.empty() ? args.tensor_0d(sign) : args.tensor(sign);
+        const AclTensorRef logr = shape.empty() ? args.tensor_0d(logabsdet)
+                                                : args.tensor(logabsdet);
+        api.run(index, selfr, signr, logr);
+    }
+    return std::make_tuple(sign, logabsdet);
+}
+
+// The triangular factor of a symmetric positive-definite matrix; the flag
+// picks which triangle of the product carries the factor.
+Tensor linalg_cholesky_kernel(const Tensor& self, bool upper) {
+    static const OpApi api("aclnnLinalgCholesky");
+    const bool native = self.device().is_privateuse1() && self.dim() >= 2 &&
+                        self.dim() <= kMaxAclDims && is_native_float(self.dtype()) &&
+                        !has_negative_stride(self) &&
+                        self.sizes()[self.dim() - 1] == self.sizes()[self.dim() - 2] &&
+                        api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"linalg_cholesky", sig::linalg_cholesky>::call(self, upper);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, selfr, upper, outr);
+    return out;
+}
+
 // -- the three-wide vector product -------------------------------------------
 
 Tensor linalg_cross_kernel(const Tensor& self, const Tensor& other, int64_t dim) {
@@ -424,6 +499,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("vdot", static_cast<sig::vdot*>(&vdot_kernel));
     m.impl("inverse", static_cast<sig::inverse*>(&inverse_kernel));
     m.impl("linalg_cross", static_cast<sig::linalg_cross*>(&linalg_cross_kernel));
+    m.impl("ger", static_cast<sig::ger*>(&ger_kernel));
+    m.impl("slogdet", static_cast<sig::slogdet*>(&slogdet_kernel));
+    m.impl("linalg_cholesky", static_cast<sig::linalg_cholesky*>(&linalg_cholesky_kernel));
     m.impl("mv", static_cast<sig::mv*>(&mv_kernel));
     m.impl("addmv", static_cast<sig::addmv*>(&addmv_kernel));
     m.impl("addmv_", static_cast<sig::addmv_*>(&addmv__kernel));

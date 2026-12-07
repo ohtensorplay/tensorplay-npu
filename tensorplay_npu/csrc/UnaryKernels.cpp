@@ -108,6 +108,8 @@ TP_NPU_UNARY(lgamma, "aclnnLgamma", lgamma)
 TP_NPU_UNARY(digamma, "aclnnDigamma", digamma)
 // ``sgn`` agrees with ``sign`` for real values, which is all the device takes.
 TP_NPU_UNARY(sgn, "aclnnSign", sgn)
+// The inverse of the standard normal distribution function.
+TP_NPU_UNARY(ndtri, "aclnnNdtri", ndtri)
 #undef TP_NPU_UNARY
 
 // In-place elementwise math.  Operators with a writing variant update the
@@ -561,6 +563,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
     m.impl("reciprocal", static_cast<sig::reciprocal*>(&reciprocal_kernel));
     m.impl("erfinv", static_cast<sig::erfinv*>(&erfinv_kernel));
     m.impl("sgn", static_cast<sig::sgn*>(&sgn_kernel));
+    m.impl("ndtri", static_cast<sig::ndtri*>(&ndtri_kernel));
     // In-place forms of the same elementwise operators.
     m.impl("exp_", static_cast<sig::exp_*>(&exp__kernel));
     m.impl("log_", static_cast<sig::log_*>(&log__kernel));
