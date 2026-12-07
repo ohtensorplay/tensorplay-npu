@@ -244,6 +244,38 @@ def main():
     cpu_ms, _ = bench(F.batch_norm, x_cpu, mean_cpu, var_cpu, None, None, False)
     report("batch_norm eval(64,128,56,56)", npu_ms, cpu_ms)
 
+    x = tp.randn(16, 64, 64, 64, device="npu")
+    x_cpu = x.cpu()
+    npu_ms, _ = bench(F.interpolate, x, scale_factor=2, mode="nearest")
+    cpu_ms, _ = bench(F.interpolate, x_cpu, scale_factor=2, mode="nearest")
+    report("upsample_nearest1d(16,64,64)", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(F.interpolate, x, scale_factor=2, mode="linear",
+                      align_corners=False)
+    cpu_ms, _ = bench(F.interpolate, x_cpu, scale_factor=2, mode="linear",
+                      align_corners=False)
+    report("upsample_linear1d(16,64,64)", npu_ms, cpu_ms)
+
+    x = tp.randn(8, 32, 16, 16, 16, device="npu")
+    x_cpu = x.cpu()
+    npu_ms, _ = bench(F.interpolate, x, scale_factor=2, mode="nearest")
+    cpu_ms, _ = bench(F.interpolate, x_cpu, scale_factor=2, mode="nearest")
+    report("upsample_nearest3d(8,32,16,16,16)", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(F.interpolate, x, scale_factor=2, mode="trilinear",
+                      align_corners=False)
+    cpu_ms, _ = bench(F.interpolate, x_cpu, scale_factor=2, mode="trilinear",
+                      align_corners=False)
+    report("upsample_trilinear3d(8,32,16,16,16)", npu_ms, cpu_ms)
+
+    x = tp.randn(16, 64, 64, 64, device="npu")
+    x_cpu = x.cpu()
+    npu_ms, _ = bench(F.interpolate, x, scale_factor=2, mode="bicubic",
+                      align_corners=False)
+    cpu_ms, _ = bench(F.interpolate, x_cpu, scale_factor=2, mode="bicubic",
+                      align_corners=False)
+    report("upsample_bicubic2d(16,64,64,64)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

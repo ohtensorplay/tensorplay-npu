@@ -1238,3 +1238,93 @@ def test_batch_norm_backward():
     close(dn.grad, hx.grad, 1e-5, "batch_norm grad_input")
     close(wn.grad, hw.grad, 1e-5, "batch_norm grad_weight")
     close(bn.grad, hb.grad, 1e-5, "batch_norm grad_bias")
+
+
+# -- P12: one- and three-dimensional upsampling -------------------------------
+
+def test_upsample_nearest1d():
+    x = rand(2, 3, 8, dtype=tp.float32)
+    close(F.interpolate(x.to("npu"), scale_factor=2, mode="nearest"),
+          F.interpolate(x, scale_factor=2, mode="nearest"), 1e-5,
+          "upsample_nearest1d")
+    dn = x.to("npu").requires_grad_(True)
+    F.interpolate(dn, scale_factor=2, mode="nearest").sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.interpolate(hn, scale_factor=2, mode="nearest").sum().backward()
+    close(dn.grad, hn.grad, 1e-5, "upsample_nearest1d grad")
+
+
+def test_upsample_nearest_exact1d():
+    x = rand(2, 3, 8, dtype=tp.float32)
+    close(F.interpolate(x.to("npu"), scale_factor=2, mode="nearest-exact"),
+          F.interpolate(x, scale_factor=2, mode="nearest-exact"), 1e-5,
+          "upsample_nearest_exact1d")
+
+
+def test_upsample_linear1d():
+    x = rand(2, 3, 8, dtype=tp.float32)
+    close(F.interpolate(x.to("npu"), scale_factor=2, mode="linear",
+                        align_corners=False),
+          F.interpolate(x, scale_factor=2, mode="linear", align_corners=False),
+          1e-5, "upsample_linear1d")
+    dn = x.to("npu").requires_grad_(True)
+    F.interpolate(dn, scale_factor=2, mode="linear",
+                  align_corners=False).sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.interpolate(hn, scale_factor=2, mode="linear",
+                  align_corners=False).sum().backward()
+    close(dn.grad, hn.grad, 1e-5, "upsample_linear1d grad")
+
+
+def test_upsample_nearest3d():
+    x = rand(2, 3, 4, 4, 4, dtype=tp.float32)
+    close(F.interpolate(x.to("npu"), scale_factor=2, mode="nearest"),
+          F.interpolate(x, scale_factor=2, mode="nearest"), 1e-5,
+          "upsample_nearest3d")
+    dn = x.to("npu").requires_grad_(True)
+    F.interpolate(dn, scale_factor=2, mode="nearest").sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.interpolate(hn, scale_factor=2, mode="nearest").sum().backward()
+    close(dn.grad, hn.grad, 1e-5, "upsample_nearest3d grad")
+
+
+def test_upsample_nearest_exact3d():
+    x = rand(2, 3, 4, 4, 4, dtype=tp.float32)
+    close(F.interpolate(x.to("npu"), scale_factor=2, mode="nearest-exact"),
+          F.interpolate(x, scale_factor=2, mode="nearest-exact"), 1e-5,
+          "upsample_nearest_exact3d")
+    dn = x.to("npu").requires_grad_(True)
+    F.interpolate(dn, scale_factor=2, mode="nearest-exact").sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.interpolate(hn, scale_factor=2, mode="nearest-exact").sum().backward()
+    close(dn.grad, hn.grad, 1e-5, "upsample_nearest_exact3d grad")
+
+
+def test_upsample_trilinear3d():
+    x = rand(2, 3, 4, 4, 4, dtype=tp.float32)
+    close(F.interpolate(x.to("npu"), scale_factor=2, mode="trilinear",
+                        align_corners=False),
+          F.interpolate(x, scale_factor=2, mode="trilinear",
+                        align_corners=False), 1e-5, "upsample_trilinear3d")
+    dn = x.to("npu").requires_grad_(True)
+    F.interpolate(dn, scale_factor=2, mode="trilinear",
+                  align_corners=False).sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.interpolate(hn, scale_factor=2, mode="trilinear",
+                  align_corners=False).sum().backward()
+    close(dn.grad, hn.grad, 1e-5, "upsample_trilinear3d grad")
+
+
+def test_upsample_bicubic2d():
+    x = rand(2, 3, 4, 4, dtype=tp.float32)
+    close(F.interpolate(x.to("npu"), scale_factor=2, mode="bicubic",
+                        align_corners=False),
+          F.interpolate(x, scale_factor=2, mode="bicubic",
+                        align_corners=False), 1e-5, "upsample_bicubic2d")
+    dn = x.to("npu").requires_grad_(True)
+    F.interpolate(dn, scale_factor=2, mode="bicubic",
+                  align_corners=False).sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.interpolate(hn, scale_factor=2, mode="bicubic",
+                  align_corners=False).sum().backward()
+    close(dn.grad, hn.grad, 1e-5, "upsample_bicubic2d grad")
