@@ -193,7 +193,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPURandomKernels) {
     m.impl("randn", static_cast<sig::randn*>(&randn_kernel));
     m.impl("randint", static_cast<sig::randint*>(&randint_kernel));
     m.impl("bernoulli", static_cast<sig::bernoulli*>(&bernoulli_kernel));
-    m.impl("bernoulli__p", static_cast<sig::bernoulli__p*>(&bernoulli_p_kernel));
+    m.impl("bernoulli.p", static_cast<sig::bernoulli__p*>(&bernoulli_p_kernel));
     m.impl("normal_", static_cast<sig::normal_*>(&normal___kernel));
     m.impl("uniform_", static_cast<sig::uniform_*>(&uniform___kernel));
     m.impl("random_", static_cast<sig::random_*>(&random___kernel));

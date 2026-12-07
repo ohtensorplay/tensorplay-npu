@@ -2006,7 +2006,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("addr", static_cast<sig::addr*>(&addr_kernel));
     m.impl("addr_", static_cast<sig::addr_*>(&addr__kernel));
     m.impl("floor_divide", static_cast<sig::floor_divide*>(&floor_divide_kernel));
-    m.impl("floor_divide_", static_cast<sig::floor_divide___Tensor*>(&floor_divide__kernel));
+    m.impl("floor_divide_.Tensor", static_cast<sig::floor_divide___Tensor*>(&floor_divide__kernel));
     m.impl("floor_divide.Scalar",
            static_cast<sig::floor_divide__Scalar*>(&floor_divide_scalar_kernel));
     m.impl("floor_divide_.Scalar",
