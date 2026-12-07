@@ -2082,3 +2082,118 @@ def test_pixel_shuffle_other_ranks():
     integers = tp.arange(2 * 4 * 3 * 5, dtype=tp.int64).reshape(2, 4, 3, 5)
     close(tp.pixel_shuffle(integers.to("npu"), 2), tp.pixel_shuffle(integers, 2), 0,
           "pixel shuffle integer")
+
+# -- P33: where scalar forms and scaled dot product attention -----------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_where_scalar_forms(dtype, tol):
+    tp.manual_seed(0)
+    condition = (tp.rand(3, 4, 5) > 0.5)
+    cn = condition.to("npu")
+    self_t = rand(3, 4, 5, dtype=dtype)
+    sn = self_t.to("npu")
+    other = rand(3, 4, 5, seed=1, dtype=dtype)
+    on = other.to("npu")
+    close(tp.where(cn, sn, 2.5), tp.where(condition, self_t, 2.5), 0,
+          "where scalar other")
+    close(tp.where(cn, 1.5, on), tp.where(condition, 1.5, other), 0,
+          "where scalar self")
+    # A scalar condition weights every element the same way.
+    scalar_condition = tp.tensor(True).to("npu")
+    close(tp.where(scalar_condition, sn, 0.25),
+          tp.where(tp.tensor(True), self_t, 0.25), 0, "where scalar condition")
+
+
+def test_where_scalar_broadcast():
+    tp.manual_seed(0)
+    condition = (tp.rand(2, 1, 3, 4) > 0.5).to("npu")
+    self_t = rand(2, 5, 3, 4)
+    sn = self_t.to("npu")
+    cpu_condition = condition.cpu()
+    close(tp.where(condition, sn, -1.0), tp.where(cpu_condition, self_t, -1.0),
+          0, "where scalar other broadcast")
+    other = rand(2, 5, 3, 4, seed=3)
+    close(tp.where(condition, 0.5, other.to("npu")),
+          tp.where(cpu_condition, 0.5, other), 0, "where scalar self broadcast")
+
+
+def _sdpa(q, k, v, attn_mask=None, is_causal=False, scale=None, enable_gqa=False):
+    return tp.scaled_dot_product_attention(
+        q, k, v, attn_mask=attn_mask, dropout_p=0.0, is_causal=is_causal,
+        scale=scale, enable_gqa=enable_gqa)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_sdpa_plain(dtype, tol):
+    q = rand(2, 4, 7, 16, dtype=dtype)
+    k = rand(2, 4, 7, 16, seed=1, dtype=dtype)
+    v = rand(2, 4, 7, 16, seed=2, dtype=dtype)
+    want = _sdpa(q, k, v)
+    got = _sdpa(q.to("npu"), k.to("npu"), v.to("npu"))
+    close(got, want, tol, "sdpa plain")
+    assert got.dtype == dtype
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_sdpa_causal(dtype, tol):
+    q = rand(2, 4, 7, 16, dtype=dtype)
+    k = rand(2, 4, 7, 16, seed=1, dtype=dtype)
+    v = rand(2, 4, 7, 16, seed=2, dtype=dtype)
+    want = _sdpa(q, k, v, is_causal=True)
+    got = _sdpa(q.to("npu"), k.to("npu"), v.to("npu"), is_causal=True)
+    close(got, want, tol, "sdpa causal")
+    # Rectangular sequences: query row t still sees keys at or before t.
+    q2 = rand(2, 4, 3, 16, seed=3, dtype=dtype)
+    k2 = rand(2, 4, 5, 16, seed=4, dtype=dtype)
+    v2 = rand(2, 4, 5, 16, seed=5, dtype=dtype)
+    close(_sdpa(q2.to("npu"), k2.to("npu"), v2.to("npu"), is_causal=True),
+          _sdpa(q2, k2, v2, is_causal=True), tol, "sdpa causal rectangular")
+
+
+def test_sdpa_scale():
+    q = rand(2, 4, 7, 16)
+    k = rand(2, 4, 7, 16, seed=1)
+    v = rand(2, 4, 7, 16, seed=2)
+    for scale in (0.3, -0.3, 4.0):
+        want = _sdpa(q, k, v, scale=scale)
+        got = _sdpa(q.to("npu"), k.to("npu"), v.to("npu"), scale=scale)
+        close(got, want, 2e-4, f"sdpa scale {scale}")
+
+
+def test_sdpa_mask():
+    q = rand(2, 4, 7, 16)
+    k = rand(2, 4, 7, 16, seed=1)
+    v = rand(2, 4, 7, 16, seed=2)
+    qn, kn, vn = q.to("npu"), k.to("npu"), v.to("npu")
+    for shape, seed in (((7, 7), 3), ((2, 1, 7, 7), 4), ((2, 4, 7, 7), 5)):
+        mask = (rand(*shape, seed=seed) > 0.3)
+        close(_sdpa(qn, kn, vn, attn_mask=mask.to("npu")),
+              _sdpa(q, k, v, attn_mask=mask), 2e-4, f"sdpa bool mask {shape}")
+        additive = rand(*shape, seed=seed + 10)
+        close(_sdpa(qn, kn, vn, attn_mask=additive.to("npu")),
+              _sdpa(q, k, v, attn_mask=additive), 2e-4,
+              f"sdpa float mask {shape}")
+    # Every entry of a row masked out leaves no weight instead of a NaN.
+    empty = tp.zeros(2, 4, 7, 7, dtype=tp.bool)
+    result = _sdpa(qn, kn, vn, attn_mask=empty.to("npu"))
+    close(result, _sdpa(q, k, v, attn_mask=empty), 2e-4, "sdpa fully masked")
+    assert result.abs().max().item() == 0.0
+
+
+def test_sdpa_grouped_query():
+    q = rand(2, 4, 7, 16)
+    k = rand(2, 2, 7, 16, seed=1)
+    v = rand(2, 2, 7, 16, seed=2)
+    for causal in (False, True):
+        want = _sdpa(q, k, v, is_causal=causal, enable_gqa=True)
+        got = _sdpa(q.to("npu"), k.to("npu"), v.to("npu"),
+                    is_causal=causal, enable_gqa=True)
+        close(got, want, 2e-4, f"sdpa gqa causal={causal}")
+
+
+def test_sdpa_shape_mismatch_errors():
+    q = rand(2, 4, 7, 16)
+    k = rand(2, 2, 7, 16, seed=1)
+    v = rand(2, 4, 7, 16, seed=2)
+    with pytest.raises(Exception):
+        _sdpa(q.to("npu"), k.to("npu"), v.to("npu"))

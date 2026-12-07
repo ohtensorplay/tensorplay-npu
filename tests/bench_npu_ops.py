@@ -464,6 +464,24 @@ def main():
     cpu_ms, _ = bench(tp.pixel_shuffle, ps_cpu, 2)
     report("pixel_shuffle(16,64,56,56)x2", npu_ms, cpu_ms)
 
+    # scaled dot product attention: two products around a row-wise softmax
+    q = tp.randn(4, 8, 256, 32, device="npu").mul(0.2)
+    k = tp.randn(4, 8, 256, 32, device="npu").mul(0.2)
+    v = tp.randn(4, 8, 256, 32, device="npu").mul(0.2)
+    q_cpu, k_cpu, v_cpu = q.cpu(), k.cpu(), v.cpu()
+    npu_ms, _ = bench(tp.scaled_dot_product_attention, q, k, v)
+    cpu_ms, _ = bench(tp.scaled_dot_product_attention, q_cpu, k_cpu, v_cpu)
+    report("sdpa (4,8,256,32)", npu_ms, cpu_ms)
+    npu_ms, _ = bench(tp.scaled_dot_product_attention, q, k, v, is_causal=True)
+    cpu_ms, _ = bench(tp.scaled_dot_product_attention, q_cpu, k_cpu, v_cpu, is_causal=True)
+    report("sdpa causal (4,8,256,32)", npu_ms, cpu_ms)
+    mask = tp.rand(4, 1, 256, 256, device="npu") > 0.2
+    mask_cpu = mask.cpu()
+    npu_ms, _ = bench(tp.scaled_dot_product_attention, q, k, v, attn_mask=mask)
+    cpu_ms, _ = bench(tp.scaled_dot_product_attention, q_cpu, k_cpu, v_cpu,
+                      attn_mask=mask_cpu)
+    report("sdpa mask (4,8,256,32)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
