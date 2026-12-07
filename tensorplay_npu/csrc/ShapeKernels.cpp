@@ -332,6 +332,145 @@ Tensor constant_pad_nd_kernel(const Tensor& self, const std::vector<int64_t>& pa
     return out;
 }
 
+// -- replication and reflection padding -------------------------------------
+
+// The last ``spatial`` axes grow by the two-sided widths the padding list
+// names; the list runs from the innermost axis outwards.
+std::optional<Tensor> pad_extend(const Tensor& self, const std::vector<int64_t>& padding,
+                                 size_t spatial, const OpApi& api) {
+    if (!on_device(self) || !api.valid() || padding.size() != 2 * spatial ||
+        self.dim() > kMaxAclDims) {
+        return std::nullopt;
+    }
+    const int64_t nd = self.dim();
+    std::vector<int64_t> out_shape = self.sizes().vec();
+    for (size_t i = 0; i < spatial; ++i) {
+        const int64_t dim = nd - 1 - static_cast<int64_t>(i);
+        out_shape[static_cast<size_t>(dim)] += padding[2 * i] + padding[2 * i + 1];
+        if (out_shape[static_cast<size_t>(dim)] < 0) return std::nullopt;
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(out_shape, self.dtype(), index);
+    if (out.numel() == 0) return out;
+    const Tensor x = dense(self);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclIntArrayRef pr = args.ints(padding);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, pr, outr);
+    return out;
+}
+
+// The gradient folds the padded shape back onto the operand shape.
+std::optional<Tensor> pad_gradient(const Tensor& grad_output, const Tensor& self,
+                                   const std::vector<int64_t>& padding, size_t spatial,
+                                   const OpApi& api) {
+    if (!on_device(grad_output) || !on_device(self) || !api.valid() ||
+        padding.size() != 2 * spatial || self.dim() > kMaxAclDims ||
+        grad_output.dtype() != self.dtype()) {
+        return std::nullopt;
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return out;
+    const Tensor g = dense(grad_output);
+    const Tensor x = dense(self);
+    AclArgs args;
+    const AclTensorRef gr = args.tensor(g);
+    const AclTensorRef xr = args.tensor(x);
+    const AclIntArrayRef pr = args.ints(padding);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, gr, xr, pr, outr);
+    return out;
+}
+
+Tensor replication_pad1d_kernel(const Tensor& self, const std::vector<int64_t>& padding) {
+    static const OpApi api("aclnnReplicationPad1d");
+    if (auto r = pad_extend(self, padding, 1, api)) return *r;
+    return cpu_fallback::Kernel<"replication_pad1d", sig::replication_pad1d>::call(self, padding);
+}
+
+Tensor replication_pad1d_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                         const std::vector<int64_t>& padding) {
+    static const OpApi api("aclnnReplicationPad1dBackward");
+    if (auto r = pad_gradient(grad_output, self, padding, 1, api)) return *r;
+    return cpu_fallback::Kernel<"replication_pad1d_backward",
+                                sig::replication_pad1d_backward>::call(grad_output, self,
+                                                                       padding);
+}
+
+Tensor replication_pad2d_kernel(const Tensor& self, const std::vector<int64_t>& padding) {
+    static const OpApi api("aclnnReplicationPad2d");
+    if (auto r = pad_extend(self, padding, 2, api)) return *r;
+    return cpu_fallback::Kernel<"replication_pad2d", sig::replication_pad2d>::call(self, padding);
+}
+
+Tensor replication_pad2d_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                         const std::vector<int64_t>& padding) {
+    static const OpApi api("aclnnReplicationPad2dBackward");
+    if (auto r = pad_gradient(grad_output, self, padding, 2, api)) return *r;
+    return cpu_fallback::Kernel<"replication_pad2d_backward",
+                                sig::replication_pad2d_backward>::call(grad_output, self,
+                                                                       padding);
+}
+
+Tensor replication_pad3d_kernel(const Tensor& self, const std::vector<int64_t>& padding) {
+    static const OpApi api("aclnnReplicationPad3d");
+    if (auto r = pad_extend(self, padding, 3, api)) return *r;
+    return cpu_fallback::Kernel<"replication_pad3d", sig::replication_pad3d>::call(self, padding);
+}
+
+Tensor replication_pad3d_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                         const std::vector<int64_t>& padding) {
+    static const OpApi api("aclnnReplicationPad3dBackward");
+    if (auto r = pad_gradient(grad_output, self, padding, 3, api)) return *r;
+    return cpu_fallback::Kernel<"replication_pad3d_backward",
+                                sig::replication_pad3d_backward>::call(grad_output, self,
+                                                                       padding);
+}
+
+Tensor reflection_pad1d_kernel(const Tensor& self, const std::vector<int64_t>& padding) {
+    static const OpApi api("aclnnReflectionPad1d");
+    if (auto r = pad_extend(self, padding, 1, api)) return *r;
+    return cpu_fallback::Kernel<"reflection_pad1d", sig::reflection_pad1d>::call(self, padding);
+}
+
+Tensor reflection_pad1d_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                        const std::vector<int64_t>& padding) {
+    static const OpApi api("aclnnReflectionPad1dBackward");
+    if (auto r = pad_gradient(grad_output, self, padding, 1, api)) return *r;
+    return cpu_fallback::Kernel<"reflection_pad1d_backward",
+                                sig::reflection_pad1d_backward>::call(grad_output, self, padding);
+}
+
+Tensor reflection_pad2d_kernel(const Tensor& self, const std::vector<int64_t>& padding) {
+    static const OpApi api("aclnnReflectionPad2d");
+    if (auto r = pad_extend(self, padding, 2, api)) return *r;
+    return cpu_fallback::Kernel<"reflection_pad2d", sig::reflection_pad2d>::call(self, padding);
+}
+
+Tensor reflection_pad2d_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                        const std::vector<int64_t>& padding) {
+    static const OpApi api("aclnnReflectionPad2dBackward");
+    if (auto r = pad_gradient(grad_output, self, padding, 2, api)) return *r;
+    return cpu_fallback::Kernel<"reflection_pad2d_backward",
+                                sig::reflection_pad2d_backward>::call(grad_output, self, padding);
+}
+
+Tensor reflection_pad3d_kernel(const Tensor& self, const std::vector<int64_t>& padding) {
+    static const OpApi api("aclnnReflectionPad3d");
+    if (auto r = pad_extend(self, padding, 3, api)) return *r;
+    return cpu_fallback::Kernel<"reflection_pad3d", sig::reflection_pad3d>::call(self, padding);
+}
+
+Tensor reflection_pad3d_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                        const std::vector<int64_t>& padding) {
+    static const OpApi api("aclnnReflectionPad3dBackward");
+    if (auto r = pad_gradient(grad_output, self, padding, 3, api)) return *r;
+    return cpu_fallback::Kernel<"reflection_pad3d_backward",
+                                sig::reflection_pad3d_backward>::call(grad_output, self, padding);
+}
+
 // -- im2col -----------------------------------------------------------------
 
 Tensor im2col_kernel(const Tensor& self, const std::vector<int64_t>& kernel_size,
@@ -686,6 +825,30 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("roll", static_cast<sig::roll*>(&roll_kernel));
     m.impl("repeat", static_cast<sig::repeat*>(&repeat_kernel));
     m.impl("constant_pad_nd", static_cast<sig::constant_pad_nd*>(&constant_pad_nd_kernel));
+    m.impl("replication_pad1d",
+           static_cast<sig::replication_pad1d*>(&replication_pad1d_kernel));
+    m.impl("replication_pad1d_backward",
+           static_cast<sig::replication_pad1d_backward*>(&replication_pad1d_backward_kernel));
+    m.impl("replication_pad2d",
+           static_cast<sig::replication_pad2d*>(&replication_pad2d_kernel));
+    m.impl("replication_pad2d_backward",
+           static_cast<sig::replication_pad2d_backward*>(&replication_pad2d_backward_kernel));
+    m.impl("replication_pad3d",
+           static_cast<sig::replication_pad3d*>(&replication_pad3d_kernel));
+    m.impl("replication_pad3d_backward",
+           static_cast<sig::replication_pad3d_backward*>(&replication_pad3d_backward_kernel));
+    m.impl("reflection_pad1d",
+           static_cast<sig::reflection_pad1d*>(&reflection_pad1d_kernel));
+    m.impl("reflection_pad1d_backward",
+           static_cast<sig::reflection_pad1d_backward*>(&reflection_pad1d_backward_kernel));
+    m.impl("reflection_pad2d",
+           static_cast<sig::reflection_pad2d*>(&reflection_pad2d_kernel));
+    m.impl("reflection_pad2d_backward",
+           static_cast<sig::reflection_pad2d_backward*>(&reflection_pad2d_backward_kernel));
+    m.impl("reflection_pad3d",
+           static_cast<sig::reflection_pad3d*>(&reflection_pad3d_kernel));
+    m.impl("reflection_pad3d_backward",
+           static_cast<sig::reflection_pad3d_backward*>(&reflection_pad3d_backward_kernel));
     m.impl("im2col", static_cast<sig::im2col*>(&im2col_kernel));
     m.impl("diag", static_cast<sig::diag*>(&diag_kernel));
     m.impl("trace", static_cast<sig::trace*>(&trace_kernel));
