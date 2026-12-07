@@ -594,6 +594,111 @@ Tensor minimum_kernel(const Tensor& self, const Tensor& other) {
     return out;
 }
 
+// -- clamp ------------------------------------------------------------------
+
+// A clamp reads up to two bounds; a scalar bound is handed to the operator as
+// an optional scalar, a tensor bound as a broadcast operand.
+bool clampable(const Tensor& t) {
+    return t.device().is_privateuse1() && is_native_float(t.dtype()) && t.dim() <= kMaxAclDims &&
+           !has_negative_stride(t);
+}
+
+const OpApi& clamp_tensor_api(bool lower) {
+    static const OpApi min_api("aclnnClampMinTensor");
+    static const OpApi max_api("aclnnClampMaxTensor");
+    return lower ? min_api : max_api;
+}
+
+Tensor clamp_kernel(const Tensor& self, const std::optional<Scalar>& min,
+                    const std::optional<Scalar>& max) {
+    static const OpApi api("aclnnClamp");
+    if (!clampable(self) || !api.valid() || (!min.has_value() && !max.has_value())) {
+        return cpu_fallback::Kernel<"clamp", sig::clamp>::call(self, min, max);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    Tensor out = empty_on(self.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclMaybeScalarRef lo = args.maybe_scalar(min, dtype);
+    const AclMaybeScalarRef hi = args.maybe_scalar(max, dtype);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, lo, hi, outr);
+    return out;
+}
+
+Tensor clamp_min_kernel(const Tensor& self, const Scalar& min) {
+    static const OpApi api("aclnnClampMin");
+    if (!clampable(self) || !api.valid()) {
+        return cpu_fallback::Kernel<"clamp_min", sig::clamp_min>::call(self, min);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    Tensor out = empty_on(self.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclScalarRef lo = args.scalar(min, dtype);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, lo, outr);
+    return out;
+}
+
+Tensor clamp_max_kernel(const Tensor& self, const Scalar& max) {
+    static const OpApi api("aclnnClampMax");
+    if (!clampable(self) || !api.valid()) {
+        return cpu_fallback::Kernel<"clamp_max", sig::clamp_max>::call(self, max);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    Tensor out = empty_on(self.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclScalarRef hi = args.scalar(max, dtype);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, hi, outr);
+    return out;
+}
+
+Tensor clamp_tensor_one(const Tensor& self, const Tensor& bound, bool lower) {
+    const OpApi& api = clamp_tensor_api(lower);
+    if (!clampable(self) || !clampable(bound) || !api.valid()) {
+        return lower ? cpu_fallback::Kernel<"clamp_min.Tensor", sig::clamp_min__Tensor>::call(
+                           self, bound)
+                     : cpu_fallback::Kernel<"clamp_max.Tensor", sig::clamp_max__Tensor>::call(
+                           self, bound);
+    }
+    const DType dtype = binary_result_dtype(self, bound);
+    const std::vector<int64_t> shape = broadcast_shapes(self.sizes().vec(), bound.sizes().vec());
+    if (!is_native_float(dtype) || shape.empty() || shape.size() > kMaxAclDims) {
+        return lower ? cpu_fallback::Kernel<"clamp_min.Tensor", sig::clamp_min__Tensor>::call(
+                           self, bound)
+                     : cpu_fallback::Kernel<"clamp_max.Tensor", sig::clamp_max__Tensor>::call(
+                           self, bound);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(shape, dtype, index);
+    if (out.numel() == 0) return out;
+    const Tensor x = compute_operand(self, dtype);
+    const Tensor b = compute_operand(bound, dtype);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef br = args.tensor(b);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, br, outr);
+    return out;
+}
+
+Tensor clamp_min_tensor_kernel(const Tensor& self, const Tensor& min) {
+    return clamp_tensor_one(self, min, true);
+}
+
+Tensor clamp_max_tensor_kernel(const Tensor& self, const Tensor& max) {
+    return clamp_tensor_one(self, max, false);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
@@ -628,6 +733,11 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("le.Scalar", static_cast<sig::le__Scalar*>(&le_scalar_kernel));
     m.impl("maximum", static_cast<sig::maximum*>(&maximum_kernel));
     m.impl("minimum", static_cast<sig::minimum*>(&minimum_kernel));
+    m.impl("clamp", static_cast<sig::clamp*>(&clamp_kernel));
+    m.impl("clamp_min", static_cast<sig::clamp_min*>(&clamp_min_kernel));
+    m.impl("clamp_max", static_cast<sig::clamp_max*>(&clamp_max_kernel));
+    m.impl("clamp_min.Tensor", static_cast<sig::clamp_min__Tensor*>(&clamp_min_tensor_kernel));
+    m.impl("clamp_max.Tensor", static_cast<sig::clamp_max__Tensor*>(&clamp_max_tensor_kernel));
 }
 
 } // namespace npu

@@ -450,6 +450,29 @@ Tensor gcd_kernel(const Tensor& self, const Tensor& other) {
     return out;
 }
 
+// -- take -------------------------------------------------------------------
+
+// ``take`` reads a flattened operand at the element offsets in ``index``; the
+// result has the index's shape.  The flattening is the operator's business,
+// so the operand is handed over as-is.
+Tensor take_kernel(const Tensor& self, const Tensor& index) {
+    static const OpApi api("aclnnTake");
+    const bool native = on_device(self) && on_device(index) && is_index_dtype(index.dtype()) &&
+                        is_native_float(self.dtype()) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"take", sig::take>::call(self, index);
+    }
+    const int i = index_of(self.device());
+    Tensor out = empty_on(index.sizes().vec(), self.dtype(), i);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(dense(self));
+    const AclTensorRef ir = args.tensor(dense(index));
+    const AclTensorRef outr = args.tensor(out);
+    api.run(i, xr, ir, outr);
+    return out;
+}
+
 // -- sort / topk ------------------------------------------------------------
 
 bool sortable(DType dtype) {
@@ -762,6 +785,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
     m.impl("sort", static_cast<sig::sort*>(&sort_kernel));
     m.impl("sort.stable", static_cast<sig::sort__stable*>(&sort_stable_kernel));
     m.impl("topk", static_cast<sig::topk*>(&topk_kernel));
+    m.impl("take", static_cast<sig::take*>(&take_kernel));
 }
 
 } // namespace npu

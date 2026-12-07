@@ -97,6 +97,13 @@ TP_NPU_UNARY(sign, "aclnnSign", sign)
 TP_NPU_UNARY(erf, "aclnnErf", erf)
 TP_NPU_UNARY(erfc, "aclnnErfc", erfc)
 TP_NPU_UNARY(sinc, "aclnnSinc", sinc)
+// Powers, fractions and reciprocals.
+TP_NPU_UNARY(exp2, "aclnnExp2", exp2)
+TP_NPU_UNARY(frac, "aclnnFrac", frac)
+TP_NPU_UNARY(reciprocal, "aclnnReciprocal", reciprocal)
+TP_NPU_UNARY(erfinv, "aclnnErfinv", erfinv)
+// ``sgn`` agrees with ``sign`` for real values, which is all the device takes.
+TP_NPU_UNARY(sgn, "aclnnSign", sgn)
 #undef TP_NPU_UNARY
 
 Tensor& relu__kernel(Tensor& self) {

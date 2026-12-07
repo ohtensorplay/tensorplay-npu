@@ -177,6 +177,51 @@ Tensor linear_kernel(const Tensor& input, const Tensor& weight,
     return out.view(shape);
 }
 
+// -- dot --------------------------------------------------------------------
+
+// The scalar product of two equally long vectors.
+Tensor dot_kernel(const Tensor& self, const Tensor& tensor) {
+    static const OpApi api("aclnnDot");
+    const bool native = native_pair(self, tensor) && self.dim() == 1 && tensor.dim() == 1 &&
+                        self.numel() == tensor.numel() && self.numel() > 0 && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"dot", sig::dot>::call(self, tensor);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on({}, self.dtype(), index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef yr = args.tensor(tensor);
+    const AclTensorRef outr = args.tensor_0d(out);
+    api.run(index, xr, yr, outr);
+    return out;
+}
+
+// -- inverse ----------------------------------------------------------------
+
+// The operator computes in float32; a half operand is widened for the launch
+// and the result narrowed back, as the small dimension allows.
+Tensor inverse_kernel(const Tensor& self) {
+    static const OpApi api("aclnnInverse");
+    const bool half = self.dtype() == DType::Float16;
+    const bool native = self.device().is_privateuse1() && self.dim() >= 2 &&
+                        self.dim() <= kMaxAclDims && (half || self.dtype() == DType::Float32) &&
+                        !has_negative_stride(self) && self.numel() > 0 &&
+                        self.sizes()[self.dim() - 1] == self.sizes()[self.dim() - 2] &&
+                        api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"inverse", sig::inverse>::call(self);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = half ? cast_on_device(self, DType::Float32) : self;
+    Tensor out = empty_on(self.sizes().vec(), x.dtype(), index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, outr);
+    return half ? cast_on_device(out, DType::Float16) : out;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
@@ -185,6 +230,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("addmm", static_cast<sig::addmm*>(&addmm_kernel));
     m.impl("matmul", static_cast<sig::matmul*>(&matmul_kernel));
     m.impl("linear", static_cast<sig::linear*>(&linear_kernel));
+    m.impl("dot", static_cast<sig::dot*>(&dot_kernel));
+    m.impl("inverse", static_cast<sig::inverse*>(&inverse_kernel));
 }
 
 } // namespace npu

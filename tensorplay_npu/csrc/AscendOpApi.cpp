@@ -294,6 +294,15 @@ AclMaybeTensorRef AclArgs::maybe_tensor(const std::optional<Tensor>& t) {
     return view;
 }
 
+AclMaybeScalarRef AclArgs::maybe_scalar(const std::optional<Scalar>& value, DType dtype) {
+    AclMaybeScalarRef view;
+    if (value.has_value()) {
+        view.scalar = scalar(*value, dtype);
+        view.defined = true;
+    }
+    return view;
+}
+
 AclScalarRef AclArgs::scalar(const Scalar& value, DType dtype) {
     aclDataType data_type = ACL_DT_UNDEFINED;
     TP_CHECK(acl_dtype_of(dtype, &data_type), "no acl element type for ", dtype);

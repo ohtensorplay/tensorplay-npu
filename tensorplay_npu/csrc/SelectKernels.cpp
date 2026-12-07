@@ -70,8 +70,9 @@ int64_t extreme_scalar(const Tensor& x, bool want_max, int index) {
     if (!api.valid() || x.dim() > kMaxAclDims || has_negative_stride(x)) {
         return want_max ? x.max().item().to<int64_t>() : x.min().item().to<int64_t>();
     }
-    const std::vector<int64_t> keep(static_cast<size_t>(x.dim()), 1);
-    Tensor out = empty_on(keep, x.dtype(), index);
+    // The reduction writes a single value, which the descriptor exposes as a
+    // one-element tensor.
+    Tensor out = empty_on({}, x.dtype(), index);
     AclArgs args;
     const AclTensorRef xr = args.tensor(x);
     const AclTensorRef outr = args.tensor(out);
@@ -291,6 +292,85 @@ Tensor count_nonzero_kernel(const Tensor& self, const std::vector<int64_t>& dim)
     return out.view(final_shape);
 }
 
+// -- median / nanmedian -----------------------------------------------------
+
+// The global median is the middle value of the flattened operand, a scalar.
+Tensor median_kernel(const Tensor& self) {
+    static const OpApi api("aclnnMedian");
+    const bool native = on_device(self) && is_native_float(self.dtype()) && api.valid() &&
+                        self.dim() <= kMaxAclDims && !has_negative_stride(self) &&
+                        self.numel() > 0;
+    if (!native) {
+        return cpu_fallback::Kernel<"median", sig::median>::call(self);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on({}, self.dtype(), index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(dense(self));
+    const AclTensorRef outr = args.tensor_0d(out);
+    api.run(index, xr, outr);
+    return out;
+}
+
+std::optional<std::tuple<Tensor, Tensor>> median_dim_on_device(const Tensor& self, int64_t dim,
+                                                               bool keepdim, const OpApi& api) {
+    if (!on_device(self) || !is_native_float(self.dtype()) || !api.valid() ||
+        self.dim() == 0 || self.dim() > kMaxAclDims || has_negative_stride(self) ||
+        self.numel() == 0) {
+        return std::nullopt;
+    }
+    int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) return std::nullopt;
+    std::vector<int64_t> shape = self.sizes().vec();
+    if (keepdim) {
+        shape[static_cast<size_t>(axis)] = 1;
+    } else {
+        shape.erase(shape.begin() + axis);
+    }
+    const int index = index_of(self.device());
+    Tensor values = empty_on(shape, self.dtype(), index);
+    Tensor indices = empty_on(shape, DType::Int64, index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(dense(self));
+    const AclTensorRef vr = shape.empty() ? args.tensor_0d(values) : args.tensor(values);
+    const AclTensorRef ir = shape.empty() ? args.tensor_0d(indices) : args.tensor(indices);
+    api.run(index, xr, axis, keepdim, vr, ir);
+    return std::make_tuple(values, indices);
+}
+
+std::tuple<Tensor, Tensor> median_dim_kernel(const Tensor& self, int64_t dim, bool keepdim) {
+    static const OpApi api("aclnnMedianDim");
+    if (auto result = median_dim_on_device(self, dim, keepdim, api)) {
+        return *result;
+    }
+    return cpu_fallback::Kernel<"median.dim", sig::median__dim>::call(self, dim, keepdim);
+}
+
+Tensor nanmedian_kernel(const Tensor& self) {
+    static const OpApi api("aclnnNanMedian");
+    const bool native = on_device(self) && is_native_float(self.dtype()) && api.valid() &&
+                        self.dim() <= kMaxAclDims && !has_negative_stride(self) &&
+                        self.numel() > 0;
+    if (!native) {
+        return cpu_fallback::Kernel<"nanmedian", sig::nanmedian>::call(self);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on({}, self.dtype(), index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(dense(self));
+    const AclTensorRef outr = args.tensor_0d(out);
+    api.run(index, xr, outr);
+    return out;
+}
+
+std::tuple<Tensor, Tensor> nanmedian_dim_kernel(const Tensor& self, int64_t dim, bool keepdim) {
+    static const OpApi api("aclnnNanMedianDim");
+    if (auto result = median_dim_on_device(self, dim, keepdim, api)) {
+        return *result;
+    }
+    return cpu_fallback::Kernel<"nanmedian.dim", sig::nanmedian__dim>::call(self, dim, keepdim);
+}
+
 // -- unique -----------------------------------------------------------------
 
 // The three-output launch: the operator reports the real number of distinct
@@ -388,6 +468,10 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUSelectKernels) {
     m.impl("bincount", static_cast<sig::bincount*>(&bincount_kernel));
     m.impl("count_nonzero", static_cast<sig::count_nonzero*>(&count_nonzero_kernel));
     m.impl("unique", static_cast<sig::unique*>(&unique_kernel));
+    m.impl("median", static_cast<sig::median*>(&median_kernel));
+    m.impl("median.dim", static_cast<sig::median__dim*>(&median_dim_kernel));
+    m.impl("nanmedian", static_cast<sig::nanmedian*>(&nanmedian_kernel));
+    m.impl("nanmedian.dim", static_cast<sig::nanmedian__dim*>(&nanmedian_dim_kernel));
     m.impl("_unique2", static_cast<sig::_unique2*>(&unique2_kernel));
     m.impl("_unique", static_cast<sig::_unique*>(&unique_dimless_kernel));
 }

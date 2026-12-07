@@ -480,6 +480,104 @@ Tensor diag_embed_kernel(const Tensor& self, int64_t offset, int64_t dim1, int64
     return out;
 }
 
+// -- flip -------------------------------------------------------------------
+
+// Reversing an axis has no arithmetic; an empty axis set answers a copy of the
+// operand.  Repeated axes are refused the same way the host implementation
+// refuses them.
+Tensor flip_kernel(const Tensor& self, const std::vector<int64_t>& dims) {
+    static const OpApi api("aclnnFlip");
+    const bool native = on_device(self) && is_native_float(self.dtype()) && api.valid() &&
+                        self.dim() <= kMaxAclDims && !has_negative_stride(self);
+    if (!native) {
+        return cpu_fallback::Kernel<"flip", sig::flip>::call(self, dims);
+    }
+    if (dims.empty()) {
+        const int index = index_of(self.device());
+        Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+        if (out.numel() != 0) strided_copy(out, dense(self));
+        return out;
+    }
+    std::vector<int64_t> axes;
+    axes.reserve(dims.size());
+    for (int64_t d : dims) {
+        if (d < 0) d += self.dim();
+        if (d < 0 || d >= self.dim()) {
+            return cpu_fallback::Kernel<"flip", sig::flip>::call(self, dims);
+        }
+        axes.push_back(d);
+    }
+    std::sort(axes.begin(), axes.end());
+    if (std::adjacent_find(axes.begin(), axes.end()) != axes.end()) {
+        return cpu_fallback::Kernel<"flip", sig::flip>::call(self, dims);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclIntArrayRef dimsr = args.ints(axes);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, dimsr, outr);
+    return out;
+}
+
+// -- channel_shuffle --------------------------------------------------------
+
+Tensor channel_shuffle_kernel(const Tensor& self, int64_t groups) {
+    static const OpApi api("aclnnChannelShuffle");
+    const bool native = on_device(self) && is_native_float(self.dtype()) && api.valid() &&
+                        self.dim() >= 3 && self.dim() <= kMaxAclDims &&
+                        !has_negative_stride(self) && groups > 0 &&
+                        self.sizes()[1] % groups == 0;
+    if (!native) {
+        return cpu_fallback::Kernel<"channel_shuffle", sig::channel_shuffle>::call(self, groups);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, groups, outr);
+    return out;
+}
+
+// -- stack ------------------------------------------------------------------
+
+Tensor stack_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
+    static const OpApi api("aclnnStack");
+    if (tensors.empty()) {
+        return cpu_fallback::Kernel<"stack", sig::stack>::call(tensors, dim);
+    }
+    const DType dtype = tensors[0].dtype();
+    bool native = api.valid() && is_native_float(dtype) && tensors[0].dim() <= kMaxAclDims;
+    for (const Tensor& t : tensors) {
+        native = native && on_device(t) && t.dtype() == dtype && t.sizes().vec() ==
+                                  tensors[0].sizes().vec() &&
+                 !has_negative_stride(t);
+    }
+    const int64_t rank = tensors[0].dim() + 1;
+    int64_t axis = dim < 0 ? dim + rank : dim;
+    native = native && axis >= 0 && axis < rank;
+    if (!native) {
+        return cpu_fallback::Kernel<"stack", sig::stack>::call(tensors, dim);
+    }
+    std::vector<int64_t> shape = tensors[0].sizes().vec();
+    shape.insert(shape.begin() + axis, static_cast<int64_t>(tensors.size()));
+    const int index = index_of(tensors[0].device());
+    Tensor out = empty_on(shape, dtype, index);
+    if (out.numel() == 0) return out;
+    std::vector<Tensor> operands;
+    operands.reserve(tensors.size());
+    for (const Tensor& t : tensors) operands.push_back(dense(t));
+    AclArgs args;
+    const AclTensorListRef list = args.tensor_list(operands);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, list, axis, outr);
+    return out;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
@@ -498,6 +596,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
            static_cast<sig::diagonal_backward*>(&diagonal_backward_kernel));
     m.impl("trace_backward", static_cast<sig::trace_backward*>(&trace_backward_kernel));
     m.impl("diag_embed", static_cast<sig::diag_embed*>(&diag_embed_kernel));
+    m.impl("flip", static_cast<sig::flip*>(&flip_kernel));
+    m.impl("channel_shuffle", static_cast<sig::channel_shuffle*>(&channel_shuffle_kernel));
+    m.impl("stack", static_cast<sig::stack*>(&stack_kernel));
 }
 
 } // namespace npu

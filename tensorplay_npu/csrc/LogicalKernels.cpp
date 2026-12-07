@@ -1,5 +1,6 @@
-// Selection, masking and boolean reductions through the Ascend operator
-// library: where, masked_fill and all/any.
+// Selection, masking, boolean arithmetic and boolean reductions through the
+// Ascend operator library: where, masked_fill, the logical and bitwise-not
+// operators, isfinite/isclose and all/any.
 
 #include <optional>
 #include <vector>
@@ -159,6 +160,143 @@ Tensor& logical_or__kernel(Tensor& self, const Tensor& other) {
     return self;
 }
 
+// -- logical_and / logical_xor / logical_not / bitwise_not -------------------
+
+// Operands of a logical operator are read for truthiness, so any element type
+// the device can hold is usable; the device operator itself takes booleans,
+// so a non-boolean operand is cast first.
+Tensor as_boolean(const Tensor& t) {
+    return t.dtype() == DType::Bool ? t : cast_on_device(t, DType::Bool);
+}
+
+Tensor logical_and_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnLogicalAnd");
+    const bool native = boolean_operand(self) && boolean_operand(other) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"logical_and", sig::logical_and>::call(self, other);
+    }
+    const int index = index_of(self.device());
+    const std::vector<int64_t> out_shape =
+        broadcast_shapes(self.sizes().vec(), other.sizes().vec());
+    if (out_shape.empty() || out_shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"logical_and", sig::logical_and>::call(self, other);
+    }
+    Tensor out = empty_on(out_shape, DType::Bool, index);
+    if (out.numel() == 0) return out;
+    const Tensor a = as_boolean(self);
+    const Tensor b = as_boolean(other);
+    AclArgs args;
+    const AclTensorRef ar = args.tensor(a);
+    const AclTensorRef br = args.tensor(b);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, ar, br, outr);
+    return out;
+}
+
+Tensor logical_xor_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnLogicalXor");
+    const bool native = boolean_operand(self) && boolean_operand(other) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"logical_xor", sig::logical_xor>::call(self, other);
+    }
+    const int index = index_of(self.device());
+    const std::vector<int64_t> out_shape =
+        broadcast_shapes(self.sizes().vec(), other.sizes().vec());
+    if (out_shape.empty() || out_shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"logical_xor", sig::logical_xor>::call(self, other);
+    }
+    Tensor out = empty_on(out_shape, DType::Bool, index);
+    if (out.numel() == 0) return out;
+    const Tensor a = as_boolean(self);
+    const Tensor b = as_boolean(other);
+    AclArgs args;
+    const AclTensorRef ar = args.tensor(a);
+    const AclTensorRef br = args.tensor(b);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, ar, br, outr);
+    return out;
+}
+
+Tensor logical_not_kernel(const Tensor& self) {
+    static const OpApi api("aclnnLogicalNot");
+    const bool native = boolean_operand(self) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"logical_not", sig::logical_not>::call(self);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), DType::Bool, index);
+    if (out.numel() == 0) return out;
+    const Tensor input = as_boolean(self);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(input);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, outr);
+    return out;
+}
+
+// The boolean spelling negates logically; the integer spelling flips bits and
+// runs on the host, which is where non-floating element types are handled.
+Tensor bitwise_not_kernel(const Tensor& self) {
+    static const OpApi api("aclnnLogicalNot");
+    const bool native = device_operand(self) && self.dtype() == DType::Bool && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"bitwise_not", sig::bitwise_not>::call(self);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), DType::Bool, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, outr);
+    return out;
+}
+
+// -- isfinite / isclose ------------------------------------------------------
+
+Tensor isfinite_kernel(const Tensor& self) {
+    static const OpApi api("aclnnIsFinite");
+    const bool native = device_operand(self) && is_native_float(self.dtype()) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"isfinite", sig::isfinite>::call(self);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), DType::Bool, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, outr);
+    return out;
+}
+
+Tensor isclose_kernel(const Tensor& self, const Tensor& other, double rtol, double atol,
+                      bool equal_nan) {
+    static const OpApi api("aclnnIsClose");
+    const bool native = device_operand(self) && device_operand(other) &&
+                        self.dtype() == other.dtype() && is_native_float(self.dtype()) &&
+                        api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"isclose", sig::isclose>::call(self, other, rtol, atol,
+                                                                   equal_nan);
+    }
+    const int index = index_of(self.device());
+    const std::vector<int64_t> out_shape =
+        broadcast_shapes(self.sizes().vec(), other.sizes().vec());
+    if (out_shape.empty() || out_shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"isclose", sig::isclose>::call(self, other, rtol, atol,
+                                                                   equal_nan);
+    }
+    Tensor out = empty_on(out_shape, DType::Bool, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ar = args.tensor(self);
+    const AclTensorRef br = args.tensor(other);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, ar, br, rtol, atol, equal_nan, outr);
+    return out;
+}
+
 // -- all / any --------------------------------------------------------------
 
 // Reduce every element (``dims`` empty) or the named axes to booleans.  The
@@ -255,6 +393,12 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULogicalKernels) {
     m.impl("masked_fill_", static_cast<sig::masked_fill_*>(&masked_fill_scalar__kernel));
     m.impl("logical_or", static_cast<sig::logical_or*>(&logical_or_kernel));
     m.impl("logical_or_", static_cast<sig::logical_or_*>(&logical_or__kernel));
+    m.impl("logical_and", static_cast<sig::logical_and*>(&logical_and_kernel));
+    m.impl("logical_xor", static_cast<sig::logical_xor*>(&logical_xor_kernel));
+    m.impl("logical_not", static_cast<sig::logical_not*>(&logical_not_kernel));
+    m.impl("bitwise_not", static_cast<sig::bitwise_not*>(&bitwise_not_kernel));
+    m.impl("isfinite", static_cast<sig::isfinite*>(&isfinite_kernel));
+    m.impl("isclose", static_cast<sig::isclose*>(&isclose_kernel));
     m.impl("all", static_cast<sig::all*>(&all_kernel));
     m.impl("all.dim", static_cast<sig::all__dim*>(&all_dim_kernel));
     m.impl("all.dims", static_cast<sig::all__dims*>(&all_dims_kernel));

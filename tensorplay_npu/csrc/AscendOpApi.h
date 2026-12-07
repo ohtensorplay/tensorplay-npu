@@ -112,6 +112,14 @@ struct AclMaybeTensorRef {
     operator aclTensor*() const { return defined ? tensor.ptr : nullptr; }
 };
 
+// An optional scalar argument (a clamp bound, for example).  Absent bounds
+// are the null pointer, so one launch can name zero, one or two bounds.
+struct AclMaybeScalarRef {
+    AclScalarRef scalar;
+    bool defined = false;
+    operator aclScalar*() const { return defined ? scalar.ptr : nullptr; }
+};
+
 // Owns the acl descriptors created for one launch.
 class AclArgs {
 public:
@@ -134,6 +142,8 @@ public:
     AclMaybeTensorRef maybe_tensor(const std::optional<Tensor>& t);
     // ``value`` narrowed to ``dtype``.
     AclScalarRef scalar(const Scalar& value, DType dtype);
+    // ``value`` when it holds a value, a null pointer otherwise.
+    AclMaybeScalarRef maybe_scalar(const std::optional<Scalar>& value, DType dtype);
     // ``values`` must outlive the launch (a temporary is fine: the view is
     // read before the call returns).
     AclIntArrayRef ints(const std::vector<int64_t>& values);
@@ -188,6 +198,10 @@ template <>
 struct acl_arg<AclTensorListRef> {
     using type = aclTensorList*;
 };
+template <>
+struct acl_arg<AclMaybeScalarRef> {
+    using type = aclScalar*;
+};
 
 template <typename A>
 typename acl_arg<A>::type native_arg(A value) {
@@ -227,6 +241,11 @@ inline void hash_arg(uint64_t& h, const AclBoolArrayRef& a) {
 inline void hash_arg(uint64_t& h, const AclMaybeTensorRef& t) {
     hash_mix(h, t.defined ? 1u : 0u);
     if (t.defined) hash_arg(h, t.tensor);
+}
+
+inline void hash_arg(uint64_t& h, const AclMaybeScalarRef& s) {
+    hash_mix(h, s.defined ? 1u : 0u);
+    if (s.defined) hash_arg(h, s.scalar);
 }
 
 inline void hash_arg(uint64_t& h, const AclTensorListRef& l) {
