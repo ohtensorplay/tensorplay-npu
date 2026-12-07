@@ -255,6 +255,11 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
     m.impl("erf", static_cast<sig::erf*>(&erf_kernel));
     m.impl("erfc", static_cast<sig::erfc*>(&erfc_kernel));
     m.impl("sinc", static_cast<sig::sinc*>(&sinc_kernel));
+    m.impl("exp2", static_cast<sig::exp2*>(&exp2_kernel));
+    m.impl("frac", static_cast<sig::frac*>(&frac_kernel));
+    m.impl("reciprocal", static_cast<sig::reciprocal*>(&reciprocal_kernel));
+    m.impl("erfinv", static_cast<sig::erfinv*>(&erfinv_kernel));
+    m.impl("sgn", static_cast<sig::sgn*>(&sgn_kernel));
     m.impl("threshold_backward", static_cast<sig::threshold_backward*>(&threshold_backward_kernel));
     m.impl("sigmoid_backward", static_cast<sig::sigmoid_backward*>(&sigmoid_backward_kernel));
     m.impl("tanh_backward", static_cast<sig::tanh_backward*>(&tanh_backward_kernel));
