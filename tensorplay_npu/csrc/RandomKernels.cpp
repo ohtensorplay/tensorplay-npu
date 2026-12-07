@@ -107,6 +107,16 @@ const OpApi& bernoulli_tensor_api() {
     return api;
 }
 
+const OpApi& bernoulli_inplace_api() {
+    static const OpApi api("aclnnInplaceBernoulli");
+    return api;
+}
+
+const OpApi& bernoulli_tensor_inplace_api() {
+    static const OpApi api("aclnnInplaceBernoulliTensor");
+    return api;
+}
+
 // The plain form draws each element with the probability that element holds,
 // so the operand fills both the shape and the probability role.
 Tensor bernoulli_kernel(const Tensor& self, ::std::optional<Generator> generator) {
@@ -143,6 +153,44 @@ Tensor bernoulli_p_kernel(const Tensor& self, double p, ::std::optional<Generato
     const AclTensorRef outr = args.tensor(out);
     bernoulli_api().run(index, sr, args.scalar(p, dtype), kDefaultSeed, kDefaultOffset, outr);
     return out;
+}
+
+// -- bernoulli_ --------------------------------------------------------------
+
+// In-place drawing from one probability for every element.
+Tensor& bernoulli_float_kernel(Tensor& self, double p, ::std::optional<Generator> generator) {
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        !bernoulli_inplace_api().valid()) {
+        return cpu_fallback::Kernel<"bernoulli_.float", sig::bernoulli___float>::call(self, p,
+                                                                                        generator);
+    }
+    const int index = index_of(self.device());
+    if (self.numel() == 0) return self;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    // aclnnInplaceBernoulli: (selfRef, prob, seed, offset).
+    bernoulli_inplace_api().run(index, sr, args.scalar(p, self.dtype()), kDefaultSeed,
+                                kDefaultOffset);
+    return self;
+}
+
+// In-place drawing from a probability per element, which the second operand
+// supplies; the destination itself only carries the shape.
+Tensor& bernoulli_tensor_inplace_kernel(Tensor& self, const Tensor& p,
+                                        ::std::optional<Generator> generator) {
+    if (!self.device().is_privateuse1() || !p.device().is_privateuse1() ||
+        !is_native_float(self.dtype()) || !bernoulli_tensor_inplace_api().valid()) {
+        return cpu_fallback::Kernel<"bernoulli_.Tensor", sig::bernoulli___Tensor>::call(
+            self, p, generator);
+    }
+    const int index = index_of(self.device());
+    if (self.numel() == 0) return self;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef pr = args.tensor(p);
+    // aclnnInplaceBernoulliTensor: (selfRef, prob, seed, offset).
+    bernoulli_tensor_inplace_api().run(index, sr, pr, kDefaultSeed, kDefaultOffset);
+    return self;
 }
 
 // -- normal_ (in-place) -----------------------------------------------------
@@ -203,6 +251,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPURandomKernels) {
     m.impl("randint", static_cast<sig::randint*>(&randint_kernel));
     m.impl("bernoulli", static_cast<sig::bernoulli*>(&bernoulli_kernel));
     m.impl("bernoulli.p", static_cast<sig::bernoulli__p*>(&bernoulli_p_kernel));
+    m.impl("bernoulli_.float", static_cast<sig::bernoulli___float*>(&bernoulli_float_kernel));
+    m.impl("bernoulli_.Tensor",
+           static_cast<sig::bernoulli___Tensor*>(&bernoulli_tensor_inplace_kernel));
     m.impl("normal_", static_cast<sig::normal_*>(&normal___kernel));
     m.impl("uniform_", static_cast<sig::uniform_*>(&uniform___kernel));
     m.impl("random_", static_cast<sig::random_*>(&random___kernel));
