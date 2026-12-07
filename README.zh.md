@@ -116,7 +116,7 @@ print(z.cpu().shape, float(loss.cpu()))
 
 | 类别 | 算子 |
 | --- | --- |
-| 内存 | `empty`、`*_like`、`empty.memory_format`、`zeros`/`ones`/`full` 及其 `*_like` 形式、`copy_`（主机/设备、类型转换、广播）、`fill_`、`zero_`、`clone`、`contiguous`、`item` |
+| 内存 | `empty`、`*_like`、`empty.memory_format`、`zeros`/`ones`/`full` 及其 `*_like` 形式、`eye`、`arange`、`linspace`、`logspace`、`copy_`（主机/设备、类型转换、广播）、`fill_`、`zero_`、`clone`、`contiguous`、`item` |
 | 逐列表 | `_foreach_add`/`sub`/`mul`/`div`（标量、列表、张量形式，含原地）、`_foreach_addcmul`/`addcdiv`、`_foreach_sqrt`/`neg`/`zero_`、`_foreach_maximum`/`minimum` 与 `_foreach_pow`（均含原地）、一元组（`_foreach_abs`/`acos`/`asin`/`ceil`/`cos`/`cosh`/`erf`/`erfc`/`exp`/`expm1`/`floor`/`frac`/`lgamma`/`log`/`log1p`/`log10`/`log2`/`reciprocal`/`round`/`rsqrt`/`sigmoid`/`sign`/`sin`/`sinh`/`tan`/`tanh`/`trunc`，均含原地）、`_foreach_clamp_min`/`clamp_max` 别名、`_foreach_lerp`（标量、列表、常量列表形式，含原地）、逐张量全轴归约的 `_foreach_norm`/`powsum`，、`_foreach_mm` 与逐张量最大值的 `_foreach_max` |
 | 二元 | `add`/`sub`/`mul`/`div`（广播、原地、标量形式）、`pow`（张量-标量）、`rsub`、`maximum`/`minimum`、`fmax`/`fmin`、钳位族、`logaddexp`/`logaddexp2`、`addr`、`heaviside`（含原地） |
 | 一元 | `exp`、`log`、`sqrt`、`rsqrt`、`neg`、`abs`、`relu`、`sigmoid`、`tanh`、`silu`、`gelu` 及其反向内核，另有 `exp2`/`frac`/`reciprocal`/`erfinv`/`sgn`、`square`、`lgamma`、`digamma` 与 `signbit`、每个逐元素算子的原地形式、`logit` 及反向、`nan_to_num`（含原地）、`gelu` 与 `logit` 的原地形式 |
