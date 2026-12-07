@@ -1765,3 +1765,24 @@ def test_pool1d():
     same(didx, hidx, "max_pool1d indices")
     close(F.max_pool1d(x.to("npu"), 2, dilation=2), F.max_pool1d(x, 2, dilation=2),
           1e-5, "max_pool1d dilation")
+
+
+# -- P25: the general linalg norm ---------------------------------------------
+
+def test_linalg_norm():
+    x = rand(4, 5, dtype=tp.float32)
+    close(tp.linalg.norm(x.to("npu")), tp.linalg.norm(x), 1e-4, "linalg.norm")
+    close(tp.linalg.norm(x.to("npu"), dim=1), tp.linalg.norm(x, dim=1), 1e-4,
+          "linalg.norm dim")
+    close(tp.linalg.norm(x.to("npu"), ord=1, dim=0),
+          tp.linalg.norm(x, ord=1, dim=0), 1e-4, "linalg.norm ord dim")
+    close(tp.linalg.norm(x.to("npu"), dim=1, keepdim=True),
+          tp.linalg.norm(x, dim=1, keepdim=True), 1e-4, "linalg.norm keepdim")
+    close(tp.linalg.norm(x.to("npu"), ord="fro"), tp.linalg.norm(x, ord="fro"),
+          1e-4, "linalg.norm fro")
+    y = rand(3, 4, 5, seed=1, dtype=tp.float32)
+    close(tp.linalg.norm(y.to("npu"), ord="fro", dim=(1, 2)),
+          tp.linalg.norm(y, ord="fro", dim=(1, 2)), 1e-4, "linalg.norm fro dims")
+    v = rand(9, seed=2, dtype=tp.float32)
+    close(tp.linalg.norm(v.to("npu"), ord=1), tp.linalg.norm(v, ord=1), 1e-4,
+          "linalg.norm vector ord")

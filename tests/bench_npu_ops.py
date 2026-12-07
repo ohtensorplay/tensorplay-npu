@@ -398,6 +398,12 @@ def main():
     cpu_ms, _ = bench(F.max_pool1d, p1_cpu, 4, 4)
     report("max_pool1d(8,64,4096) k=4 s=4", npu_ms, cpu_ms)
 
+    ln = tp.randn(4096, 4096, device="npu")
+    ln_cpu = ln.cpu()
+    npu_ms, _ = bench(tp.linalg.norm, ln)
+    cpu_ms, _ = bench(tp.linalg.norm, ln_cpu)
+    report("linalg.norm(4096,4096)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
