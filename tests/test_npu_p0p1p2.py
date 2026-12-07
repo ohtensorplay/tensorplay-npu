@@ -2864,3 +2864,28 @@ def test_binary_cross_entropy_with_logits_backward(reduction, weighted):
         gn, xn, tn, wn, pwn, reduction)
     want_t = tp._C.binary_cross_entropy_with_logits_target_backward(g, x, t, w, pw, reduction)
     close(got_t, want_t, 1e-4, "bce logits target grad")
+
+
+# -- P46: permutations and weighted draws --------------------------------------
+
+def test_randperm():
+    got = tp.randperm(16, device="npu")
+    assert got.device.type == "npu"
+    assert got.dtype == tp.int64
+    assert tuple(got.shape) == (16,)
+    assert sorted(got.cpu().tolist()) == list(range(16))
+    empty = tp.randperm(0, device="npu")
+    assert empty.device.type == "npu"
+    assert tuple(empty.shape) == (0,)
+
+
+def test_multinomial():
+    probs = tp.tensor([0.0, 0.0, 1.0, 0.0])
+    got = tp.multinomial(probs.to("npu"), 1, False)
+    assert got.device.type == "npu"
+    assert got.dtype == tp.int64
+    same(got, tp.tensor([2], dtype=tp.int64), "multinomial single weight")
+    rows = tp.tensor([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
+    drawn = tp.multinomial(rows.to("npu"), 3, True)
+    assert tuple(drawn.shape) == (2, 3)
+    same(drawn, tp.multinomial(rows, 3, True), "multinomial rows")

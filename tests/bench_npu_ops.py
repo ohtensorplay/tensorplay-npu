@@ -543,6 +543,10 @@ def main():
                       None, None, 1)
     report("bce logits grad(8M)", npu_ms, cpu_ms)
 
+    npu_ms, _ = bench(tp.randperm, 1000000, device="npu")
+    cpu_ms, _ = bench(tp.randperm, 1000000)
+    report("randperm 1e6", npu_ms, cpu_ms)
+
     npu_ms, _ = bench(tp._foreach_lerp, params, grads, 0.01)
     cpu_ms, _ = bench(tp._foreach_lerp, params_cpu, grads_cpu, 0.01)
     report("foreach_lerp 64 x (1024,1024)", npu_ms, cpu_ms)
