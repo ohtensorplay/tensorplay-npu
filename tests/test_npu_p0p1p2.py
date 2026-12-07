@@ -831,3 +831,99 @@ def test_mse_loss_backward():
         hn = x.clone().requires_grad_(True)
         F.mse_loss(hn, t, reduction=reduction).sum().backward()
         close(dn.grad, hn.grad, 1e-5, f"mse_loss grad {reduction}")
+
+
+# -- P6b: addressing, copies and in-place layout ------------------------------
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+def test_logaddexp(dtype, tol):
+    a = rand(4, 8, dtype=dtype)
+    b = rand(8, seed=1, dtype=dtype)
+    close(tp.logaddexp(a.to("npu"), b.to("npu")), tp.logaddexp(a, b), tol, "logaddexp")
+    close(tp.logaddexp2(a.to("npu"), b.to("npu")), tp.logaddexp2(a, b), tol,
+          "logaddexp2")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+def test_addr(dtype, tol):
+    m = rand(4, 6, dtype=dtype)
+    v1 = rand(4, seed=1, dtype=dtype)
+    v2 = rand(6, seed=2, dtype=dtype)
+    dm, d1, d2 = m.to("npu"), v1.to("npu"), v2.to("npu")
+    close(tp.addr(dm, d1, d2), tp.addr(m, v1, v2), tol, "addr")
+    close(tp.addr(dm, d1, d2, beta=0.5, alpha=2.0),
+          tp.addr(m, v1, v2, beta=0.5, alpha=2.0), tol, "addr scaled")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5)])
+def test_addr_inplace(dtype, tol):
+    m = rand(4, 6, dtype=dtype)
+    v1 = rand(4, seed=1, dtype=dtype)
+    v2 = rand(6, seed=2, dtype=dtype)
+    d = m.to("npu")
+    h = m.clone()
+    d.addr_(v1.to("npu"), v2.to("npu"), beta=0.5, alpha=2.0)
+    h.addr_(v1, v2, beta=0.5, alpha=2.0)
+    close(d, h, tol, "addr_")
+
+
+def test_logical_inplace():
+    a = rand(4, 8, dtype=tp.float32).gt(0)
+    b = rand(8, seed=1, dtype=tp.float32).gt(-0.5)
+    d = a.to("npu")
+    h = a.clone()
+    d.logical_and_(b.to("npu"))
+    h.logical_and_(b)
+    same(d, h, "logical_and_")
+    d.logical_not_()
+    h.logical_not_()
+    same(d, h, "logical_not_")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 0.0)])
+@pytest.mark.parametrize("diagonal", [0, 1, -2])
+def test_tril_triu_inplace(dtype, tol, diagonal):
+    x = rand(5, 6, dtype=dtype)
+    d = x.to("npu")
+    h = x.clone()
+    d.tril_(diagonal)
+    h.tril_(diagonal)
+    same(d, h, f"tril_ {diagonal}")
+    d = x.to("npu")
+    h = x.clone()
+    d.triu_(diagonal)
+    h.triu_(diagonal)
+    same(d, h, f"triu_ {diagonal}")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 0.0)])
+@pytest.mark.parametrize("wrap", [False, True])
+def test_fill_diagonal_inplace(dtype, tol, wrap):
+    x = rand(4, 5, dtype=dtype)
+    d = x.to("npu")
+    h = x.clone()
+    d.fill_diagonal_(2.5, wrap)
+    h.fill_diagonal_(2.5, wrap)
+    same(d, h, f"fill_diagonal_ wrap={wrap}")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 0.0)])
+def test_index_copy(dtype, tol):
+    x = rand(4, 3, dtype=dtype)
+    index = tp.tensor([0, 2, 1], dtype=tp.int64)
+    source = rand(3, 3, seed=1, dtype=dtype)
+    same(tp.index_copy(x.to("npu"), 0, index.to("npu"), source.to("npu")),
+         tp.index_copy(x, 0, index, source), "index_copy")
+
+    d = x.to("npu")
+    h = x.clone()
+    d.index_copy_(0, index.to("npu"), source.to("npu"))
+    h.index_copy_(0, index, source)
+    same(d, h, "index_copy_")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+def test_vdot(dtype, tol):
+    a = rand(32, dtype=dtype)
+    b = rand(32, seed=1, dtype=dtype)
+    close(tp.vdot(a.to("npu"), b.to("npu")), tp.vdot(a, b), tol, "vdot")
