@@ -84,13 +84,17 @@ Tensor where_self_kernel(const Tensor& condition, const Tensor& self, const Tens
 
 // -- masked_fill ------------------------------------------------------------
 
-Tensor masked_fill_scalar_kernel(const Tensor& self, const Tensor& mask, const Scalar& value) {
-    const bool native = device_operand(self) && is_native_float(self.dtype()) &&
-                        device_operand(mask) && mask.dtype() == DType::Bool &&
-                        mask.sizes().vec() == self.sizes().vec() && masked_fill_api().valid();
-    if (!native) {
-        return cpu_fallback::Kernel<"masked_fill", sig::masked_fill>::call(self, mask, value);
-    }
+// The mask must agree with the operand shape; the filled value is a constant
+// or a single element read from a device tensor.
+bool masked_fill_native(const Tensor& self, const Tensor& mask) {
+    return device_operand(self) && is_native_float(self.dtype()) && device_operand(mask) &&
+           mask.dtype() == DType::Bool && mask.sizes().vec() == self.sizes().vec();
+}
+
+std::optional<Tensor> masked_fill_scalar_out(const Tensor& self, const Tensor& mask,
+                                             const Scalar& value) {
+    static const OpApi api("aclnnInplaceMaskedFillScalar");
+    if (!masked_fill_native(self, mask) || !api.valid()) return std::nullopt;
     const int index = index_of(self.device());
     Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
     if (out.numel() == 0) return out;
@@ -99,26 +103,93 @@ Tensor masked_fill_scalar_kernel(const Tensor& self, const Tensor& mask, const S
     const AclTensorRef outr = args.tensor(out);
     const AclTensorRef maskr = args.tensor(mask);
     const AclScalarRef valr = args.scalar(value, self.dtype());
-    masked_fill_api().run(index, outr, maskr, valr);
+    api.run(index, outr, maskr, valr);
     return out;
 }
 
-Tensor& masked_fill_scalar__kernel(Tensor& self, const Tensor& mask, const Scalar& value) {
-    const bool native = device_operand(self) && is_native_float(self.dtype()) &&
-                        self.is_contiguous() && device_operand(mask) &&
-                        mask.dtype() == DType::Bool &&
-                        mask.sizes().vec() == self.sizes().vec() && masked_fill_api().valid();
-    if (!native) {
-        return cpu_fallback::Kernel<"masked_fill_", sig::masked_fill_>::call(self, mask, value);
-    }
+bool masked_fill_scalar_inplace(Tensor& self, const Tensor& mask, const Scalar& value) {
+    static const OpApi api("aclnnInplaceMaskedFillScalar");
+    if (!masked_fill_native(self, mask) || !self.is_contiguous() || !api.valid()) return false;
     const int index = index_of(self.device());
-    if (self.numel() == 0) return self;
+    if (self.numel() == 0) return true;
     AclArgs args;
     const AclTensorRef selfr = args.tensor(self);
     const AclTensorRef maskr = args.tensor(mask);
     const AclScalarRef valr = args.scalar(value, self.dtype());
-    masked_fill_api().run(index, selfr, maskr, valr);
-    return self;
+    api.run(index, selfr, maskr, valr);
+    return true;
+}
+
+std::optional<Tensor> masked_fill_tensor_out(const Tensor& self, const Tensor& mask,
+                                             const Tensor& value) {
+    static const OpApi api("aclnnInplaceMaskedFillTensor");
+    if (!masked_fill_native(self, mask) || !value.device().is_privateuse1() ||
+        value.numel() != 1 || !api.valid()) {
+        return std::nullopt;
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return out;
+    strided_copy(out, self);
+    const Tensor fill = cast_on_device(value, self.dtype());
+    AclArgs args;
+    const AclTensorRef outr = args.tensor(out);
+    const AclTensorRef maskr = args.tensor(mask);
+    const AclTensorRef valr = args.tensor(fill);
+    api.run(index, outr, maskr, valr);
+    return out;
+}
+
+bool masked_fill_tensor_inplace(Tensor& self, const Tensor& mask, const Tensor& value) {
+    static const OpApi api("aclnnInplaceMaskedFillTensor");
+    if (!masked_fill_native(self, mask) || !value.device().is_privateuse1() ||
+        value.numel() != 1 || !self.is_contiguous() || !api.valid()) {
+        return false;
+    }
+    const int index = index_of(self.device());
+    if (self.numel() == 0) return true;
+    const Tensor fill = cast_on_device(value, self.dtype());
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef maskr = args.tensor(mask);
+    const AclTensorRef valr = args.tensor(fill);
+    api.run(index, selfr, maskr, valr);
+    return true;
+}
+
+Tensor masked_fill_scalar_kernel(const Tensor& self, const Tensor& mask, const Scalar& value) {
+    if (auto r = masked_fill_scalar_out(self, mask, value)) return *r;
+    return cpu_fallback::Kernel<"masked_fill", sig::masked_fill>::call(self, mask, value);
+}
+
+Tensor& masked_fill_scalar__kernel(Tensor& self, const Tensor& mask, const Scalar& value) {
+    if (masked_fill_scalar_inplace(self, mask, value)) return self;
+    return cpu_fallback::Kernel<"masked_fill_", sig::masked_fill_>::call(self, mask, value);
+}
+
+Tensor masked_fill_scalar_alt_kernel(const Tensor& self, const Tensor& mask,
+                                     const Scalar& value) {
+    if (auto r = masked_fill_scalar_out(self, mask, value)) return *r;
+    return cpu_fallback::Kernel<"masked_fill.Scalar", sig::masked_fill__Scalar>::call(
+        self, mask, value);
+}
+
+Tensor& masked_fill_scalar_alt__kernel(Tensor& self, const Tensor& mask, const Scalar& value) {
+    if (masked_fill_scalar_inplace(self, mask, value)) return self;
+    return cpu_fallback::Kernel<"masked_fill_.Scalar", sig::masked_fill___Scalar>::call(
+        self, mask, value);
+}
+
+Tensor masked_fill_tensor_kernel(const Tensor& self, const Tensor& mask, const Tensor& value) {
+    if (auto r = masked_fill_tensor_out(self, mask, value)) return *r;
+    return cpu_fallback::Kernel<"masked_fill.Tensor", sig::masked_fill__Tensor>::call(
+        self, mask, value);
+}
+
+Tensor& masked_fill_tensor__kernel(Tensor& self, const Tensor& mask, const Tensor& value) {
+    if (masked_fill_tensor_inplace(self, mask, value)) return self;
+    return cpu_fallback::Kernel<"masked_fill_.Tensor", sig::masked_fill___Tensor>::call(
+        self, mask, value);
 }
 
 // -- logical_or -------------------------------------------------------------
@@ -433,6 +504,14 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULogicalKernels) {
     m.impl("where.self", static_cast<sig::where__self*>(&where_self_kernel));
     m.impl("masked_fill", static_cast<sig::masked_fill*>(&masked_fill_scalar_kernel));
     m.impl("masked_fill_", static_cast<sig::masked_fill_*>(&masked_fill_scalar__kernel));
+    m.impl("masked_fill.Scalar",
+           static_cast<sig::masked_fill__Scalar*>(&masked_fill_scalar_alt_kernel));
+    m.impl("masked_fill_.Scalar",
+           static_cast<sig::masked_fill___Scalar*>(&masked_fill_scalar_alt__kernel));
+    m.impl("masked_fill.Tensor",
+           static_cast<sig::masked_fill__Tensor*>(&masked_fill_tensor_kernel));
+    m.impl("masked_fill_.Tensor",
+           static_cast<sig::masked_fill___Tensor*>(&masked_fill_tensor__kernel));
     m.impl("logical_or", static_cast<sig::logical_or*>(&logical_or_kernel));
     m.impl("logical_or_", static_cast<sig::logical_or_*>(&logical_or__kernel));
     m.impl("logical_and", static_cast<sig::logical_and*>(&logical_and_kernel));
