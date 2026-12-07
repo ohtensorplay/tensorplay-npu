@@ -1187,3 +1187,54 @@ def test_scatter_add_writing_form(dtype, tol):
     hn = base.clone()
     hn.scatter_add_(1, index, src)
     close(dn, hn, tol, "scatter_add_")
+
+
+# -- P11: batch normalization ------------------------------------------------
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+def test_batch_norm_eval(dtype, tol):
+    x = rand(4, 6, 5, 7, dtype=dtype)
+    weight = rand(6, seed=1, dtype=dtype)
+    bias = rand(6, seed=2, dtype=dtype)
+    mean = rand(6, seed=3, dtype=dtype)
+    var = rand(6, seed=4, dtype=dtype).abs().add(1)
+    close(F.batch_norm(x.to("npu"), mean.to("npu"), var.to("npu"), weight.to("npu"),
+                       bias.to("npu"), False),
+          F.batch_norm(x, mean, var, weight, bias, False), tol, "batch_norm eval")
+    close(F.batch_norm(x.to("npu"), mean.to("npu"), var.to("npu"), training=False),
+          F.batch_norm(x, mean, var, training=False), tol, "batch_norm eval plain")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+def test_batch_norm_train(dtype, tol):
+    x = rand(4, 6, 5, 7, dtype=dtype)
+    weight = rand(6, seed=1, dtype=dtype)
+    bias = rand(6, seed=2, dtype=dtype)
+    mean = rand(6, seed=3, dtype=dtype)
+    var = rand(6, seed=4, dtype=dtype).abs().add(1)
+    dn, vn = mean.clone().to("npu"), var.clone().to("npu")
+    out_n = F.batch_norm(x.to("npu"), dn, vn, weight.to("npu"), bias.to("npu"), True, 0.1)
+    dh, vh = mean.clone(), var.clone()
+    out_h = F.batch_norm(x, dh, vh, weight, bias, True, 0.1)
+    close(out_n, out_h, tol, "batch_norm train")
+    close(dn, dh, tol, "running_mean update")
+    close(vn, vh, tol, "running_var update")
+
+
+def test_batch_norm_backward():
+    x = rand(4, 6, 5, 7, dtype=tp.float32)
+    weight = rand(6, seed=1, dtype=tp.float32)
+    bias = rand(6, seed=2, dtype=tp.float32)
+    mean = rand(6, seed=3, dtype=tp.float32)
+    var = rand(6, seed=4, dtype=tp.float32).abs().add(1)
+    dn = x.to("npu").requires_grad_(True)
+    wn = weight.to("npu").requires_grad_(True)
+    bn = bias.to("npu").requires_grad_(True)
+    F.batch_norm(dn, mean.to("npu"), var.to("npu"), wn, bn, True).sum().backward()
+    hx = x.clone().requires_grad_(True)
+    hw = weight.clone().requires_grad_(True)
+    hb = bias.clone().requires_grad_(True)
+    F.batch_norm(hx, mean.clone(), var.clone(), hw, hb, True).sum().backward()
+    close(dn.grad, hx.grad, 1e-5, "batch_norm grad_input")
+    close(wn.grad, hw.grad, 1e-5, "batch_norm grad_weight")
+    close(bn.grad, hb.grad, 1e-5, "batch_norm grad_bias")

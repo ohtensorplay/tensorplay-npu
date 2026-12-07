@@ -235,6 +235,15 @@ def main():
     cpu_ms, _ = bench(F.grid_sample, x5_cpu, g_cpu, mode="bilinear")
     report("grid_sample_3d(16,32,8,8,8)", npu_ms, cpu_ms)
 
+    x = tp.randn(64, 128, 56, 56, device="npu")
+    x_cpu = x.cpu()
+    mean = tp.zeros(128, device="npu")
+    var = tp.ones(128, device="npu")
+    mean_cpu, var_cpu = mean.cpu(), var.cpu()
+    npu_ms, _ = bench(F.batch_norm, x, mean, var, None, None, False)
+    cpu_ms, _ = bench(F.batch_norm, x_cpu, mean_cpu, var_cpu, None, None, False)
+    report("batch_norm eval(64,128,56,56)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
