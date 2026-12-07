@@ -490,6 +490,14 @@ def main():
     cpu_ms, _ = bench(tp.masked_scatter, xm_cpu, mm_cpu, sm_cpu)
     report("masked_scatter 1e6", npu_ms, cpu_ms)
 
+    npu_ms, _ = bench(tp.arange, 1000000, dtype=tp.float32, device="npu")
+    cpu_ms, _ = bench(tp.arange, 1000000, dtype=tp.float32)
+    report("arange 1e6", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(tp.linspace, 0.0, 1.0, 1000000, device="npu")
+    cpu_ms, _ = bench(tp.linspace, 0.0, 1.0, 1000000)
+    report("linspace 1e6", npu_ms, cpu_ms)
+
     npu_ms, _ = bench(tp._foreach_lerp, params, grads, 0.01)
     cpu_ms, _ = bench(tp._foreach_lerp, params_cpu, grads_cpu, 0.01)
     report("foreach_lerp 64 x (1024,1024)", npu_ms, cpu_ms)

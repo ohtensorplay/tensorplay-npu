@@ -2518,3 +2518,43 @@ def test_renorm(p):
         want = x.clone()
         want.renorm_(p, dim, 1.0)
         close(got, want, 1e-5, f"renorm_ p={p} dim={dim}")
+
+# -- P39: interval builders on the device -------------------------------------
+
+def test_arange_device():
+    for dtype in (tp.int64, tp.float32):
+        got = tp.arange(7, dtype=dtype, device="npu")
+        assert got.device.type == "npu"
+        assert got.dtype == dtype
+        same(got, tp.arange(7, dtype=dtype), f"arange end {dtype}")
+    got = tp.arange(5, -3, -2, device="npu")
+    assert got.device.type == "npu"
+    assert got.dtype == tp.int64
+    same(got, tp.arange(5, -3, -2), "arange negative step")
+    close(tp.arange(0.0, 1.0, 0.1, device="npu"), tp.arange(0.0, 1.0, 0.1), 1e-6,
+          "arange fractional step")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_linspace(dtype, tol):
+    for start, end, steps in ((0.0, 1.0, 5), (-2.0, 3.0, 7), (1.0, 1.0, 4)):
+        got = tp.linspace(start, end, steps, dtype=dtype, device="npu")
+        assert got.device.type == "npu"
+        close(got, tp.linspace(start, end, steps, dtype=dtype), tol,
+              f"linspace {start} {end} {steps}")
+
+
+def test_logspace():
+    got = tp.logspace(0.0, 2.0, 5, device="npu")
+    assert got.device.type == "npu"
+    assert got.dtype == tp.float32
+    close(got, tp.logspace(0.0, 2.0, 5), 1e-4, "logspace")
+    close(tp.logspace(0.0, 2.0, 5, base=2.0, device="npu"),
+          tp.logspace(0.0, 2.0, 5, base=2.0), 1e-4, "logspace base 2")
+
+
+def test_eye_integer():
+    got = tp.eye(4, dtype=tp.int32, device="npu")
+    assert got.device.type == "npu"
+    assert got.dtype == tp.int32
+    same(got, tp.eye(4, dtype=tp.int32), "eye int32")
