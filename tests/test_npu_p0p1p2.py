@@ -659,3 +659,83 @@ def test_nanmedian(dtype, tol):
     hv, hi = tp.nanmedian(x, 1)
     close(dv, hv, tol, "nanmedian.dim values")
     same(di, hi, "nanmedian.dim indices")
+
+
+# -- P5: writing forms -------------------------------------------------------
+
+def _inplace(x, op, *args):
+    d = x.to("npu")
+    h = x.clone()
+    getattr(d, op)(*args)
+    getattr(h, op)(*args)
+    return d, h
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("op", ["exp_", "log_", "sqrt_", "rsqrt_", "neg_", "abs_",
+                                "sin_", "cos_", "tan_", "atan_", "sinh_", "cosh_",
+                                "ceil_", "floor_", "round_", "trunc_", "frac_",
+                                "exp2_", "reciprocal_", "sgn_", "sigmoid_", "tanh_",
+                                "expm1_", "log1p_"])
+def test_unary_inplace(dtype, tol, op):
+    tp.manual_seed(0)
+    x = tp.rand(4, 6, dtype=dtype).mul(1.4).add(0.3)  # (0.3, 1.7)
+    d, h = _inplace(x, op)
+    close(d, h, tol, op)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_erfinv_inplace(dtype, tol):
+    tp.manual_seed(0)
+    x = tp.rand(4, 6, dtype=dtype).mul(1.6).sub(0.8)  # (-0.8, 0.8)
+    d, h = _inplace(x, "erfinv_")
+    close(d, h, tol, "erfinv_")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5)])
+def test_unary_inplace_strided(dtype, tol):
+    x = rand(4, 6, dtype=dtype)
+    d, h = _inplace(x.t(), "exp_")
+    close(d, h, tol, "strided exp_")
+    assert d.is_contiguous() is False
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("op,args", [("elu_", ()), ("celu_", ()), ("leaky_relu_", ()),
+                                     ("mish_", ()), ("selu_", ()), ("relu6_", ()),
+                                     ("hardsigmoid_", ()), ("hardswish_", ()),
+                                     ("hardtanh_", ())])
+def test_activation_inplace(dtype, tol, op, args):
+    x = rand(4, 6, dtype=dtype).mul(4).sub(2)
+    d, h = _inplace(x, op, *args)
+    close(d, h, tol, op)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_activation_inplace_args(dtype, tol):
+    x = rand(4, 6, dtype=dtype).mul(4).sub(2)
+    for op, args in (("elu_", (1.5, 2.0, 1.2)), ("celu_", (0.7,)),
+                     ("leaky_relu_", (0.2,)), ("hardtanh_", (-0.5, 0.5)),
+                     ("threshold_", (0.3, -1.0))):
+        d, h = _inplace(x, op, *args)
+        close(d, h, tol, op)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_clamp_inplace(dtype, tol):
+    x = rand(4, 6, dtype=dtype).mul(2).sub(1)
+    for op, args in (("clamp_", (-0.5, 0.5)), ("clamp_min_", (0.0,)),
+                     ("clamp_max_", (0.25,)), ("clamp_", (None, 0.1))):
+        d, h = _inplace(x, op, *args)
+        close(d, h, tol, op)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_clamp_inplace_tensor(dtype, tol):
+    x = rand(4, 6, dtype=dtype).mul(2).sub(1)
+    lo = rand(6, seed=1, dtype=dtype)
+    hi = rand(4, 1, seed=2, dtype=dtype).abs()
+    d, h = _inplace(x, "clamp_min_", lo)
+    close(d, h, tol, "clamp_min_.Tensor")
+    d, h = _inplace(x, "clamp_max_", hi)
+    close(d, h, tol, "clamp_max_.Tensor")
