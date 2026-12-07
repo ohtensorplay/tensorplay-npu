@@ -383,6 +383,35 @@ Tensor inverse_kernel(const Tensor& self) {
     return half ? cast_on_device(out, DType::Float16) : out;
 }
 
+// -- the three-wide vector product -------------------------------------------
+
+Tensor linalg_cross_kernel(const Tensor& self, const Tensor& other, int64_t dim) {
+    static const OpApi api("aclnnLinalgCross");
+    if (!native_pair(self, other) || self.dim() != other.dim() || !api.valid()) {
+        return cpu_fallback::Kernel<"linalg_cross", sig::linalg_cross>::call(self, other, dim);
+    }
+    const int64_t nd = self.dim();
+    const int64_t axis = dim < 0 ? dim + nd : dim;
+    TP_CHECK(axis >= 0 && axis < nd, "linalg_cross: dimension ", dim, " out of range for rank ",
+             nd);
+    TP_CHECK(self.sizes()[axis] == 3 && other.sizes()[axis] == 3,
+             "linalg_cross: the product axis must hold three elements, got ",
+             self.sizes()[axis], " and ", other.sizes()[axis]);
+    const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
+    if (shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"linalg_cross", sig::linalg_cross>::call(self, other, dim);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(shape, self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef yr = args.tensor(other);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, yr, axis, outr);
+    return out;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
@@ -394,6 +423,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("dot", static_cast<sig::dot*>(&dot_kernel));
     m.impl("vdot", static_cast<sig::vdot*>(&vdot_kernel));
     m.impl("inverse", static_cast<sig::inverse*>(&inverse_kernel));
+    m.impl("linalg_cross", static_cast<sig::linalg_cross*>(&linalg_cross_kernel));
     m.impl("mv", static_cast<sig::mv*>(&mv_kernel));
     m.impl("addmv", static_cast<sig::addmv*>(&addmv_kernel));
     m.impl("addmv_", static_cast<sig::addmv_*>(&addmv__kernel));

@@ -1676,6 +1676,50 @@ Tensor& bitwise_right_shift__scalar_kernel(Tensor& self, const Scalar& other) {
                                 sig::bitwise_right_shift___Tensor_Scalar>::call(self, other);
 }
 
+// The folding max/min that yields to the other operand when one side is not a
+// number: a mask of the not-a-number side and of the ordering side selects
+// which operand survives.
+std::optional<Tensor> nan_aware_extreme(const Tensor& self, const Tensor& other,
+                                        bool want_max) {
+    if (!native_compare(self, other)) return std::nullopt;
+    static const OpApi ne_api("aclnnNeTensor");
+    static const OpApi lt_api("aclnnLtTensor");
+    static const OpApi or_api("aclnnLogicalOr");
+    static const OpApi where_api("aclnnSWhere");
+    if (!ne_api.valid() || !lt_api.valid() || !or_api.valid() || !where_api.valid()) {
+        return std::nullopt;
+    }
+    const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
+    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    const int index = index_of(self.device());
+    Tensor nan_other = empty_on(shape, DType::Bool, index);
+    if (nan_other.numel() == 0) return std::nullopt;
+    Tensor take_self = empty_on(shape, DType::Bool, index);
+    Tensor mask = empty_on(shape, DType::Bool, index);
+    Tensor out = empty_on(shape, self.dtype(), index);
+    AclArgs args;
+    // A value unequal to itself is not a number.
+    ne_api.run(index, args.tensor(other), args.tensor(other), args.tensor(nan_other));
+    if (want_max) {
+        lt_api.run(index, args.tensor(other), args.tensor(self), args.tensor(take_self));
+    } else {
+        lt_api.run(index, args.tensor(self), args.tensor(other), args.tensor(take_self));
+    }
+    or_api.run(index, args.tensor(nan_other), args.tensor(take_self), args.tensor(mask));
+    where_api.run(index, args.tensor(mask), args.tensor(self), args.tensor(other),
+                  args.tensor(out));
+    return out;
+}
+
+Tensor fmax_kernel(const Tensor& self, const Tensor& other) {
+    if (auto r = nan_aware_extreme(self, other, true)) return *r;
+    return cpu_fallback::Kernel<"fmax", sig::fmax>::call(self, other);
+}
+
+Tensor fmin_kernel(const Tensor& self, const Tensor& other) {
+    if (auto r = nan_aware_extreme(self, other, false)) return *r;
+    return cpu_fallback::Kernel<"fmin", sig::fmin>::call(self, other);
+}
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
@@ -1807,6 +1851,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("ge.Scalar", static_cast<sig::ge__Scalar*>(&ge_scalar_kernel));
     m.impl("le.Scalar", static_cast<sig::le__Scalar*>(&le_scalar_kernel));
     m.impl("maximum", static_cast<sig::maximum*>(&maximum_kernel));
+    m.impl("fmax", static_cast<sig::fmax*>(&fmax_kernel));
+    m.impl("fmin", static_cast<sig::fmin*>(&fmin_kernel));
     m.impl("minimum", static_cast<sig::minimum*>(&minimum_kernel));
     m.impl("clamp", static_cast<sig::clamp*>(&clamp_kernel));
     m.impl("clamp_min", static_cast<sig::clamp_min*>(&clamp_min_kernel));
