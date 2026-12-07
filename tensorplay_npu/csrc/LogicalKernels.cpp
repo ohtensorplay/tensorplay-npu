@@ -383,6 +383,38 @@ Tensor isfinite_kernel(const Tensor& self) {
     return out;
 }
 
+Tensor isposinf_kernel(const Tensor& self) {
+    static const OpApi api("aclnnIsPosInf");
+    const bool native = device_operand(self) && is_native_float(self.dtype()) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"isposinf", sig::isposinf>::call(self);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), DType::Bool, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, outr);
+    return out;
+}
+
+Tensor isneginf_kernel(const Tensor& self) {
+    static const OpApi api("aclnnIsNegInf");
+    const bool native = device_operand(self) && is_native_float(self.dtype()) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"isneginf", sig::isneginf>::call(self);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), DType::Bool, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, outr);
+    return out;
+}
+
 Tensor isclose_kernel(const Tensor& self, const Tensor& other, double rtol, double atol,
                       bool equal_nan) {
     static const OpApi api("aclnnIsClose");
@@ -522,6 +554,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULogicalKernels) {
     m.impl("logical_and_", static_cast<sig::logical_and_*>(&logical_and__kernel));
     m.impl("logical_not_", static_cast<sig::logical_not_*>(&logical_not__kernel));
     m.impl("isfinite", static_cast<sig::isfinite*>(&isfinite_kernel));
+    m.impl("isposinf", static_cast<sig::isposinf*>(&isposinf_kernel));
+    m.impl("isneginf", static_cast<sig::isneginf*>(&isneginf_kernel));
     m.impl("isclose", static_cast<sig::isclose*>(&isclose_kernel));
     m.impl("all", static_cast<sig::all*>(&all_kernel));
     m.impl("all.dim", static_cast<sig::all__dim*>(&all_dim_kernel));
