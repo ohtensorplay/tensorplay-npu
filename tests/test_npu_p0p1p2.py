@@ -2889,3 +2889,75 @@ def test_multinomial():
     drawn = tp.multinomial(rows.to("npu"), 3, True)
     assert tuple(drawn.shape) == (2, 3)
     same(drawn, tp.multinomial(rows, 3, True), "multinomial rows")
+
+
+# -- P47: factorizations and the triangular solve ------------------------------
+
+@pytest.mark.parametrize("rows,cols", [(6, 4), (4, 6), (5, 5)])
+def test_linalg_qr(rows, cols):
+    a = rand(rows, cols)
+    an = a.to("npu")
+    for mode in ("reduced", "complete"):
+        q, r = tp.linalg_qr(an, mode=mode)
+        qc, rc = tp.linalg_qr(a, mode=mode)
+        assert q.device.type == "npu" and r.device.type == "npu"
+        assert tuple(q.shape) == tuple(qc.shape), mode
+        assert tuple(r.shape) == tuple(rc.shape), mode
+        close(q.matmul(r), tp.linalg_qr(a, mode=mode)[0].matmul(rc), 1e-4,
+              mode + " reconstruction")
+        gram = q.transpose(-1, -2).matmul(q)
+        eye = tp.eye(gram.shape[-1])
+        close(gram, eye, 1e-4, mode + " orthonormal")
+    q, r = tp.linalg_qr(an, mode="r")
+    assert tuple(q.shape) == (0,)
+    close(r.matmul(tp.eye(r.shape[-1])), tp.linalg_qr(a, mode="r")[1], 1e-4, "r factor")
+
+
+@pytest.mark.parametrize("rows,cols", [(5, 3), (3, 5)])
+@pytest.mark.parametrize("some", [True, False])
+def test_svd(rows, cols, some):
+    x = rand(rows, cols)
+    xn = x.to("npu")
+    u, s, v = tp.svd(xn, some=some)
+    uc, sc, vc = tp.svd(x, some=some)
+    assert u.device.type == "npu" and s.device.type == "npu" and v.device.type == "npu"
+    assert tuple(u.shape) == tuple(uc.shape)
+    assert tuple(s.shape) == tuple(sc.shape)
+    assert tuple(v.shape) == tuple(vc.shape)
+    close(s, sc, 1e-4, "singular values")
+    k = s.shape[-1]
+    rebuilt = u[..., :k].matmul(tp.diag(s)).matmul(v.transpose(-1, -2)[..., :k, :])
+    close(rebuilt, x, 1e-4, "svd reconstruction")
+
+
+@pytest.mark.parametrize("upper", [False, True])
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("unitriangular", [False, True])
+def test_triangular_solve(upper, transpose, unitriangular):
+    a = rand(4, 4)
+    a = tp.tril(a) if not upper else tp.triu(a)
+    a = a.add(tp.eye(4).mul(2.0))
+    if unitriangular:
+        a = a.sub(tp.eye(4).mul(2.0)).add(tp.eye(4))
+    b = rand(4, 3)
+    got, clone = tp.triangular_solve(b.to("npu"), a.to("npu"), upper=upper,
+                                     transpose=transpose, unitriangular=unitriangular)
+    want, want_clone = tp.triangular_solve(b, a, upper=upper, transpose=transpose,
+                                           unitriangular=unitriangular)
+    assert got.device.type == "npu" and clone.device.type == "npu"
+    assert tuple(got.shape) == tuple(want.shape)
+    assert tuple(clone.shape) == tuple(want_clone.shape)
+    close(got, want, 1e-4, "triangular solve")
+    close(clone, want_clone, 0.0, "triangular operand copy")
+
+
+def test_embedding_renorm_inplace():
+    w = tp.tensor([[0.0, 0.0, 0.0], [3.0, 4.0, 0.0], [1.0, 1.0, 1.0]])
+    idx = tp.tensor([0, 2], dtype=tp.int64)
+    for max_norm, norm_type in ((1.0, 2.0), (2.0, 2.0), (3.0, 1.0)):
+        got = w.clone().to("npu")
+        tp.embedding_renorm_(got, idx.to("npu"), max_norm, norm_type)
+        want = w.clone()
+        tp.embedding_renorm_(want, idx, max_norm, norm_type)
+        assert got.device.type == "npu"
+        close(got, want, 1e-5, f"embedding_renorm_ {max_norm} {norm_type}")

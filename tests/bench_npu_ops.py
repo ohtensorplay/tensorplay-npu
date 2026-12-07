@@ -547,6 +547,16 @@ def main():
     cpu_ms, _ = bench(tp.randperm, 1000000)
     report("randperm 1e6", npu_ms, cpu_ms)
 
+    qr_in = tp.randn(64, 128, device="npu")
+    npu_ms, _ = bench(tp.linalg_qr, qr_in, mode="reduced")
+    cpu_ms, _ = bench(tp.linalg_qr, qr_in.cpu(), mode="reduced")
+    report("qr 64x128", npu_ms, cpu_ms)
+
+    svd_in = tp.randn(32, 64, 48, device="npu")
+    npu_ms, _ = bench(tp.svd, svd_in, some=True)
+    cpu_ms, _ = bench(tp.svd, svd_in.cpu(), some=True)
+    report("svd 32x64x48", npu_ms, cpu_ms)
+
     npu_ms, _ = bench(tp._foreach_lerp, params, grads, 0.01)
     cpu_ms, _ = bench(tp._foreach_lerp, params_cpu, grads_cpu, 0.01)
     report("foreach_lerp 64 x (1024,1024)", npu_ms, cpu_ms)
