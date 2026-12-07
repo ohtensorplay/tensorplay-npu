@@ -128,6 +128,7 @@ print(z.cpu().shape, float(loss.cpu()))
 | 注意力 | `scaled_dot_product_attention`（普通、因果、布尔或加性掩码、分组查询头，以及自定义缩放） |
 | 归一化 | `rms_norm`（含 `_fused_rms_norm` 及其反向）、`layer_norm`、`native_layer_norm` 及反向、`batch_norm` / `native_batch_norm`、`group_norm` / `native_group_norm` 及反向、`nll_loss` / `nll_loss_forward` / `nll_loss_backward`（channel-first 1–5 维）、`renorm`（含原地） |
 | 布局 | `dim`、`numel`、`size` 与 `size.int`、`stride` 与 `stride.int`、`is_contiguous`（含 memory format 形式）、`is_complex`、`is_floating_point`、`is_signed`、`is_quantized`、`is_distributed`、`is_pinned`、`is_coalesced`、`_version` |
+| 随机 | `rand`、`randn`、`randint`、`bernoulli`（概率张量或标量概率）、`bernoulli_`（标量与张量概率形式）、`normal_`、`uniform_`、`random_` |
 | 索引 | `argmax`/`argmin`、`gather`、`index_select`、`scatter.src`/`.value`（含原地）、`scatter_add`、`scatter_reduce`（含原地）（`sum`/`prod` 在设备，`amin`/`amax` 在主机）、`cumsum`/`cumprod`、`cummax`/`cummin`、`sort`/`argsort`/`topk`、`searchsorted`（张量形式与标量形式）、`bucketize`（张量形式与标量形式）、`take`、`index_copy`、`gcd`、`median`/`nanmedian`、`kthvalue` |
 | 形状 | `expand`、`diagonal`、`diag`/`diag_embed`、`trace`、`tril`/`triu`（含原地）、`roll`、`repeat`、`constant_pad_nd`、复制、反射与循环填充及反向、`flip`、`channel_shuffle`、`pixel_shuffle`/`pixel_unshuffle`、`stack`、`concat`/`concatenate`、`fill_diagonal_` |
 | 归约 | `sum`、`mean`、`softmax`/`log_softmax` 及反向，`max`/`min`/`prod`/`var`/`std`/`amax`/`amin`/`aminmax`（整体或逐轴）、`norm` / `linalg_vector_norm` / `linalg_norm` / `dist`、`pdist`、`nansum` |
