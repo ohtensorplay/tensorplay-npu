@@ -210,6 +210,31 @@ def main():
     report("median(4096x512, dim=0)", npu_ms, cpu_ms)
 
 
+    # 12. Constants, grouped normalization and 3-d sampling
+    print("\n[12] Constants, grouped normalization and 3-d sampling")
+    npu_ms, _ = bench(tp.ones, (1024, 1024), device="npu")
+    cpu_ms, _ = bench(tp.ones, (1024, 1024))
+    report("ones(1024x1024)", npu_ms, cpu_ms)
+
+    x = tp.randn(64, 128, 32, 32, device="npu")
+    x_cpu = x.cpu()
+    npu_ms, _ = bench(F.group_norm, x, 32)
+    cpu_ms, _ = bench(F.group_norm, x_cpu, 32)
+    report("group_norm(64,128,32,32) g32", npu_ms, cpu_ms)
+
+    w = tp.randn(128, device="npu")
+    w_cpu = w.cpu()
+    npu_ms, _ = bench(F.group_norm, x, 32, w)
+    cpu_ms, _ = bench(F.group_norm, x_cpu, 32, w_cpu)
+    report("group_norm affine", npu_ms, cpu_ms)
+
+    g = tp.randn(16, 16, 16, 16, 3, device="npu").mul(1.6).sub(0.8)
+    x5 = tp.randn(16, 32, 8, 8, 8, device="npu")
+    g_cpu, x5_cpu = g.cpu(), x5.cpu()
+    npu_ms, _ = bench(F.grid_sample, x5, g, mode="bilinear")
+    cpu_ms, _ = bench(F.grid_sample, x5_cpu, g_cpu, mode="bilinear")
+    report("grid_sample_3d(16,32,8,8,8)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

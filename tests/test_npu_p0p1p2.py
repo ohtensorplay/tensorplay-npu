@@ -1029,3 +1029,75 @@ def test_host_fallback_report():
     tensorplay_npu.reset_host_call_counts()
     for native in ("relu", "sum"):
         assert native not in counts, (native, counts)
+
+
+# -- P9: constants, group normalization and 3-d sampling ---------------------
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-6), (tp.float16, 1e-3)])
+def test_constant_factories(dtype, tol):
+    close(tp.zeros(3, 4, dtype=dtype).to("npu"), tp.zeros(3, 4, dtype=dtype), tol, "zeros")
+    close(tp.ones(3, 4, dtype=dtype).to("npu"), tp.ones(3, 4, dtype=dtype), tol, "ones")
+    close(tp.full((3, 4), 2.5, dtype=dtype).to("npu"),
+          tp.full((3, 4), 2.5, dtype=dtype), tol, "full")
+    like = rand(2, 3, dtype=dtype)
+    close(tp.zeros_like(like.to("npu")), tp.zeros_like(like), tol, "zeros_like")
+    close(tp.ones_like(like.to("npu")), tp.ones_like(like), tol, "ones_like")
+    close(tp.full_like(like.to("npu"), -1.5), tp.full_like(like, -1.5), tol, "full_like")
+    same(tp.ones(2, 5, dtype=dtype).to("npu").shape, tp.Size([2, 5]), "ones shape")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+def test_group_norm(dtype, tol):
+    x = rand(2, 6, 4, 5, dtype=dtype)
+    w = rand(6, seed=1, dtype=dtype)
+    b = rand(6, seed=2, dtype=dtype)
+    close(F.group_norm(x.to("npu"), 3, w.to("npu"), b.to("npu"), 1e-5),
+          F.group_norm(x, 3, w, b, 1e-5), tol, "group_norm")
+    dn = x.to("npu").requires_grad_(True)
+    wn = w.to("npu").requires_grad_(True)
+    bn = b.to("npu").requires_grad_(True)
+    F.group_norm(dn, 3, wn, bn, 1e-5).sum().backward()
+    hx = x.clone().requires_grad_(True)
+    hw = w.clone().requires_grad_(True)
+    hb = b.clone().requires_grad_(True)
+    F.group_norm(hx, 3, hw, hb, 1e-5).sum().backward()
+    close(dn.grad, hx.grad, tol, "group_norm grad_input")
+    close(wn.grad, hw.grad, tol, "group_norm grad_weight")
+    close(bn.grad, hb.grad, tol, "group_norm grad_bias")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+def test_group_norm_without_parameters(dtype, tol):
+    x = rand(2, 6, 4, 5, dtype=dtype)
+    close(F.group_norm(x.to("npu"), 3), F.group_norm(x, 3), tol, "group_norm plain")
+    dn = x.to("npu").requires_grad_(True)
+    F.group_norm(dn, 3).sum().backward()
+    hx = x.clone().requires_grad_(True)
+    F.group_norm(hx, 3).sum().backward()
+    close(dn.grad, hx.grad, tol, "group_norm plain grad")
+
+
+@pytest.mark.parametrize("mode,padding_mode,align", [
+    ("bilinear", "zeros", False), ("bilinear", "border", True),
+    ("nearest", "zeros", False), ("nearest", "border", True)])
+def test_grid_sample_3d(mode, padding_mode, align):
+    x = rand(2, 3, 4, 5, 6, dtype=tp.float32)
+    grid = rand(2, 4, 5, 6, 3, seed=1, dtype=tp.float32).mul(1.6).sub(0.8)
+    close(F.grid_sample(x.to("npu"), grid.to("npu"), mode=mode,
+                        padding_mode=padding_mode, align_corners=align),
+          F.grid_sample(x, grid, mode=mode, padding_mode=padding_mode,
+                        align_corners=align), 1e-5,
+          f"grid_sample 3d {mode} {padding_mode} align={align}")
+
+
+def test_grid_sample_backward():
+    x = rand(2, 3, 8, 8, dtype=tp.float32)
+    grid = rand(2, 4, 5, 2, seed=1, dtype=tp.float32).mul(1.6).sub(0.8)
+    dn = x.to("npu").requires_grad_(True)
+    gn = grid.to("npu").requires_grad_(True)
+    F.grid_sample(dn, gn).sum().backward()
+    hx = x.clone().requires_grad_(True)
+    hg = grid.clone().requires_grad_(True)
+    F.grid_sample(hx, hg).sum().backward()
+    close(dn.grad, hx.grad, 1e-5, "grid_sample grad_input")
+    close(gn.grad, hg.grad, 1e-5, "grid_sample grad_grid")
