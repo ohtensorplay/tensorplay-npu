@@ -177,6 +177,146 @@ Tensor linear_kernel(const Tensor& input, const Tensor& weight,
     return out.view(shape);
 }
 
+// -- matrix-vector products -------------------------------------------------
+
+const OpApi& mv_api() {
+    static const OpApi api("aclnnMv");
+    return api;
+}
+
+const OpApi& addmv_api() {
+    static const OpApi api("aclnnAddmv");
+    return api;
+}
+
+const OpApi& baddbmm_api() {
+    static const OpApi api("aclnnBaddbmm");
+    return api;
+}
+
+Tensor mv_kernel(const Tensor& self, const Tensor& vec) {
+    if (!native_pair(self, vec) || self.dim() != 2 || vec.dim() != 1 || !mv_api().valid()) {
+        return cpu_fallback::Kernel<"mv", sig::mv>::call(self, vec);
+    }
+    TP_CHECK(self.sizes()[1] == vec.sizes()[0], "mv: matrix has ", self.sizes()[1],
+             " columns but the vector has ", vec.sizes()[0], " elements");
+    const int index = index_of(self.device());
+    Tensor out = empty_on({self.sizes()[0]}, self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef vr = args.tensor(vec);
+    const AclTensorRef outr = args.tensor(out);
+    mv_api().run(index, xr, vr, outr, kKeepDtype);
+    return out;
+}
+
+// ``self`` is the addend: a scalar or one element per row, which the
+// operator broadcasts over the product.
+bool addmv_operands(const Tensor& self, const Tensor& mat, const Tensor& vec) {
+    return native_pair(mat, vec) && mat.dim() == 2 && vec.dim() == 1 &&
+           self.device().is_privateuse1() && self.dtype() == mat.dtype() &&
+           self.dim() <= 1 && !has_negative_stride(self) &&
+           (self.dim() == 0 || self.sizes()[0] == mat.sizes()[0]) &&
+           mat.sizes()[1] == vec.sizes()[0] && addmv_api().valid();
+}
+
+Tensor addmv_kernel(const Tensor& self, const Tensor& mat, const Tensor& vec,
+                    const Scalar& beta, const Scalar& alpha) {
+    if (!addmv_operands(self, mat, vec)) {
+        return cpu_fallback::Kernel<"addmv", sig::addmv>::call(self, mat, vec, beta, alpha);
+    }
+    const int index = index_of(mat.device());
+    Tensor out = empty_on({mat.sizes()[0]}, mat.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef matr = args.tensor(mat);
+    const AclTensorRef vecr = args.tensor(vec);
+    const AclTensorRef outr = args.tensor(out);
+    // The operator names the product coefficient first.
+    addmv_api().run(index, selfr, matr, vecr, args.scalar(alpha, mat.dtype()),
+                    args.scalar(beta, mat.dtype()), outr, kKeepDtype);
+    return out;
+}
+
+Tensor& addmv__kernel(Tensor& self, const Tensor& mat, const Tensor& vec, const Scalar& beta,
+                      const Scalar& alpha) {
+    if (!addmv_operands(self, mat, vec) || self.dim() != 1 || !self.is_contiguous()) {
+        return cpu_fallback::Kernel<"addmv_", sig::addmv_>::call(self, mat, vec, beta, alpha);
+    }
+    const int index = index_of(mat.device());
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef matr = args.tensor(mat);
+    const AclTensorRef vecr = args.tensor(vec);
+    addmv_api().run(index, selfr, matr, vecr, args.scalar(alpha, mat.dtype()),
+                    args.scalar(beta, mat.dtype()), selfr, kKeepDtype);
+    return self;
+}
+
+// The batched product with an addend, over the broadcast batch of the two
+// three-dimensional operands.
+bool baddbmm_operands(const Tensor& self, const Tensor& batch1, const Tensor& batch2,
+                      std::vector<int64_t>* shape) {
+    if (!native_pair(batch1, batch2) || !baddbmm_api().valid()) return false;
+    const std::optional<std::vector<int64_t>> product = matmul_shape(batch1, batch2);
+    if (!product) return false;
+    if (broadcast_shapes(self.sizes().vec(), *product) != *product) return false;
+    if (self.device().is_privateuse1() && self.dtype() != batch1.dtype()) return false;
+    if (!self.device().is_privateuse1() || has_negative_stride(self)) return false;
+    *shape = *product;
+    return true;
+}
+
+Tensor baddbmm_kernel(const Tensor& self, const Tensor& batch1, const Tensor& batch2,
+                      const Scalar& beta, const Scalar& alpha) {
+    std::vector<int64_t> shape;
+    if (!baddbmm_operands(self, batch1, batch2, &shape)) {
+        return cpu_fallback::Kernel<"baddbmm", sig::baddbmm>::call(self, batch1, batch2, beta,
+                                                                  alpha);
+    }
+    const int index = index_of(batch1.device());
+    Tensor out = empty_on(shape, batch1.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef b1r = args.tensor(batch1);
+    const AclTensorRef b2r = args.tensor(batch2);
+    const AclTensorRef outr = args.tensor(out);
+    baddbmm_api().run(index, selfr, b1r, b2r, args.scalar(beta, batch1.dtype()),
+                      args.scalar(alpha, batch1.dtype()), outr, kKeepDtype);
+    return out;
+}
+
+Tensor& baddbmm__kernel(Tensor& self, const Tensor& batch1, const Tensor& batch2,
+                        const Scalar& beta, const Scalar& alpha) {
+    std::vector<int64_t> shape;
+    if (!baddbmm_operands(self, batch1, batch2, &shape) ||
+        self.sizes().vec() != shape || !self.is_contiguous()) {
+        return cpu_fallback::Kernel<"baddbmm_", sig::baddbmm_>::call(self, batch1, batch2, beta,
+                                                                    alpha);
+    }
+    const int index = index_of(batch1.device());
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef b1r = args.tensor(batch1);
+    const AclTensorRef b2r = args.tensor(batch2);
+    baddbmm_api().run(index, selfr, b1r, b2r, args.scalar(beta, batch1.dtype()),
+                      args.scalar(alpha, batch1.dtype()), selfr, kKeepDtype);
+    return self;
+}
+
+Tensor addbmm_kernel(const Tensor& self, const Tensor& batch1, const Tensor& batch2,
+                     const Scalar& beta, const Scalar& alpha) {
+    return baddbmm_kernel(self, batch1, batch2, beta, alpha);
+}
+
+Tensor& addbmm__kernel(Tensor& self, const Tensor& batch1, const Tensor& batch2,
+                       const Scalar& beta, const Scalar& alpha) {
+    return baddbmm__kernel(self, batch1, batch2, beta, alpha);
+}
+
 // -- dot --------------------------------------------------------------------
 
 // The scalar product of two equally long vectors.
@@ -254,6 +394,13 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("dot", static_cast<sig::dot*>(&dot_kernel));
     m.impl("vdot", static_cast<sig::vdot*>(&vdot_kernel));
     m.impl("inverse", static_cast<sig::inverse*>(&inverse_kernel));
+    m.impl("mv", static_cast<sig::mv*>(&mv_kernel));
+    m.impl("addmv", static_cast<sig::addmv*>(&addmv_kernel));
+    m.impl("addmv_", static_cast<sig::addmv_*>(&addmv__kernel));
+    m.impl("baddbmm", static_cast<sig::baddbmm*>(&baddbmm_kernel));
+    m.impl("baddbmm_", static_cast<sig::baddbmm_*>(&baddbmm__kernel));
+    m.impl("addbmm", static_cast<sig::addbmm*>(&addbmm_kernel));
+    m.impl("addbmm_", static_cast<sig::addbmm_*>(&addbmm__kernel));
 }
 
 } // namespace npu
