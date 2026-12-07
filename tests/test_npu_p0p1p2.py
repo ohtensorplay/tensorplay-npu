@@ -522,3 +522,140 @@ def test_unique():
     same(dv, hv, "unique values")
     same(di, hi, "unique inverse")
     same(dc, hc, "unique counts")
+
+
+# -- P4: elementwise, logical, shape, selection ------------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("op", ["exp2", "frac", "reciprocal"])
+def test_more_unary(dtype, tol, op):
+    tp.manual_seed(0)
+    x = tp.rand(8, 16, dtype=dtype).mul(2).add(0.5)
+    d = x.to("npu")
+    close(getattr(d, op)(), getattr(x, op)(), tol, op)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_erfinv(dtype, tol):
+    tp.manual_seed(0)
+    x = tp.rand(8, 16, dtype=dtype).mul(1.5).sub(0.75)  # (-0.75, 0.75)
+    d = x.to("npu")
+    close(d.erfinv(), x.erfinv(), tol, "erfinv")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_sgn(dtype, tol):
+    x = tp.tensor([[-2.0, -0.0, 0.0, 3.0]], dtype=dtype)
+    close(x.to("npu").sgn(), x.sgn(), tol, "sgn")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_clamp_scalar(dtype, tol):
+    x = rand(4, 8, dtype=dtype)
+    d = x.to("npu")
+    close(tp.clamp(d, -0.5, 0.5), tp.clamp(x, -0.5, 0.5), tol, "clamp")
+    close(tp.clamp_min(d, 0.0), tp.clamp_min(x, 0.0), tol, "clamp_min")
+    close(tp.clamp_max(d, 0.0), tp.clamp_max(x, 0.0), tol, "clamp_max")
+    close(tp.clamp(d, None, 0.25), tp.clamp(x, None, 0.25), tol, "clamp upper")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_clamp_tensor(dtype, tol):
+    x = rand(4, 8, dtype=dtype)
+    lo = rand(8, seed=1, dtype=dtype)
+    hi = rand(4, 1, seed=2, dtype=dtype).abs()
+    d, dlo, dhi = x.to("npu"), lo.to("npu"), hi.to("npu")
+    close(tp.clamp_min(d, dlo), tp.clamp_min(x, lo), tol, "clamp_min.Tensor")
+    close(tp.clamp_max(d, dhi), tp.clamp_max(x, hi), tol, "clamp_max.Tensor")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 0.0)])
+def test_logical_ops(dtype, tol):
+    a = rand(4, 8, dtype=dtype)
+    b = rand(8, seed=1, dtype=dtype)
+    da, db = a.to("npu"), b.to("npu")
+    same(tp.logical_and(da, db), tp.logical_and(a, b), "logical_and")
+    same(tp.logical_xor(da, db), tp.logical_xor(a, b), "logical_xor")
+    same(tp.logical_not(da), tp.logical_not(a), "logical_not")
+    mask = a.gt(0)
+    same(tp.bitwise_not(mask.to("npu")), tp.bitwise_not(mask), "bitwise_not")
+
+
+def test_isfinite_isclose():
+    x = tp.tensor([1.0, float("inf"), float("nan"), -2.0], dtype=tp.float32)
+    same(tp.isfinite(x.to("npu")), tp.isfinite(x), "isfinite")
+    a = rand(4, 8, dtype=tp.float32)
+    b = a.clone()
+    b[0, 0] = b[0, 0] + 0.5
+    same(tp.isclose(a.to("npu"), b.to("npu")), tp.isclose(a, b), "isclose")
+    same(tp.isclose(a.to("npu"), a.to("npu"), 1e-5, 1e-8, True),
+         tp.isclose(a, a, 1e-5, 1e-8, True), "isclose equal_nan")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 0.0)])
+def test_flip(dtype, tol):
+    x = rand(2, 3, 4, dtype=dtype)
+    d = x.to("npu")
+    for dims in ([0], [-1], [0, 2], [2, 0], []):
+        same(tp.flip(d, dims), tp.flip(x, dims), f"flip{dims}")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 0.0)])
+def test_channel_shuffle(dtype, tol):
+    x = rand(2, 6, 3, 3, dtype=dtype)
+    same(tp.channel_shuffle(x.to("npu"), 3), tp.channel_shuffle(x, 3),
+         "channel_shuffle")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 0.0)])
+@pytest.mark.parametrize("dim", [0, 1, -1])
+def test_stack(dtype, tol, dim):
+    parts = [rand(2, 3, seed=i, dtype=dtype) for i in range(4)]
+    dparts = [p.to("npu") for p in parts]
+    same(tp.stack(dparts, dim), tp.stack(parts, dim), f"stack dim={dim}")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 0.0)])
+def test_take(dtype, tol):
+    x = rand(5, 6, dtype=dtype)
+    for index in ([0, 4, 2], [[0, 1], [7, 29]]):
+        idx = tp.tensor(index, dtype=tp.int64)
+        same(tp.take(x.to("npu"), idx.to("npu")), tp.take(x, idx), "take")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float16, 4e-3)])
+def test_dot_inverse(dtype, tol):
+    a = rand(16, dtype=dtype)
+    b = rand(16, seed=1, dtype=dtype)
+    close(tp.dot(a.to("npu"), b.to("npu")), tp.dot(a, b), tol, "dot")
+
+    m = rand(8, 8, seed=2, dtype=dtype)
+    dm = m.to("npu")
+    close(tp.inverse(dm), tp.inverse(m), tol, "inverse")
+    want = tp.eye(8, dtype=dtype)
+    close(tp.matmul(dm, tp.inverse(dm)), want, 5 * tol, "inverse identity")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_median(dtype, tol):
+    x = rand(4, 7, dtype=dtype)
+    d = x.to("npu")
+    close(tp.median(d), tp.median(x), tol, "median")
+    dv, di = tp.median(d, 1)
+    hv, hi = tp.median(x, 1)
+    close(dv, hv, tol, "median.dim values")
+    same(di, hi, "median.dim indices")
+    close(tp.median(d, 0, True), tp.median(x, 0, True), tol, "median keepdim")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4)])
+def test_nanmedian(dtype, tol):
+    x = rand(4, 7, dtype=dtype)
+    x[0, 0] = float("nan")
+    x[2, 3] = float("nan")
+    d = x.to("npu")
+    close(tp.nanmedian(d), tp.nanmedian(x), tol, "nanmedian")
+    dv, di = tp.nanmedian(d, 1)
+    hv, hi = tp.nanmedian(x, 1)
+    close(dv, hv, tol, "nanmedian.dim values")
+    same(di, hi, "nanmedian.dim indices")

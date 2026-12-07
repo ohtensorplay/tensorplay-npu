@@ -135,6 +135,81 @@ def main():
     cpu_ms, _ = bench(F.cross_entropy, logits_cpu, targets_cpu)
     report("cross_entropy(64,1000)", npu_ms, cpu_ms)
 
+    # 9. Elementwise extensions, clamp and logical arithmetic
+    print("\n[9] Elementwise extensions (1024x1024)")
+    for op_name in ["exp2", "frac", "reciprocal", "sgn"]:
+        x = tp.randn(1024, 1024, device="npu")
+        x_cpu = x.cpu()
+        npu_ms, _ = bench(getattr(tp, op_name), x)
+        cpu_ms, _ = bench(getattr(tp, op_name), x_cpu)
+        report(f"{op_name}(1024x1024)", npu_ms, cpu_ms)
+
+    x = tp.randn(1024, 1024, device="npu")
+    x_cpu = x.cpu()
+    npu_ms, _ = bench(tp.clamp, x, -0.5, 0.5)
+    cpu_ms, _ = bench(tp.clamp, x_cpu, -0.5, 0.5)
+    report("clamp(1024x1024)", npu_ms, cpu_ms)
+
+    a = tp.randn(1024, 1024, device="npu").gt(0)
+    b = tp.randn(1024, 1024, device="npu").gt(0)
+    a_cpu, b_cpu = a.cpu(), b.cpu()
+    for op_name in ["logical_and", "logical_xor"]:
+        npu_ms, _ = bench(getattr(tp, op_name), a, b)
+        cpu_ms, _ = bench(getattr(tp, op_name), a_cpu, b_cpu)
+        report(f"{op_name}(1024x1024)", npu_ms, cpu_ms)
+    npu_ms, _ = bench(tp.logical_not, a)
+    cpu_ms, _ = bench(tp.logical_not, a_cpu)
+    report("logical_not(1024x1024)", npu_ms, cpu_ms)
+
+    # 10. Layout and gathering
+    print("\n[10] Layout ops")
+    x = tp.randn(16, 32, 64, 64, device="npu")
+    x_cpu = x.cpu()
+    npu_ms, _ = bench(tp.flip, x, [0, 2])
+    cpu_ms, _ = bench(tp.flip, x_cpu, [0, 2])
+    report("flip(16,32,64,64)", npu_ms, cpu_ms)
+
+    x = tp.randn(16, 32, 64, 64, device="npu")
+    x_cpu = x.cpu()
+    npu_ms, _ = bench(tp.channel_shuffle, x, 8)
+    cpu_ms, _ = bench(tp.channel_shuffle, x_cpu, 8)
+    report("channel_shuffle(16,32,64,64)", npu_ms, cpu_ms)
+
+    parts = [tp.randn(32, 64, 64, device="npu") for _ in range(8)]
+    parts_cpu = [p.cpu() for p in parts]
+    npu_ms, _ = bench(tp.stack, parts, 1)
+    cpu_ms, _ = bench(tp.stack, parts_cpu, 1)
+    report("stack(8 x 32x64x64)", npu_ms, cpu_ms)
+
+    src = tp.randn(1024, 1024, device="npu")
+    idx = tp.randint(0, 1024 * 1024, (1024, 1024), dtype=tp.int64, device="npu")
+    src_cpu, idx_cpu = src.cpu(), idx.cpu()
+    npu_ms, _ = bench(tp.take, src, idx)
+    cpu_ms, _ = bench(tp.take, src_cpu, idx_cpu)
+    report("take(1M)", npu_ms, cpu_ms)
+
+    # 11. Linear algebra and order statistics
+    print("\n[11] Linear algebra and order statistics")
+    a = tp.randn(1024, device="npu")
+    b = tp.randn(1024, device="npu")
+    a_cpu, b_cpu = a.cpu(), b.cpu()
+    npu_ms, _ = bench(tp.dot, a, b)
+    cpu_ms, _ = bench(tp.dot, a_cpu, b_cpu)
+    report("dot(1024)", npu_ms, cpu_ms)
+
+    m = tp.randn(256, 256, device="npu")
+    m_cpu = m.cpu()
+    npu_ms, _ = bench(tp.inverse, m)
+    cpu_ms, _ = bench(tp.inverse, m_cpu)
+    report("inverse(256x256)", npu_ms, cpu_ms)
+
+    x = tp.randn(4096, 512, device="npu")
+    x_cpu = x.cpu()
+    npu_ms, _ = bench(tp.median, x, 0)
+    cpu_ms, _ = bench(tp.median, x_cpu, 0)
+    report("median(4096x512, dim=0)", npu_ms, cpu_ms)
+
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
