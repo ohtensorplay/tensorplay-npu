@@ -98,6 +98,14 @@ def main():
     cpu_ms, _ = bench(F.conv1d, x1d_cpu, w1d_cpu, b1d_cpu, 2, 2)
     report("conv1d(8,3,4096) <- (32,3,5)", npu_ms, cpu_ms)
 
+    xt = tp.randn(4, 16, 64, 64, device="npu")
+    wt = tp.randn(16, 8, 3, 3, device="npu")
+    bt = tp.randn(8, device="npu")
+    xt_cpu, wt_cpu, bt_cpu = xt.cpu(), wt.cpu(), bt.cpu()
+    npu_ms, _ = bench(F.conv_transpose2d, xt, wt, bt, 2, 1, 1)
+    cpu_ms, _ = bench(F.conv_transpose2d, xt_cpu, wt_cpu, bt_cpu, 2, 1, 1)
+    report("conv_transpose2d(4,16,64,64)", npu_ms, cpu_ms)
+
     # 5. Pooling
     print("\n[5] Pooling (8,3,128,128)")
     x = tp.randn(8, 3, 128, 128, device="npu")

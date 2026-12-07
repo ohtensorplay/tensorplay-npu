@@ -2305,3 +2305,49 @@ def test_convolution_ranks(dtype, tol):
         got = tp.convolution(x.to("npu"), w.to("npu"), b.to("npu"),
                              stride, padding, dilation, False, [], 1)
         close(got, want, tol, f"convolution {len(shape) - 2}d")
+
+# -- P36: transposed convolution ----------------------------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_conv_transpose(dtype, tol):
+    x = rand(2, 4, 9, dtype=dtype)
+    w = rand(4, 3, 3, seed=1, dtype=dtype)
+    b = rand(3, seed=2, dtype=dtype)
+    close(F.conv_transpose1d(x.to("npu"), w.to("npu"), b.to("npu")),
+          F.conv_transpose1d(x, w, b), tol, "conv_transpose1d")
+    close(F.conv_transpose1d(x.to("npu"), w.to("npu"), None, stride=2, padding=1,
+                             output_padding=1),
+          F.conv_transpose1d(x, w, None, stride=2, padding=1, output_padding=1), tol,
+          "conv_transpose1d stride")
+    x2 = rand(2, 4, 7, 9, seed=3, dtype=dtype)
+    w2 = rand(4, 3, 3, 3, seed=4, dtype=dtype)
+    b2 = rand(3, seed=5, dtype=dtype)
+    close(F.conv_transpose2d(x2.to("npu"), w2.to("npu"), b2.to("npu")),
+          F.conv_transpose2d(x2, w2, b2), tol, "conv_transpose2d")
+    close(F.conv_transpose2d(x2.to("npu"), w2.to("npu"), None, stride=(2, 1),
+                             padding=(1, 0), output_padding=(1, 0)),
+          F.conv_transpose2d(x2, w2, None, stride=(2, 1), padding=(1, 0),
+                             output_padding=(1, 0)), tol, "conv_transpose2d stride")
+    x3 = rand(2, 4, 5, 7, 9, seed=6, dtype=dtype)
+    w3 = rand(4, 3, 2, 2, 2, seed=7, dtype=dtype)
+    close(F.conv_transpose3d(x3.to("npu"), w3.to("npu")),
+          F.conv_transpose3d(x3, w3), tol, "conv_transpose3d")
+    close(F.conv_transpose3d(x3.to("npu"), w3.to("npu"), None, stride=2, padding=1,
+                             output_padding=1),
+          F.conv_transpose3d(x3, w3, None, stride=2, padding=1, output_padding=1), tol,
+          "conv_transpose3d stride")
+
+
+def test_conv_transpose_groups_and_dilation():
+    x = rand(2, 4, 9)
+    w = rand(4, 2, 3, seed=1)
+    close(F.conv_transpose1d(x.to("npu"), w.to("npu"), None, groups=2),
+          F.conv_transpose1d(x, w, None, groups=2), 1e-5, "conv_transpose1d groups")
+    x2 = rand(2, 4, 7, 7)
+    w2 = rand(4, 3, 3, 3, seed=3)
+    close(F.conv_transpose2d(x2.to("npu"), w2.to("npu"), None, dilation=2),
+          F.conv_transpose2d(x2, w2, None, dilation=2), 1e-5,
+          "conv_transpose2d dilation")
+    want = tp.convolution(x, w, None, [2], [1], [1], True, [1], 1)
+    got = tp.convolution(x.to("npu"), w.to("npu"), None, [2], [1], [1], True, [1], 1)
+    close(got, want, 1e-5, "convolution transposed")
