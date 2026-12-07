@@ -1005,3 +1005,27 @@ def test_col2im(dtype, tol):
                     (4, 4), (3, 3), (1, 1), (0, 0), (1, 1)),
           tp.col2im(tp.im2col(x, (3, 3), (1, 1), (0, 0), (1, 1)),
                     (4, 4), (3, 3), (1, 1), (0, 0), (1, 1)), tol, "col2im round trip")
+
+
+# -- P8: reductions and the acceptance report --------------------------------
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+def test_aminmax(dtype, tol):
+    x = rand(4, 8, dtype=dtype)
+    dmin, dmax = tp.aminmax(x.to("npu"))
+    hmin, hmax = tp.aminmax(x)
+    close(dmin, hmin, tol, "aminmax min")
+    close(dmax, hmax, tol, "aminmax max")
+
+
+def test_host_fallback_report():
+    """The host-call counter finds the operators still short a native kernel."""
+    tensorplay_npu.set_host_call_counting(True)
+    tensorplay_npu.reset_host_call_counts()
+    x = rand(4, 8, dtype=tp.float32)
+    x.to("npu").relu().sum().cpu()
+    counts = dict(tensorplay_npu.host_call_counts())
+    tensorplay_npu.set_host_call_counting(False)
+    tensorplay_npu.reset_host_call_counts()
+    for native in ("relu", "sum"):
+        assert native not in counts, (native, counts)
