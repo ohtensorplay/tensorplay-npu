@@ -1015,6 +1015,27 @@ Tensor& renorm__kernel(Tensor& self, const Scalar& p, int64_t dim, const Scalar&
     return self;
 }
 
+// -- embedding_renorm_ ---------------------------------------------------------
+
+// Rows named by ``indices`` whose norm reaches past the bound are scaled back
+// to it, in place on the weight matrix.
+Tensor& embedding_renorm__kernel(Tensor& self, const Tensor& indices, double max_norm,
+                                 double norm_type) {
+    static const OpApi api("aclnnEmbeddingRenorm");
+    const bool native = self.device().is_privateuse1() && indices.device().is_privateuse1() &&
+                        self.dim() == 2 && self.numel() > 0 && is_native_float(self.dtype()) &&
+                        indices.dtype() == DType::Int64 && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"embedding_renorm_", sig::embedding_renorm_>::call(
+            self, indices, max_norm, norm_type);
+    }
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef ir = args.tensor(indices);
+    api.run(index_of(self.device()), selfr, ir, max_norm, norm_type);
+    return self;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUNormalizationKernels) {
@@ -1044,6 +1065,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUNormalizationKernels) {
     m.impl("cross_entropy_loss", static_cast<sig::cross_entropy_loss*>(&cross_entropy_loss_kernel));
     m.impl("renorm", static_cast<sig::renorm*>(&renorm_kernel));
     m.impl("renorm_", static_cast<sig::renorm_*>(&renorm__kernel));
+    m.impl("embedding_renorm_",
+           static_cast<sig::embedding_renorm_*>(&embedding_renorm__kernel));
 }
 
 } // namespace npu

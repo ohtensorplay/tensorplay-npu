@@ -2,7 +2,9 @@
 // the general batched matmul.  Every case is one operator call; the library
 // owns the tiling and the cube configuration.
 
+#include <algorithm>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "AscendOpApi.h"
@@ -458,6 +460,135 @@ Tensor linalg_cholesky_kernel(const Tensor& self, bool upper) {
     return out;
 }
 
+// -- linalg_qr ----------------------------------------------------------------
+
+// The orthonormal factor and the triangular factor.  ``reduced`` keeps the
+// smaller inner extent, ``complete`` the full one, and ``r`` asks only for
+// the triangular factor.
+std::tuple<Tensor, Tensor> linalg_qr_kernel(const Tensor& self, const std::string& mode) {
+    static const OpApi api("aclnnLinalgQr");
+    int64_t code = -1;
+    if (mode == "reduced") {
+        code = 0;
+    } else if (mode == "complete") {
+        code = 1;
+    } else if (mode == "r") {
+        code = 2;
+    }
+    const bool dtype_ok = self.dtype() == DType::Float32 || self.dtype() == DType::Float16;
+    const bool native = code >= 0 && self.device().is_privateuse1() && dtype_ok &&
+                        self.dim() >= 2 && self.dim() <= kMaxAclDims &&
+                        !has_negative_stride(self) && self.numel() > 0 && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"linalg_qr", sig::linalg_qr>::call(self, mode);
+    }
+    const int64_t m = self.sizes()[self.dim() - 2];
+    const int64_t n = self.sizes()[self.dim() - 1];
+    const int64_t k = std::min(m, n);
+    std::vector<int64_t> batch(self.sizes().begin(), self.sizes().end() - 2);
+    std::vector<int64_t> q_shape = batch;
+    std::vector<int64_t> r_shape = batch;
+    if (code == 0) {
+        q_shape.insert(q_shape.end(), {m, k});
+        r_shape.insert(r_shape.end(), {k, n});
+    } else if (code == 1) {
+        q_shape.insert(q_shape.end(), {m, m});
+        r_shape.insert(r_shape.end(), {m, n});
+    } else {
+        // The triangular-factor-only form returns no orthonormal factor.
+        q_shape = {0};
+        r_shape.insert(r_shape.end(), {k, n});
+    }
+    const int index = index_of(self.device());
+    Tensor q = empty_on(q_shape, self.dtype(), index);
+    Tensor r = empty_on(r_shape, self.dtype(), index);
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef qr = args.tensor(q);
+    const AclTensorRef rr = args.tensor(r);
+    api.run(index, selfr, code, qr, rr);
+    return std::make_tuple(q, r);
+}
+
+// -- svd ----------------------------------------------------------------------
+
+// The three factors the decomposition names.  ``some`` keeps the smaller inner
+// extent of the two orthonormal factors; without them the singular values are
+// the only answer the operator computes, and the factor shapes are the full
+// ones they would have had.
+std::tuple<Tensor, Tensor, Tensor> svd_kernel(const Tensor& self, bool some, bool compute_uv) {
+    static const OpApi api("aclnnSvd");
+    const bool native = self.device().is_privateuse1() && self.dtype() == DType::Float32 &&
+                        self.dim() >= 2 && self.dim() <= kMaxAclDims &&
+                        !has_negative_stride(self) && self.numel() > 0 && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"svd", sig::svd>::call(self, some, compute_uv);
+    }
+    const int64_t m = self.sizes()[self.dim() - 2];
+    const int64_t n = self.sizes()[self.dim() - 1];
+    const int64_t k = std::min(m, n);
+    std::vector<int64_t> batch(self.sizes().begin(), self.sizes().end() - 2);
+    std::vector<int64_t> u_shape = batch;
+    std::vector<int64_t> v_shape = batch;
+    std::vector<int64_t> s_shape = batch;
+    u_shape.insert(u_shape.end(), {m, compute_uv && some ? k : m});
+    v_shape.insert(v_shape.end(), {n, compute_uv && some ? k : n});
+    s_shape.push_back(k);
+    const int index = index_of(self.device());
+    Tensor u = empty_on(u_shape, self.dtype(), index);
+    Tensor s_out = empty_on(s_shape, self.dtype(), index);
+    Tensor v = empty_on(v_shape, self.dtype(), index);
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef ur = args.tensor(u);
+    const AclTensorRef sr = args.tensor(s_out);
+    const AclTensorRef vr = args.tensor(v);
+    api.run(index, selfr, !some, compute_uv, sr, ur, vr);
+    return std::make_tuple(u, s_out, v);
+}
+
+// -- triangular_solve ---------------------------------------------------------
+
+// Solving against a triangular operand returns the solution and the
+// triangular operand's own copy; the batch of the triangular operand has to
+// be the one the solution carries, which is the shape both outputs describe.
+std::tuple<Tensor, Tensor> triangular_solve_kernel(const Tensor& self, const Tensor& A, bool upper,
+                                                   bool transpose, bool unitriangular) {
+    static const OpApi api("aclnnTriangularSolve");
+    const bool native = self.device().is_privateuse1() && A.device().is_privateuse1() &&
+                        self.dtype() == DType::Float32 && A.dtype() == DType::Float32 &&
+                        self.dim() >= 2 && self.dim() <= kMaxAclDims && A.dim() >= 2 &&
+                        A.dim() <= kMaxAclDims && !has_negative_stride(self) &&
+                        !has_negative_stride(A) && self.numel() > 0 && A.numel() > 0 &&
+                        A.sizes()[A.dim() - 1] == A.sizes()[A.dim() - 2] && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"triangular_solve", sig::triangular_solve>::call(
+            self, A, upper, transpose, unitriangular);
+    }
+    std::vector<int64_t> batch_a(A.sizes().begin(), A.sizes().end() - 2);
+    std::vector<int64_t> batch_self(self.sizes().begin(), self.sizes().end() - 2);
+    std::vector<int64_t> batch = broadcast_shapes(batch_a, batch_self);
+    // The operator fills the triangular copy in the broadcast batch; the
+    // answer is that copy only when the operand's own batch is already it.
+    if (batch != batch_a || batch.size() + 2 > kMaxAclDims) {
+        return cpu_fallback::Kernel<"triangular_solve", sig::triangular_solve>::call(
+            self, A, upper, transpose, unitriangular);
+    }
+    std::vector<int64_t> x_shape = batch;
+    x_shape.push_back(self.sizes()[self.dim() - 2]);
+    x_shape.push_back(self.sizes()[self.dim() - 1]);
+    const int index = index_of(self.device());
+    Tensor x = empty_on(x_shape, self.dtype(), index);
+    Tensor m = empty_on(A.sizes().vec(), A.dtype(), index);
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef ar = args.tensor(A);
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef mr = args.tensor(m);
+    api.run(index, selfr, ar, upper, transpose, unitriangular, xr, mr);
+    return std::make_tuple(x, m);
+}
+
 // -- the three-wide vector product -------------------------------------------
 
 Tensor linalg_cross_kernel(const Tensor& self, const Tensor& other, int64_t dim) {
@@ -502,6 +633,10 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("ger", static_cast<sig::ger*>(&ger_kernel));
     m.impl("slogdet", static_cast<sig::slogdet*>(&slogdet_kernel));
     m.impl("linalg_cholesky", static_cast<sig::linalg_cholesky*>(&linalg_cholesky_kernel));
+    m.impl("linalg_qr", static_cast<sig::linalg_qr*>(&linalg_qr_kernel));
+    m.impl("svd", static_cast<sig::svd*>(&svd_kernel));
+    m.impl("triangular_solve",
+           static_cast<sig::triangular_solve*>(&triangular_solve_kernel));
     m.impl("mv", static_cast<sig::mv*>(&mv_kernel));
     m.impl("addmv", static_cast<sig::addmv*>(&addmv_kernel));
     m.impl("addmv_", static_cast<sig::addmv_*>(&addmv__kernel));
