@@ -1,6 +1,8 @@
 // Reductions (sum, mean) and softmax / log-softmax with their backward
 // kernels, through the Ascend operator library.
 
+#include <cmath>
+#include <limits>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -807,6 +809,30 @@ Tensor dist_kernel(const Tensor& self, const Tensor& other, const Scalar& p) {
     return cpu_fallback::Kernel<"dist", sig::dist>::call(self, other, p);
 }
 
+// -- pairwise distance -------------------------------------------------------
+
+// The distance of every unordered pair of rows of a two-dimensional operand,
+// in row-major pair order.
+Tensor pdist_kernel(const Tensor& self, double p) {
+    static const OpApi api("aclnnPdist");
+    const bool native = self.device().is_privateuse1() && is_native_float(self.dtype()) &&
+                        self.dim() == 2 && !has_negative_stride(self) && api.valid();
+    const int64_t rows = self.dim() == 2 ? self.sizes()[0] : 0;
+    if (!native || rows <= 1 || self.sizes()[1] == 0 || p < 0 ||
+        (!std::isinf(p) && p > std::numeric_limits<float>::max())) {
+        return cpu_fallback::Kernel<"pdist", sig::pdist>::call(self, p);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on({rows * (rows - 1) / 2}, self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out);
+    const float exponent =
+        std::isinf(p) ? std::numeric_limits<float>::infinity() : static_cast<float>(p);
+    api.run(index, xr, exponent, outr);
+    return out;
+}
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
@@ -843,6 +869,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
     m.impl("linalg_vector_norm",
            static_cast<sig::linalg_vector_norm*>(&linalg_vector_norm_kernel));
     m.impl("dist", static_cast<sig::dist*>(&dist_kernel));
+    m.impl("pdist", static_cast<sig::pdist*>(&pdist_kernel));
 }
 
 } // namespace npu
