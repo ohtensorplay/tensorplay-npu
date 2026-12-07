@@ -798,6 +798,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUActivationKernels) {
     m.impl("hardsigmoid_", static_cast<sig::hardsigmoid_*>(&hardsigmoid__kernel));
     m.impl("hardswish_", static_cast<sig::hardswish_*>(&hardswish__kernel));
     m.impl("mish_", static_cast<sig::mish_*>(&mish__kernel));
+    m.impl("selu", static_cast<sig::selu*>(&selu_kernel));
     m.impl("selu_", static_cast<sig::selu_*>(&selu__kernel));
 }
 
