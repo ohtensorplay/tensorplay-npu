@@ -776,6 +776,48 @@ Tensor linalg_vector_norm_kernel(const Tensor& self, const Scalar& ord,
                                 sig::linalg_vector_norm>::call(self, ord, dim, keepdim, dtype);
 }
 
+// The general norm entry: an order over one axis, or the default order over
+// every axis, is the vector norm; a matrix order over two axes needs the
+// singular values and stays on the host.
+Tensor linalg_norm_kernel(const Tensor& self, const std::optional<Scalar>& ord,
+                          const std::optional<std::vector<int64_t>>& dim, bool keepdim,
+                          std::optional<DType> dtype) {
+    const DType out = norm_out_dtype(self, dtype.value_or(DType::Undefined));
+    const bool matrix_order =
+        ord.has_value() &&
+        ((dim.has_value() && dim->size() == 2) || (!dim.has_value() && self.dim() == 2));
+    const bool vector_shape =
+        !matrix_order &&
+        (dim.has_value() ? dim->size() == 1 : self.dim() == 1);
+    const bool plain = !ord.has_value() && !matrix_order;
+    if (vector_shape || plain) {
+        const std::vector<int64_t> dims = dim.value_or(std::vector<int64_t>{});
+        const Scalar exponent = ord.value_or(Scalar(2));
+        if (auto r = norm_on_device(self, exponent, dims, keepdim, out, linalg_norm_api(), true)) {
+            return *r;
+        }
+    }
+    return cpu_fallback::Kernel<"linalg_norm", sig::linalg_norm>::call(self, ord, dim, keepdim,
+                                                                       dtype);
+}
+
+Tensor linalg_norm_ord_str_kernel(const Tensor& self, const std::string& ord,
+                                  const std::optional<std::vector<int64_t>>& dim, bool keepdim,
+                                  std::optional<DType> dtype) {
+    const bool fro =
+        ord == "fro" && (dim.has_value() ? dim->size() == 2 : self.dim() == 2);
+    if (fro) {
+        const DType out = norm_out_dtype(self, dtype.value_or(DType::Undefined));
+        const std::vector<int64_t> dims =
+            dim.value_or(std::vector<int64_t>{0, 1});
+        if (auto r = norm_on_device(self, Scalar(2), dims, keepdim, out, linalg_norm_api(), true)) {
+            return *r;
+        }
+    }
+    return cpu_fallback::Kernel<"linalg_norm.ord_str", sig::linalg_norm__ord_str>::call(
+        self, ord, dim, keepdim, dtype);
+}
+
 // ``self - other`` over the broadcast shape, the operand ``dist`` reduces.
 std::optional<Tensor> broadcast_sub(const Tensor& a, const Tensor& b) {
     static const OpApi api("aclnnSub");
@@ -869,6 +911,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
     m.impl("linalg_vector_norm",
            static_cast<sig::linalg_vector_norm*>(&linalg_vector_norm_kernel));
     m.impl("dist", static_cast<sig::dist*>(&dist_kernel));
+    m.impl("linalg_norm", static_cast<sig::linalg_norm*>(&linalg_norm_kernel));
+    m.impl("linalg_norm.ord_str",
+           static_cast<sig::linalg_norm__ord_str*>(&linalg_norm_ord_str_kernel));
     m.impl("pdist", static_cast<sig::pdist*>(&pdist_kernel));
 }
 
