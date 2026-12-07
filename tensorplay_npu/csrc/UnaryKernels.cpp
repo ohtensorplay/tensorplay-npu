@@ -278,6 +278,74 @@ Tensor silu_backward_kernel(const Tensor& grad_output, const Tensor& self) {
     return backward1(grad_output, self, api);
 }
 
+// -- nan and infinity rewriting ---------------------------------------------
+
+namespace {
+
+// The widest finite magnitude of a floating element type, used when the
+// caller names no replacement for an infinity.
+float nan_to_num_limit(DType dtype, bool positive) {
+    switch (dtype) {
+        case DType::Float64:
+            return positive ? 1.7976931348623157e308f : -1.7976931348623157e308f;
+        case DType::Float16:
+            return positive ? 65504.0f : -65504.0f;
+        case DType::BFloat16:
+            return positive ? 3.3895314e38f : -3.3895314e38f;
+        default:
+            return positive ? 3.4028235e38f : -3.4028235e38f;
+    }
+}
+
+bool nan_to_num_operand(const Tensor& self) {
+    return self.device().is_privateuse1() && is_native_float(self.dtype()) &&
+           !has_negative_stride(self);
+}
+
+}  // namespace
+
+Tensor nan_to_num_kernel(const Tensor& self, const Scalar& nan,
+                         const std::optional<Scalar>& posinf,
+                         const std::optional<Scalar>& neginf) {
+    static const OpApi api("aclnnNanToNum");
+    if (!nan_to_num_operand(self) || !api.valid()) {
+        return cpu_fallback::Kernel<"nan_to_num", sig::nan_to_num>::call(self, nan, posinf,
+                                                                          neginf);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return out;
+    const float pos = posinf.has_value() ? static_cast<float>(posinf->toDouble())
+                                         : nan_to_num_limit(self.dtype(), true);
+    const float neg = neginf.has_value() ? static_cast<float>(neginf->toDouble())
+                                         : nan_to_num_limit(self.dtype(), false);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, static_cast<float>(nan.toDouble()), pos, neg, outr);
+    return out;
+}
+
+// The writing form rewrites the operand in place through the matching
+// in-place operator.
+Tensor& nan_to_num_kernel_(Tensor& self, const Scalar& nan,
+                           const std::optional<Scalar>& posinf,
+                           const std::optional<Scalar>& neginf) {
+    static const OpApi api("aclnnInplaceNanToNum");
+    if (!nan_to_num_operand(self) || !self.is_contiguous() || !api.valid()) {
+        return cpu_fallback::Kernel<"nan_to_num_", sig::nan_to_num_>::call(self, nan, posinf,
+                                                                            neginf);
+    }
+    const float pos = posinf.has_value() ? static_cast<float>(posinf->toDouble())
+                                         : nan_to_num_limit(self.dtype(), true);
+    const float neg = neginf.has_value() ? static_cast<float>(neginf->toDouble())
+                                         : nan_to_num_limit(self.dtype(), false);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    api.run(index_of(self.device()), xr, static_cast<float>(nan.toDouble()), pos, neg);
+    return self;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
@@ -366,6 +434,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
     m.impl("tanh_backward", static_cast<sig::tanh_backward*>(&tanh_backward_kernel));
     m.impl("gelu_backward", static_cast<sig::gelu_backward*>(&gelu_backward_kernel));
     m.impl("silu_backward", static_cast<sig::silu_backward*>(&silu_backward_kernel));
+    m.impl("nan_to_num", static_cast<sig::nan_to_num*>(&nan_to_num_kernel));
+    m.impl("nan_to_num_", static_cast<sig::nan_to_num_*>(&nan_to_num_kernel_));
 }
 
 } // namespace npu
