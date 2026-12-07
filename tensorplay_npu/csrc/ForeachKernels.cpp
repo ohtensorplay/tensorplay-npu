@@ -330,6 +330,47 @@ void foreach_zero_(TensorList self) {
     each_inplace(self, [](Tensor& t) { t.zero_(); });
 }
 
+// -- the unary group ---------------------------------------------------------
+
+#define TP_FOREACH_UNARY(name)                                                    \
+    TensorList foreach_##name(const TensorList& self) {                            \
+        return map_list(self, [](const Tensor& t) { return t.name(); });           \
+    }                                                                              \
+    void foreach_##name##_(TensorList self) {                                      \
+        each_inplace(self, [](Tensor& t) { t.name##_(); });                        \
+    }
+
+TP_FOREACH_UNARY(abs)
+TP_FOREACH_UNARY(acos)
+TP_FOREACH_UNARY(asin)
+TP_FOREACH_UNARY(atan)
+TP_FOREACH_UNARY(ceil)
+TP_FOREACH_UNARY(cos)
+TP_FOREACH_UNARY(cosh)
+TP_FOREACH_UNARY(erf)
+TP_FOREACH_UNARY(erfc)
+TP_FOREACH_UNARY(exp)
+TP_FOREACH_UNARY(expm1)
+TP_FOREACH_UNARY(floor)
+TP_FOREACH_UNARY(frac)
+TP_FOREACH_UNARY(lgamma)
+TP_FOREACH_UNARY(log)
+TP_FOREACH_UNARY(log1p)
+TP_FOREACH_UNARY(log10)
+TP_FOREACH_UNARY(log2)
+TP_FOREACH_UNARY(reciprocal)
+TP_FOREACH_UNARY(round)
+TP_FOREACH_UNARY(rsqrt)
+TP_FOREACH_UNARY(sigmoid)
+TP_FOREACH_UNARY(sign)
+TP_FOREACH_UNARY(sin)
+TP_FOREACH_UNARY(sinh)
+TP_FOREACH_UNARY(tan)
+TP_FOREACH_UNARY(tanh)
+TP_FOREACH_UNARY(trunc)
+
+#undef TP_FOREACH_UNARY
+
 // -- maximum / minimum -------------------------------------------------------
 
 TensorList foreach_maximum_scalar(const TensorList& self, const Scalar& scalar) {
@@ -390,6 +431,58 @@ TensorList foreach_minimum_scalar_list(const TensorList& self,
 void foreach_minimum_scalar_list_(TensorList self, const std::vector<Scalar>& scalars) {
     TP_CHECK(self.size() == scalars.size(), "foreach: the list and the constants must match");
     for (size_t i = 0; i < self.size(); ++i) self[i].clamp_max_(scalars[i]);
+}
+
+// The clamp spellings are the deprecated names of the elementwise minimum
+// and maximum; ``clamp_min`` bounds below, so it is the maximum.
+TensorList foreach_clamp_min_scalar(const TensorList& self, const Scalar& scalar) {
+    return foreach_maximum_scalar(self, scalar);
+}
+
+void foreach_clamp_min_scalar_(TensorList self, const Scalar& scalar) {
+    foreach_maximum_scalar_(self, scalar);
+}
+
+TensorList foreach_clamp_max_scalar(const TensorList& self, const Scalar& scalar) {
+    return foreach_minimum_scalar(self, scalar);
+}
+
+void foreach_clamp_max_scalar_(TensorList self, const Scalar& scalar) {
+    foreach_minimum_scalar_(self, scalar);
+}
+
+TensorList foreach_clamp_min_list(const TensorList& self, const TensorList& other) {
+    return foreach_maximum_list(self, other);
+}
+
+void foreach_clamp_min_list_(TensorList self, const TensorList& other) {
+    foreach_maximum_list_(self, other);
+}
+
+TensorList foreach_clamp_max_list(const TensorList& self, const TensorList& other) {
+    return foreach_minimum_list(self, other);
+}
+
+void foreach_clamp_max_list_(TensorList self, const TensorList& other) {
+    foreach_minimum_list_(self, other);
+}
+
+TensorList foreach_clamp_min_scalar_list(const TensorList& self,
+                                         const std::vector<Scalar>& scalars) {
+    return foreach_maximum_scalar_list(self, scalars);
+}
+
+void foreach_clamp_min_scalar_list_(TensorList self, const std::vector<Scalar>& scalars) {
+    foreach_maximum_scalar_list_(self, scalars);
+}
+
+TensorList foreach_clamp_max_scalar_list(const TensorList& self,
+                                         const std::vector<Scalar>& scalars) {
+    return foreach_minimum_scalar_list(self, scalars);
+}
+
+void foreach_clamp_max_scalar_list_(TensorList self, const std::vector<Scalar>& scalars) {
+    foreach_minimum_scalar_list_(self, scalars);
 }
 
 // -- pow ---------------------------------------------------------------------
@@ -502,6 +595,67 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUForeachKernels) {
     m.impl("_foreach_neg", static_cast<sig::_foreach_neg*>(&foreach_neg));
     m.impl("_foreach_neg_", static_cast<sig::_foreach_neg_*>(&foreach_neg_));
     m.impl("_foreach_zero_", static_cast<sig::_foreach_zero_*>(&foreach_zero_));
+#define TP_FOREACH_UNARY_IMPL(name)                                                 \
+    m.impl("_foreach_" #name, static_cast<sig::_foreach_##name*>(&foreach_##name));   \
+    m.impl("_foreach_" #name "_",                                                    \
+           static_cast<sig::_foreach_##name##_*>(&foreach_##name##_));
+
+    TP_FOREACH_UNARY_IMPL(abs)
+    TP_FOREACH_UNARY_IMPL(acos)
+    TP_FOREACH_UNARY_IMPL(asin)
+    TP_FOREACH_UNARY_IMPL(atan)
+    TP_FOREACH_UNARY_IMPL(ceil)
+    TP_FOREACH_UNARY_IMPL(cos)
+    TP_FOREACH_UNARY_IMPL(cosh)
+    TP_FOREACH_UNARY_IMPL(erf)
+    TP_FOREACH_UNARY_IMPL(erfc)
+    TP_FOREACH_UNARY_IMPL(exp)
+    TP_FOREACH_UNARY_IMPL(expm1)
+    TP_FOREACH_UNARY_IMPL(floor)
+    TP_FOREACH_UNARY_IMPL(frac)
+    TP_FOREACH_UNARY_IMPL(lgamma)
+    TP_FOREACH_UNARY_IMPL(log)
+    TP_FOREACH_UNARY_IMPL(log1p)
+    TP_FOREACH_UNARY_IMPL(log10)
+    TP_FOREACH_UNARY_IMPL(log2)
+    TP_FOREACH_UNARY_IMPL(reciprocal)
+    TP_FOREACH_UNARY_IMPL(round)
+    TP_FOREACH_UNARY_IMPL(rsqrt)
+    TP_FOREACH_UNARY_IMPL(sigmoid)
+    TP_FOREACH_UNARY_IMPL(sign)
+    TP_FOREACH_UNARY_IMPL(sin)
+    TP_FOREACH_UNARY_IMPL(sinh)
+    TP_FOREACH_UNARY_IMPL(tan)
+    TP_FOREACH_UNARY_IMPL(tanh)
+    TP_FOREACH_UNARY_IMPL(trunc)
+
+#undef TP_FOREACH_UNARY_IMPL
+
+    m.impl("_foreach_clamp_min.Scalar",
+           static_cast<sig::_foreach_clamp_min__Scalar*>(&foreach_clamp_min_scalar));
+    m.impl("_foreach_clamp_min_.Scalar",
+           static_cast<sig::_foreach_clamp_min___Scalar*>(&foreach_clamp_min_scalar_));
+    m.impl("_foreach_clamp_max.Scalar",
+           static_cast<sig::_foreach_clamp_max__Scalar*>(&foreach_clamp_max_scalar));
+    m.impl("_foreach_clamp_max_.Scalar",
+           static_cast<sig::_foreach_clamp_max___Scalar*>(&foreach_clamp_max_scalar_));
+    m.impl("_foreach_clamp_min.List",
+           static_cast<sig::_foreach_clamp_min__List*>(&foreach_clamp_min_list));
+    m.impl("_foreach_clamp_min_.List",
+           static_cast<sig::_foreach_clamp_min___List*>(&foreach_clamp_min_list_));
+    m.impl("_foreach_clamp_max.List",
+           static_cast<sig::_foreach_clamp_max__List*>(&foreach_clamp_max_list));
+    m.impl("_foreach_clamp_max_.List",
+           static_cast<sig::_foreach_clamp_max___List*>(&foreach_clamp_max_list_));
+    m.impl("_foreach_clamp_min.ScalarList",
+           static_cast<sig::_foreach_clamp_min__ScalarList*>(&foreach_clamp_min_scalar_list));
+    m.impl("_foreach_clamp_min_.ScalarList",
+           static_cast<sig::_foreach_clamp_min___ScalarList*>(&foreach_clamp_min_scalar_list_));
+    m.impl("_foreach_clamp_max.ScalarList",
+           static_cast<sig::_foreach_clamp_max__ScalarList*>(&foreach_clamp_max_scalar_list));
+    m.impl("_foreach_clamp_max_.ScalarList",
+           static_cast<sig::_foreach_clamp_max___ScalarList*>(&foreach_clamp_max_scalar_list_));
+
 
     m.impl("_foreach_maximum.Scalar",
            static_cast<sig::_foreach_maximum__Scalar*>(&foreach_maximum_scalar));
