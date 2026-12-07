@@ -37,13 +37,13 @@ from .. import _build
 
 try:  # setup.py builds have setuptools; a runtime-only install may not.
     from setuptools.command.build_ext import build_ext as _build_ext_base
-except Exception:  # pragma: no cover - exercised only without setuptools
+except ImportError:  # pragma: no cover - exercised only without setuptools
     _build_ext_base = object
 
 __all__ = [
     "AscendExtension",
-    "NpuExtension",
     "BuildExtension",
+    "NpuExtension",
     "include_paths",
     "library_paths",
     "load",
@@ -145,7 +145,12 @@ def _run(command: Sequence[str], name: str, verbose: bool) -> None:
     if verbose:
         print(" ".join(command), file=sys.stderr)
     proc = subprocess.run(
-        list(command), capture_output=True, text=True, encoding="utf-8", errors="replace"
+        list(command),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -546,11 +551,11 @@ class BuildExtension(_build_ext_base):
             raise RuntimeError("BuildExtension requires setuptools")
         super().__init__(*args, **kwargs)
 
-    def build_extensions(self) -> None:  # noqa: D102 - setuptools hook
+    def build_extensions(self) -> None:
         for extension in self.extensions:
             self._build_ascend_extension(extension)
 
-    def build_extension(self, extension) -> None:  # noqa: D102 - setuptools hook
+    def build_extension(self, extension) -> None:
         self._build_ascend_extension(extension)
 
     def _build_ascend_extension(self, extension) -> None:

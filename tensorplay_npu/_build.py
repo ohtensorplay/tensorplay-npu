@@ -21,16 +21,16 @@ import threading
 from collections.abc import Sequence
 
 __all__ = [
-    "build",
-    "ascend_home",
-    "bisheng",
     "arch",
+    "ascend_home",
     "available",
+    "bisheng",
+    "build",
+    "custom_op_dirs",
     "include_dirs",
     "library_dirs",
-    "link_libraries",
     "link_flags",
-    "custom_op_dirs",
+    "link_libraries",
 ]
 
 _LOADED: dict[str, ctypes.CDLL] = {}
