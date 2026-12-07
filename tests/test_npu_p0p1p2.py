@@ -1,0 +1,524 @@
+"""Tests for the P0–P2 operator additions: unary extensions, reductions,
+comparison, cross-entropy, add_relu, embedding.  Needs an NPU and the toolkit.
+"""
+
+import os
+
+import pytest
+
+tp = pytest.importorskip("tensorplay")
+tensorplay_npu = pytest.importorskip("tensorplay_npu")
+
+if not os.path.isfile(os.path.join(tensorplay_npu.ascend_home(), "include", "acl", "acl.h")):
+    pytest.skip("CANN toolkit not installed", allow_module_level=True)
+
+tensorplay_npu.load()
+if not tp.npu.is_available():
+    pytest.skip("no NPU device", allow_module_level=True)
+
+F = tp.nn.functional
+
+DTYPES = [(tp.float32, 1e-4), (tp.float16, 4e-3), (tp.bfloat16, 3e-2)]
+
+
+def close(actual, expected, tol=1e-4, name="value"):
+    assert actual.device.type == "npu", actual.device
+    got = actual.cpu().to(tp.float64)
+    want = expected.cpu().to(tp.float64)
+    assert tuple(got.shape) == tuple(want.shape), (name, tuple(got.shape), tuple(want.shape))
+    if got.numel() == 0:
+        return
+    err = (got - want).abs().max().item()
+    scale = want.abs().max().item()
+    assert err <= tol or (scale > 0 and err / scale <= tol), (
+        f"{name}: max error {err} on scale {scale} (tolerance {tol})")
+
+
+def rand(*shape, seed=0, dtype=tp.float32):
+    tp.manual_seed(seed)
+    return tp.randn(*shape).to(dtype)
+
+
+# -- P0a: unary extensions ---------------------------------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("op", ["sin", "cos", "tan", "atan",
+                                "sinh", "cosh", "asinh"])
+def test_trig_hyp(dtype, tol, op):
+    x = rand(8, 16, dtype=dtype)
+    d = x.to("npu")
+    close(getattr(d, op)(), getattr(x, op)(), tol, op)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("op", ["asin", "acos"])
+def test_trig_bounded(dtype, tol, op):
+    tp.manual_seed(0)
+    x = tp.rand(8, 16, dtype=dtype).mul(2).sub(1)  # [-1, 1]
+    d = x.to("npu")
+    close(getattr(d, op)(), getattr(x, op)(), tol, op)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_acosh(dtype, tol):
+    tp.manual_seed(0)
+    x = tp.rand(8, 16, dtype=dtype).add(1.1)  # [1.1, 2.1]
+    d = x.to("npu")
+    close(d.acosh(), x.acosh(), tol, "acosh")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_atanh(dtype, tol):
+    tp.manual_seed(0)
+    x = tp.rand(8, 16, dtype=dtype).mul(1.8).sub(0.9)  # [-0.9, 0.9]
+    d = x.to("npu")
+    close(d.atanh(), x.atanh(), tol, "atanh")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("op", ["ceil", "floor", "round", "trunc"])
+def test_rounding(dtype, tol, op):
+    x = rand(8, 16, dtype=dtype)
+    d = x.to("npu")
+    close(getattr(d, op)(), getattr(x, op)(), tol, op)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("op", ["expm1", "sign", "erf", "erfc", "sinc"])
+def test_remaining_unary(dtype, tol, op):
+    x = rand(8, 16, dtype=dtype)
+    d = x.to("npu")
+    close(getattr(d, op)(), getattr(x, op)(), tol, op)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("op", ["log1p", "log2", "log10"])
+def test_log_variants(dtype, tol, op):
+    tp.manual_seed(0)
+    x = tp.rand(8, 16, dtype=dtype).add(0.5)  # positive
+    d = x.to("npu")
+    close(getattr(d, op)(), getattr(x, op)(), tol, op)
+
+
+# -- P0b: reductions ---------------------------------------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_global_max_min(dtype, tol):
+    x = rand(8, 16, dtype=dtype)
+    d = x.to("npu")
+    close(d.max(), x.max(), tol, "max")
+    close(d.min(), x.min(), tol, "min")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("keepdim", [True, False])
+def test_max_min_dim(dtype, tol, keepdim):
+    x = rand(4, 8, dtype=dtype)
+    d = x.to("npu")
+    v, i = d.max(0, keepdim=keepdim)
+    rv, ri = x.max(0, keepdim=keepdim)
+    close(v, rv, tol, "max_dim values")
+    close(i, ri, 0, "max_dim indices")
+    v, i = d.min(1, keepdim=keepdim)
+    rv, ri = x.min(1, keepdim=keepdim)
+    close(v, rv, tol, "min_dim values")
+    close(i, ri, 0, "min_dim indices")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_prod(dtype, tol):
+    x = rand(4, 8, dtype=dtype)
+    d = x.to("npu")
+    close(d.prod(), x.prod(), tol, "prod")
+    close(d.prod(0), x.prod(0), tol, "prod dim")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_var_std(dtype, tol):
+    x = rand(4, 8, dtype=dtype)
+    d = x.to("npu")
+    close(d.var(), x.var(), tol, "var")
+    close(d.std(), x.std(), tol, "std")
+    close(d.var(0), x.var(0), tol, "var dim")
+    close(d.std(1), x.std(1), tol, "std dim")
+
+
+# -- P0c: comparison --------------------------------------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_eq_ne_lt_gt(dtype, tol):
+    x = rand(8, 16, dtype=dtype)
+    y = rand(8, 16, seed=1, dtype=dtype)
+    d, e = x.to("npu"), y.to("npu")
+    close(tp.eq(d, e), tp.eq(x, y), 0, "eq")
+    close(tp.ne(d, e), tp.ne(x, y), 0, "ne")
+    close(tp.lt(d, e), tp.lt(x, y), 0, "lt")
+    close(tp.gt(d, e), tp.gt(x, y), 0, "gt")
+    close(tp.ge(d, e), tp.ge(x, y), 0, "ge")
+    close(tp.le(d, e), tp.le(x, y), 0, "le")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_eq_ne_scalar(dtype, tol):
+    x = rand(8, dtype=dtype)
+    d = x.to("npu")
+    close(tp.eq(d, 0.5), tp.eq(x, 0.5), 0, "eq scalar")
+    close(tp.ne(d, 0.5), tp.ne(x, 0.5), 0, "ne scalar")
+    close(tp.lt(d, 0.5), tp.lt(x, 0.5), 0, "lt scalar")
+    close(tp.gt(d, 0.5), tp.gt(x, 0.5), 0, "gt scalar")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_maximum_minimum(dtype, tol):
+    x = rand(8, 16, dtype=dtype)
+    y = rand(8, 16, seed=1, dtype=dtype)
+    d, e = x.to("npu"), y.to("npu")
+    close(tp.maximum(d, e), tp.maximum(x, y), tol, "maximum")
+    close(tp.minimum(d, e), tp.minimum(x, y), tol, "minimum")
+
+
+# -- P1: cross-entropy + add_relu -------------------------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_cross_entropy(dtype, tol, reduction):
+    logits = rand(32, 10, dtype=dtype)
+    labels = tp.randint(0, 10, (32,))
+    d = logits.to("npu")
+    got = F.cross_entropy(d, labels.to("npu"), reduction=reduction)
+    want = F.cross_entropy(logits, labels, reduction=reduction)
+    close(got, want, tol, f"cross_entropy {reduction}")
+
+
+def test_add_relu():
+    a = rand(4, 4)
+    b = rand(4, 4, seed=1)
+    d, e = a.to("npu"), b.to("npu")
+    close(tp.add_relu(d, e), tp.relu(a + b), 1e-5, "add_relu")
+
+
+# -- P2: embedding ------------------------------------------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_embedding(dtype, tol):
+    weight = rand(100, 16, dtype=dtype)
+    indices = tp.tensor([0, 5, 10, 99, 42], dtype=tp.int64)
+    d = weight.to("npu")
+    got = F.embedding(indices.to("npu"), d)
+    want = F.embedding(indices, weight)
+    close(got, want, tol, "embedding")
+
+
+# -- P3: conv2d, avg_pool2d, mse_loss, arange, eye, linspace -------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_conv2d(dtype, tol):
+    x = rand(2, 3, 8, 8, dtype=dtype)
+    w = rand(6, 3, 3, 3, seed=1, dtype=dtype)
+    b = rand(6, seed=2, dtype=dtype)
+    d = x.to("npu")
+    got = F.conv2d(d, w.to("npu"), b.to("npu"))
+    want = F.conv2d(x, w, b)
+    close(got, want, tol, "conv2d")
+
+
+def test_avg_pool2d():
+    # aclnnAvgPool2d only supports float32 on this CANN version.
+    x = rand(2, 3, 8, 8, dtype=tp.float32)
+    d = x.to("npu")
+    close(F.avg_pool2d(d, 2, 2), F.avg_pool2d(x, 2, 2), 1e-4, "avg_pool2d")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_mse_loss(dtype, tol):
+    pred = rand(8, dtype=dtype)
+    target = rand(8, seed=1, dtype=dtype)
+    d, t = pred.to("npu"), target.to("npu")
+    close(F.mse_loss(d, t, reduction="none"), F.mse_loss(pred, target, reduction="none"),
+          tol, "mse_loss none")
+    close(F.mse_loss(d, t), F.mse_loss(pred, target), tol, "mse_loss mean")
+
+
+def test_arange():
+    d = tp.arange(0, 10, 1, dtype=tp.float32, device="npu")
+    close(d, tp.arange(0, 10, 1, dtype=tp.float32), 0, "arange")
+
+
+def test_eye():
+    d = tp.eye(4, dtype=tp.float32, device="npu")
+    close(d, tp.eye(4, dtype=tp.float32), 0, "eye")
+
+
+def test_linspace():
+    d = tp.linspace(0, 1, 5, dtype=tp.float32, device="npu")
+    close(d, tp.linspace(0, 1, 5, dtype=tp.float32), 1e-5, "linspace")
+
+
+# -- max_pool2d ---------------------------------------------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_max_pool2d(dtype, tol):
+    # aclnnMaxPool2dWithMask only supports float32 on this CANN version.
+    if dtype != tp.float32:
+        pytest.skip("max_pool2d: float32 only")
+    x = rand(2, 3, 8, 8, dtype=dtype)
+    d = x.to("npu")
+    close(F.max_pool2d(d, 2, 2), F.max_pool2d(x, 2, 2), tol, "max_pool2d")
+
+
+# -- mse_loss mean/sum (0-d output) -------------------------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_mse_loss_mean(dtype, tol):
+    pred = rand(8, dtype=dtype)
+    target = rand(8, seed=1, dtype=dtype)
+    d, t = pred.to("npu"), target.to("npu")
+    close(F.mse_loss(d, t), F.mse_loss(pred, target), tol, "mse_loss mean")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_mse_loss_sum(dtype, tol):
+    pred = rand(8, dtype=dtype)
+    target = rand(8, seed=1, dtype=dtype)
+    d, t = pred.to("npu"), target.to("npu")
+    close(F.mse_loss(d, t, reduction="sum"), F.mse_loss(pred, target, reduction="sum"),
+          tol, "mse_loss sum")
+
+
+# -- random operators --------------------------------------------------------
+
+def test_rand():
+    d = tp.rand(10, dtype=tp.float32, device="npu")
+    assert d.shape == tp.Size([10])
+    assert d.dtype == tp.float32
+    assert (d >= 0).all() and (d < 1).all()
+
+
+def test_randn():
+    d = tp.randn(10, dtype=tp.float32, device="npu")
+    assert d.shape == tp.Size([10])
+    assert d.dtype == tp.float32
+
+
+def test_randint():
+    d = tp.randint(0, 10, (5,), dtype=tp.int64, device="npu")
+    assert d.shape == tp.Size([5])
+    assert d.dtype == tp.int64
+    assert (d >= 0).all() and (d < 10).all()
+
+
+def test_bernoulli():
+    x = tp.randn(10, device="npu")
+    d = tp.bernoulli(x)
+    assert d.shape == tp.Size([10])
+    assert d.dtype == tp.float32
+    assert set(d.cpu().tolist()).issubset({0.0, 1.0})
+
+
+def test_normal_():
+    x = tp.randn(10, device="npu")
+    x.normal_(0, 1)
+    assert x.shape == tp.Size([10])
+
+
+def test_uniform_():
+    x = tp.randn(10, device="npu")
+    x.uniform_(0, 1)
+    assert x.shape == tp.Size([10])
+    assert (x >= 0).all() and (x < 1).all()
+
+
+def test_random_():
+    x = tp.randn(10, device="npu")
+    x.random_()
+    assert x.shape == tp.Size([10])
+    assert (x >= 0).all() and (x < 1).all()
+
+
+# -- shape, layout and view operators ----------------------------------------
+
+def same(actual, expected, name="value"):
+    assert actual.device.type == "npu", actual.device
+    assert tuple(actual.shape) == tuple(expected.shape), (
+        name, tuple(actual.shape), tuple(expected.shape))
+    assert actual.cpu().tolist() == expected.cpu().tolist(), name
+
+
+def test_constant_pad_nd():
+    x = rand(2, 3, dtype=tp.float32)
+    close(tp.constant_pad_nd(x.to("npu"), (1, 2, 1, 0), 0.5),
+          tp.constant_pad_nd(x, (1, 2, 1, 0), 0.5), 1e-5, "constant_pad_nd")
+
+
+def test_repeat():
+    x = rand(2, 3, dtype=tp.float32)
+    close(x.to("npu").repeat(2, 3, 1), x.repeat(2, 3, 1), 1e-5, "repeat")
+
+
+def test_tril_triu():
+    x = rand(4, 5, dtype=tp.float32)
+    d = x.to("npu")
+    close(tp.tril(d, 1), tp.tril(x, 1), 1e-5, "tril")
+    close(tp.triu(d, -1), tp.triu(x, -1), 1e-5, "triu")
+
+
+def test_roll():
+    x = rand(3, 4, dtype=tp.float32)
+    d = x.to("npu")
+    close(tp.roll(d, 2, 1), tp.roll(x, 2, 1), 1e-5, "roll dim")
+    close(tp.roll(d, (1, -2), (0, 1)), tp.roll(x, (1, -2), (0, 1)), 1e-5,
+          "roll dims")
+    close(tp.roll(d, 5), tp.roll(x, 5), 1e-5, "roll flat")
+
+
+def test_diagonal_trace():
+    x = rand(5, 5, dtype=tp.float32)
+    d = x.to("npu")
+    close(tp.diagonal(d, 1), tp.diagonal(x, 1), 1e-5, "diagonal")
+    close(tp.diagonal(d, -2, 0, 1), tp.diagonal(x, -2, 0, 1), 1e-5,
+          "diagonal neg")
+    close(tp.trace(d), tp.trace(x), 1e-5, "trace")
+
+
+def test_diag_diag_embed():
+    v = rand(4, dtype=tp.float32)
+    d = v.to("npu")
+    close(tp.diag(d, 1), tp.diag(v, 1), 1e-5, "diag")
+    close(tp.diag_embed(d, 1), tp.diag_embed(v, 1), 1e-5, "diag_embed")
+
+
+def test_expand_broadcast_to():
+    x = rand(1, 4, dtype=tp.float32)
+    d = x.to("npu")
+    close(d.expand(3, 4), x.expand(3, 4), 1e-5, "expand")
+    close(tp.broadcast_to(d, (2, 3, 4)), tp.broadcast_to(x, (2, 3, 4)), 1e-5,
+          "broadcast_to")
+
+
+def test_im2col():
+    x = rand(1, 2, 5, 5, dtype=tp.float32)
+    close(tp.im2col(x.to("npu"), (3, 3), (1, 1), (1, 1), (2, 2)),
+          tp.im2col(x, (3, 3), (1, 1), (1, 1), (2, 2)), 1e-5, "im2col")
+
+
+# -- pooling and upsampling --------------------------------------------------
+
+def test_max_pool2d_with_indices():
+    x = rand(2, 3, 8, 8, dtype=tp.float32)
+    dv, di = F.max_pool2d(x.to("npu"), 2, 2, return_indices=True)
+    hv, hi = F.max_pool2d(x, 2, 2, return_indices=True)
+    close(dv, hv, 1e-5, "max_pool2d values")
+    same(di, hi, "max_pool2d indices")
+
+
+def test_max_pool2d_backward():
+    x = rand(2, 3, 8, 8, dtype=tp.float32)
+    dn = x.to("npu").requires_grad_(True)
+    F.max_pool2d(dn, 2, 2).sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.max_pool2d(hn, 2, 2).sum().backward()
+    close(dn.grad, hn.grad, 1e-5, "max_pool2d grad")
+
+
+def test_adaptive_avg_pool2d():
+    x = rand(2, 3, 8, 8, dtype=tp.float32)
+    close(F.adaptive_avg_pool2d(x.to("npu"), (4, 4)),
+          F.adaptive_avg_pool2d(x, (4, 4)), 1e-5, "adaptive_avg_pool2d")
+    dn = x.to("npu").requires_grad_(True)
+    F.adaptive_avg_pool2d(dn, (4, 4)).sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.adaptive_avg_pool2d(hn, (4, 4)).sum().backward()
+    close(dn.grad, hn.grad, 1e-5, "adaptive_avg_pool2d grad")
+
+
+def test_adaptive_max_pool2d():
+    x = rand(2, 3, 8, 8, dtype=tp.float32)
+    close(F.adaptive_max_pool2d(x.to("npu"), (4, 4)),
+          F.adaptive_max_pool2d(x, (4, 4)), 1e-5, "adaptive_max_pool2d")
+
+
+def test_upsample_nearest2d():
+    x = rand(2, 3, 4, 4, dtype=tp.float32)
+    close(F.interpolate(x.to("npu"), scale_factor=2, mode="nearest"),
+          F.interpolate(x, scale_factor=2, mode="nearest"), 1e-5,
+          "upsample_nearest2d")
+    dn = x.to("npu").requires_grad_(True)
+    F.interpolate(dn, scale_factor=2, mode="nearest").sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.interpolate(hn, scale_factor=2, mode="nearest").sum().backward()
+    close(dn.grad, hn.grad, 1e-5, "upsample_nearest2d grad")
+
+
+def test_upsample_nearest_exact2d():
+    x = rand(2, 3, 4, 4, dtype=tp.float32)
+    close(F.interpolate(x.to("npu"), scale_factor=2, mode="nearest-exact"),
+          F.interpolate(x, scale_factor=2, mode="nearest-exact"), 1e-5,
+          "upsample_nearest_exact2d")
+
+
+def test_upsample_bilinear2d():
+    x = rand(2, 3, 4, 4, dtype=tp.float32)
+    close(F.interpolate(x.to("npu"), scale_factor=2, mode="bilinear",
+                        align_corners=False),
+          F.interpolate(x, scale_factor=2, mode="bilinear", align_corners=False),
+          1e-5, "upsample_bilinear2d")
+    dn = x.to("npu").requires_grad_(True)
+    F.interpolate(dn, scale_factor=2, mode="bilinear",
+                  align_corners=False).sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.interpolate(hn, scale_factor=2, mode="bilinear",
+                  align_corners=False).sum().backward()
+    close(dn.grad, hn.grad, 1e-5, "upsample_bilinear2d grad")
+
+
+# -- selection and counting --------------------------------------------------
+
+def test_masked_select():
+    x = rand(2, 3, dtype=tp.float32)
+    mask = rand(2, 3, seed=1, dtype=tp.float32).gt(0)
+    close(tp.masked_select(x.to("npu"), mask.to("npu")),
+          tp.masked_select(x, mask), 1e-5, "masked_select")
+
+
+def test_nonzero():
+    x = tp.tensor([[0.0, 1.0], [2.0, 0.0]], dtype=tp.float32)
+    same(tp.nonzero(x.to("npu")), tp.nonzero(x), "nonzero")
+
+
+def test_one_hot():
+    labels = tp.tensor([0, 2, 1], dtype=tp.int64)
+    d = labels.to("npu")
+    same(tp.one_hot(d, 3), tp.one_hot(labels, 3), "one_hot depth")
+    same(tp.one_hot(d), tp.one_hot(labels), "one_hot inferred")
+
+
+def test_bincount():
+    counts = tp.tensor([1, 1, 2, 2, 2], dtype=tp.int64)
+    d = counts.to("npu")
+    same(tp.bincount(d), tp.bincount(counts), "bincount")
+    weights = tp.tensor([0.5, 0.5, 1.0, 1.0, 1.0], dtype=tp.float32)
+    close(tp.bincount(d, weights.to("npu")), tp.bincount(counts, weights),
+          1e-5, "bincount weights")
+
+
+def test_bincount_minlength():
+    counts = tp.tensor([1, 1], dtype=tp.int64)
+    same(tp.bincount(counts.to("npu"), None, 5), tp.bincount(counts, None, 5),
+         "bincount minlength")
+
+
+def test_count_nonzero():
+    x = tp.tensor([[0.0, 1.0], [2.0, 0.0]], dtype=tp.float32)
+    d = x.to("npu")
+    same(tp.count_nonzero(d), tp.count_nonzero(x), "count_nonzero")
+    same(tp.count_nonzero(d, 0), tp.count_nonzero(x, 0), "count_nonzero dim")
+
+
+def test_unique():
+    x = tp.tensor([3, 1, 2, 1, 3], dtype=tp.int64)
+    d = x.to("npu")
+    dv, di, dc = tp.unique(d, return_inverse=True, return_counts=True)
+    hv, hi, hc = tp.unique(x, return_inverse=True, return_counts=True)
+    same(dv, hv, "unique values")
+    same(di, hi, "unique inverse")
+    same(dc, hc, "unique counts")

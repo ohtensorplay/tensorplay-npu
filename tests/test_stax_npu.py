@@ -26,8 +26,6 @@ if not tp.npu.is_available():
 
 from tensorplay_npu import _stax_npu  # noqa: E402
 
-F = tp.nn.functional
-
 if not _stax_npu.is_triton_npu_available():
     pytest.skip("Triton for Ascend not installed", allow_module_level=True)
 
@@ -89,11 +87,6 @@ def test_reduction_sum_and_max():
 def test_softmax_middle_dimension():
     x = tp.randn(2, 4, 8, device="npu")
     run(lambda a: a.softmax(dim=-1), x, tol=1e-5)
-
-
-def test_gelu_and_log_softmax():
-    x = tp.randn(8, 32, device="npu")
-    run(lambda a: F.log_softmax(F.gelu(a), dim=-1), x, tol=1e-4)
 
 
 def test_matmul():

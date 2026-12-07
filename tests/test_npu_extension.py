@@ -20,10 +20,8 @@ if not os.path.isfile(
 ):
     pytest.skip("CANN toolkit not installed", allow_module_level=True)
 
-from tensorplay_npu.utils import cpp_extension as ext  # noqa: E402
-from tensorplay_npu.utils.cpp_extension import (  # noqa: E402
-    AscendExtension,
-    BuildExtension,
+from tensorplay_npu.utils import cpp_extension as ext
+from tensorplay_npu.utils.cpp_extension import (
     load_inline,
     resolve_symbol,
 )
