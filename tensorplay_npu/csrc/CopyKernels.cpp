@@ -154,6 +154,16 @@ Tensor& fill_kernel(Tensor& self, const Scalar& value) {
                          static_cast<size_t>(self.numel()) * elementSize(self.dtype()), index);
         return self;
     }
+    // A dense device tensor takes the value in one launch; only a strided
+    // view (which the in-place operator does not accept) needs the host
+    // staging below.
+    static const OpApi fill_api("aclnnInplaceFillScalar");
+    if (self.is_contiguous() && is_native_float(self.dtype()) && fill_api.valid()) {
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        fill_api.run(index, selfr, args.scalar(value, self.dtype()));
+        return self;
+    }
     Tensor host = host_tensor(self.sizes().vec(), self.dtype());
     {
         impl::ExcludeDispatchKeyGuard below(DispatchKeySet::autograd_keys());
@@ -193,6 +203,52 @@ Scalar item_kernel(const Tensor& self) {
     return to_host_dense(self).item();
 }
 
+// -- constant-filled allocation ----------------------------------------------
+//
+// ``zeros``/``ones``/``full`` are an allocation plus one fill launch, so a
+// constant tensor never crosses the host link.
+
+Tensor zeros_kernel(const std::vector<int64_t>& size, std::optional<DType> dtype,
+                    std::optional<Device> device, bool pin_memory) {
+    Tensor out = empty_kernel(size, dtype, device, pin_memory);
+    if (out.numel() > 0) fill_kernel(out, Scalar(int64_t(0)));
+    return out;
+}
+
+Tensor ones_kernel(const std::vector<int64_t>& size, std::optional<DType> dtype,
+                   std::optional<Device> device, bool pin_memory) {
+    Tensor out = empty_kernel(size, dtype, device, pin_memory);
+    if (out.numel() > 0) fill_kernel(out, Scalar(int64_t(1)));
+    return out;
+}
+
+Tensor full_kernel(const std::vector<int64_t>& size, const Scalar& fill_value, DType dtype,
+                   std::optional<Device> device, bool pin_memory) {
+    Tensor out = empty_kernel(size, dtype, device, pin_memory);
+    if (out.numel() > 0) fill_kernel(out, fill_value);
+    return out;
+}
+
+Tensor zeros_like_kernel(const Tensor& self, DType dtype, std::optional<Device> device) {
+    Tensor out = empty_like_kernel(self, dtype, device);
+    if (out.numel() > 0) fill_kernel(out, Scalar(int64_t(0)));
+    return out;
+}
+
+Tensor ones_like_kernel(const Tensor& self, DType dtype, std::optional<Device> device) {
+    Tensor out = empty_like_kernel(self, dtype, device);
+    if (out.numel() > 0) fill_kernel(out, Scalar(int64_t(1)));
+    return out;
+}
+
+Tensor full_like_kernel(const Tensor& self, const Scalar& fill_value, DType dtype,
+                        std::optional<Device> device) {
+    Tensor out = empty_like_kernel(self, dtype, device);
+    if (out.numel() > 0) fill_kernel(out, fill_value);
+    return out;
+}
+
+
 namespace sig = kernel_signatures;
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUCopyKernels) {
@@ -200,6 +256,12 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUCopyKernels) {
     m.impl("item", static_cast<sig::item*>(&item_kernel));
     m.impl("_local_scalar_dense", static_cast<sig::_local_scalar_dense*>(&item_kernel));
     m.impl("empty", static_cast<sig::empty*>(&empty_kernel));
+    m.impl("zeros", static_cast<sig::zeros*>(&zeros_kernel));
+    m.impl("ones", static_cast<sig::ones*>(&ones_kernel));
+    m.impl("full", static_cast<sig::full*>(&full_kernel));
+    m.impl("zeros_like", static_cast<sig::zeros_like*>(&zeros_like_kernel));
+    m.impl("ones_like", static_cast<sig::ones_like*>(&ones_like_kernel));
+    m.impl("full_like", static_cast<sig::full_like*>(&full_like_kernel));
     m.impl("empty.memory_format",
            static_cast<sig::empty__memory_format*>(&empty_memory_format_kernel));
     m.impl("copy_", static_cast<sig::copy_*>(&copy_kernel));
