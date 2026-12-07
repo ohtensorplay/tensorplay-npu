@@ -134,7 +134,7 @@ The backend implements the hot paths natively on the device:
 | Loss | `smooth_l1_loss`, `l1_loss`, `soft_margin_loss`, `kl_div`, `binary_cross_entropy` (plain, weighted and logit-fused), the mean-squared backward and the cross-entropy / `nll_loss` family |
 | Normalization | `rms_norm` (with `_fused_rms_norm` and its backward), `native_layer_norm` (with backward), `batch_norm` / `native_batch_norm`, `group_norm` / `native_group_norm` (with backward), `nll_loss` / `nll_loss_forward` / `nll_loss_backward` over channel-first 1-D–5-D input |
 | Indexing | `argmax`/`argmin`, `gather`, `index_select`, `scatter.src`/`.value`, `scatter_add`, `scatter_reduce` (`sum`/`prod` on device, `amin`/`amax` on the host), `cumsum`/`cumprod`, `cummax`/`cummin`, `sort`/`topk`, `take`, `index_copy`, `gcd`, `median`/`nanmedian`, `kthvalue` |
-| Shape | `expand`, `diagonal`, `diag`/`diag_embed`, `trace`, `tril`/`triu` with writing forms, `roll`, `repeat`, `constant_pad_nd`, replication and reflection padding in 1-D–3-D with their gradients, `flip`, `channel_shuffle`, `stack`, `fill_diagonal_` |
+| Shape | `expand`, `diagonal`, `diag`/`diag_embed`, `trace`, `tril`/`triu` with writing forms, `roll`, `repeat`, `constant_pad_nd`, replication, reflection and circular padding with their gradients, `flip`, `channel_shuffle`, `stack`, `fill_diagonal_` |
 | Reduce | `sum`, `mean`, `softmax`/`log_softmax` with backward, `max`/`min`/`prod`/`var`/`std`/`amax`/`amin`/`aminmax`, `norm` / `linalg_vector_norm` / `dist`, `pdist`, `nansum` |
 | Profiling | per-operation device time, device memory events |
 
