@@ -302,6 +302,21 @@ def main():
     cpu_ms, _ = bench(tp.kthvalue, x_cpu, 2048, 1)
     report("kthvalue(4096,4096) k=2048", npu_ms, cpu_ms)
 
+    m = tp.randn(4096, 4096, device="npu")
+    v = tp.randn(4096, device="npu")
+    m_cpu, v_cpu = m.cpu(), v.cpu()
+    npu_ms, _ = bench(tp.mv, m, v)
+    cpu_ms, _ = bench(tp.mv, m_cpu, v_cpu)
+    report("mv(4096,4096)x(4096)", npu_ms, cpu_ms)
+
+    b1 = tp.randn(8, 512, 512, device="npu")
+    b2 = tp.randn(8, 512, 512, device="npu")
+    s = tp.randn(512, 512, device="npu")
+    b1_cpu, b2_cpu, s_cpu = b1.cpu(), b2.cpu(), s.cpu()
+    npu_ms, _ = bench(tp.addbmm, s, b1, b2)
+    cpu_ms, _ = bench(tp.addbmm, s_cpu, b1_cpu, b2_cpu)
+    report("addbmm(8,512,512)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

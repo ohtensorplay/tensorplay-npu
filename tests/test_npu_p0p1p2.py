@@ -1428,3 +1428,54 @@ def test_kthvalue():
     vh, ih = tp.kthvalue(x, 2, 0, True)
     close(vn, vh, 1e-5, "kthvalue keepdim values")
     same(inn, ih, "kthvalue keepdim indices")
+
+
+# -- P15: matrix-vector products and batched products with an addend ----------
+
+def test_mv():
+    m = rand(5, 4, dtype=tp.float32)
+    v = rand(4, seed=1, dtype=tp.float32)
+    close(tp.mv(m.to("npu"), v.to("npu")), tp.mv(m, v), 1e-5, "mv")
+    close(tp.mv(m.to("npu"), v.to("npu")).to(tp.float16),
+          tp.mv(m, v).to(tp.float16), 4e-3, "mv half result")
+
+
+def test_addmv():
+    m = rand(5, 4, dtype=tp.float32)
+    v = rand(4, seed=1, dtype=tp.float32)
+    row = rand(5, seed=2, dtype=tp.float32)
+    close(tp.addmv(row.to("npu"), m.to("npu"), v.to("npu")),
+          tp.addmv(row, m, v), 1e-5, "addmv row addend")
+    close(tp.addmv(tp.tensor(2.0).to("npu"), m.to("npu"), v.to("npu"), beta=0.5, alpha=2.0),
+          tp.addmv(tp.tensor(2.0), m, v, beta=0.5, alpha=2.0), 1e-5,
+          "addmv scalar addend")
+    dn = row.clone().to("npu")
+    dn.addmv_(m.to("npu"), v.to("npu"))
+    hn = row.clone()
+    hn.addmv_(m, v)
+    close(dn, hn, 1e-5, "addmv_")
+
+
+def test_addbmm_baddbmm():
+    b1 = rand(3, 5, 4, dtype=tp.float32)
+    b2 = rand(3, 4, 6, seed=1, dtype=tp.float32)
+    small = rand(5, 6, seed=2, dtype=tp.float32)
+    full = rand(3, 5, 6, seed=3, dtype=tp.float32)
+    close(tp.addbmm(small.to("npu"), b1.to("npu"), b2.to("npu")),
+          tp.addbmm(small, b1, b2), 1e-5, "addbmm broadcast addend")
+    close(tp.addbmm(tp.tensor(1.5).to("npu"), b1.to("npu"), b2.to("npu"), beta=0.5,
+                    alpha=2.0),
+          tp.addbmm(tp.tensor(1.5), b1, b2, beta=0.5, alpha=2.0), 1e-5,
+          "addbmm scalar addend")
+    close(tp.baddbmm(full.to("npu"), b1.to("npu"), b2.to("npu")),
+          tp.baddbmm(full, b1, b2), 1e-5, "baddbmm")
+    dn = full.clone().to("npu")
+    dn.baddbmm_(b1.to("npu"), b2.to("npu"))
+    hn = full.clone()
+    hn.baddbmm_(b1, b2)
+    close(dn, hn, 1e-5, "baddbmm_")
+    dm = small.clone().to("npu")
+    dm.addbmm_(b1.to("npu"), b2.to("npu"))
+    hm = small.clone()
+    hm.addbmm_(b1, b2)
+    close(dm, hm, 1e-5, "addbmm_")
