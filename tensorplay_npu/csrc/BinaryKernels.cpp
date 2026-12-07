@@ -389,9 +389,182 @@ Tensor pow_scalar_kernel(const Tensor& self, const Scalar& exponent) {
     return out;
 }
 
+// -- modulo and tensor-exponent powers ---------------------------------------
+
+// Both operands on the device, computable in a native floating type.
+bool native_pair(const Tensor& a, const Tensor& b) {
+    return a.device().is_privateuse1() && b.device().is_privateuse1() &&
+           is_native_float(binary_result_dtype(a, b)) && a.dim() <= kMaxAclDims &&
+           b.dim() <= kMaxAclDims && !has_negative_stride(a) && !has_negative_stride(b);
+}
+
+// One out-of-place launch for a two-operand elementwise operator whose
+// result type follows the pair.
+std::optional<Tensor> pair_result(const Tensor& a, const Tensor& b, const OpApi& api,
+                                  const std::optional<Scalar>& b_scalar,
+                                  const std::optional<Scalar>& a_scalar) {
+    if (!api.valid()) return std::nullopt;
+    DType dtype;
+    std::vector<int64_t> shape;
+    if (a_scalar.has_value()) {
+        if (!b.device().is_privateuse1() || !is_native_float(b.dtype())) return std::nullopt;
+        dtype = b.dtype();
+        shape = b.sizes().vec();
+    } else if (b_scalar.has_value()) {
+        if (!a.device().is_privateuse1() || !is_native_float(a.dtype()) ||
+            a.dim() > kMaxAclDims || has_negative_stride(a)) {
+            return std::nullopt;
+        }
+        dtype = a.dtype();
+        shape = a.sizes().vec();
+    } else {
+        if (!native_pair(a, b)) return std::nullopt;
+        dtype = binary_result_dtype(a, b);
+        shape = broadcast_shapes(a.sizes(), b.sizes());
+    }
+    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    const Tensor& anchor = a_scalar.has_value() ? b : a;
+    const int index = index_of(anchor.device());
+    Tensor out = empty_on(shape, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef outr = args.tensor(out);
+    if (a_scalar.has_value()) {
+        api.run(index, args.scalar(*a_scalar, dtype), args.tensor(b), outr);
+    } else if (b_scalar.has_value()) {
+        api.run(index, args.tensor(a), args.scalar(*b_scalar, dtype), outr);
+    } else {
+        api.run(index, args.tensor(compute_operand(a, dtype)),
+                args.tensor(compute_operand(b, dtype)), outr);
+    }
+    return out;
+}
+
+Tensor fmod_tensor_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnFmodTensor");
+    if (auto r = pair_result(self, other, api, std::nullopt, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"fmod.Tensor", sig::fmod__Tensor>::call(self, other);
+}
+
+Tensor fmod_scalar_kernel(const Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnFmodScalar");
+    if (auto r = pair_result(self, self, api, other, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"fmod.Scalar", sig::fmod__Scalar>::call(self, other);
+}
+
+Tensor& fmod__tensor_kernel(Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnInplaceFmodTensor");
+    if (native_pair(self, other) && self.is_contiguous() && self.dtype() == binary_result_dtype(self, other) &&
+        other.sizes().vec() == self.sizes().vec() && api.valid() && self.numel() != 0) {
+        AclArgs args;
+        api.run(index_of(self.device()), args.tensor(self), args.tensor(other));
+        return self;
+    }
+    return cpu_fallback::Kernel<"fmod_.Tensor", sig::fmod___Tensor>::call(self, other);
+}
+
+Tensor& fmod__scalar_kernel(Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnInplaceFmodScalar");
+    if (self.device().is_privateuse1() && is_native_float(self.dtype()) && self.is_contiguous() &&
+        self.dim() <= kMaxAclDims && !has_negative_stride(self) && api.valid() &&
+        self.numel() != 0) {
+        AclArgs args;
+        api.run(index_of(self.device()), args.tensor(self), args.scalar(other, self.dtype()));
+        return self;
+    }
+    return cpu_fallback::Kernel<"fmod_.Scalar", sig::fmod___Scalar>::call(self, other);
+}
+
+Tensor remainder_tensor_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnRemainderTensorTensor");
+    if (auto r = pair_result(self, other, api, std::nullopt, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"remainder.Tensor", sig::remainder__Tensor>::call(self, other);
+}
+
+Tensor remainder_scalar_kernel(const Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnRemainderTensorScalar");
+    if (auto r = pair_result(self, self, api, other, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"remainder.Scalar", sig::remainder__Scalar>::call(self, other);
+}
+
+Tensor remainder_scalar_tensor_kernel(const Scalar& self, const Tensor& other) {
+    static const OpApi api("aclnnRemainderScalarTensor");
+    if (auto r = pair_result(other, other, api, std::nullopt, self)) return *r;
+    return cpu_fallback::Kernel<"remainder.Scalar_Tensor", sig::remainder__Scalar_Tensor>::call(
+        self, other);
+}
+
+Tensor& remainder__tensor_kernel(Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnInplaceRemainderTensorTensor");
+    if (native_pair(self, other) && self.is_contiguous() &&
+        self.dtype() == binary_result_dtype(self, other) &&
+        other.sizes().vec() == self.sizes().vec() && api.valid() && self.numel() != 0) {
+        AclArgs args;
+        api.run(index_of(self.device()), args.tensor(self), args.tensor(other));
+        return self;
+    }
+    return cpu_fallback::Kernel<"remainder_.Tensor", sig::remainder___Tensor>::call(self, other);
+}
+
+Tensor& remainder__scalar_kernel(Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnInplaceRemainderTensorScalar");
+    if (self.device().is_privateuse1() && is_native_float(self.dtype()) && self.is_contiguous() &&
+        self.dim() <= kMaxAclDims && !has_negative_stride(self) && api.valid() &&
+        self.numel() != 0) {
+        AclArgs args;
+        api.run(index_of(self.device()), args.tensor(self), args.scalar(other, self.dtype()));
+        return self;
+    }
+    return cpu_fallback::Kernel<"remainder_.Scalar", sig::remainder___Scalar>::call(self, other);
+}
+
+Tensor pow_tensor_tensor_kernel(const Tensor& self, const Tensor& exponent) {
+    static const OpApi api("aclnnPowTensorTensor");
+    if (auto r = pair_result(self, exponent, api, std::nullopt, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"pow.Tensor_Tensor", sig::pow__Tensor_Tensor>::call(self, exponent);
+}
+
+// A constant base raised to a tensor exponent: the exponent carries the shape
+// and the result type.
+Tensor pow_scalar_tensor_kernel(const Scalar& self, const Tensor& exponent) {
+    static const OpApi api("aclnnPowScalarTensor");
+    if (auto r = pair_result(exponent, exponent, api, std::nullopt, self)) return *r;
+    return cpu_fallback::Kernel<"pow.Scalar", sig::pow__Scalar>::call(self, exponent);
+}
+
+Tensor& pow__scalar_kernel(Tensor& self, const Scalar& exponent) {
+    static const OpApi api("aclnnInplacePowTensorScalar");
+    if (self.device().is_privateuse1() && is_native_float(self.dtype()) && self.is_contiguous() &&
+        self.dim() <= kMaxAclDims && !has_negative_stride(self) && api.valid() &&
+        self.numel() != 0) {
+        AclArgs args;
+        api.run(index_of(self.device()), args.tensor(self), args.scalar(exponent, self.dtype()));
+        return self;
+    }
+    return cpu_fallback::Kernel<"pow_.Scalar", sig::pow___Scalar>::call(self, exponent);
+}
+
+Tensor& pow__tensor_kernel(Tensor& self, const Tensor& exponent) {
+    static const OpApi api("aclnnInplacePowTensorTensor");
+    if (native_pair(self, exponent) && self.is_contiguous() &&
+        self.dtype() == binary_result_dtype(self, exponent) &&
+        exponent.sizes().vec() == self.sizes().vec() && api.valid() && self.numel() != 0) {
+        AclArgs args;
+        api.run(index_of(self.device()), args.tensor(self), args.tensor(exponent));
+        return self;
+    }
+    return cpu_fallback::Kernel<"pow_.Tensor", sig::pow___Tensor>::call(self, exponent);
+}
+
 Tensor& add__scalar_kernel(Tensor& self, const Scalar& other, const Scalar& alpha) {
     if (scalar_op(self, other.toDouble(), alpha.toDouble(), BinOp::Add, self)) return self;
     return cpu_fallback::Kernel<"add_.Scalar", sig::add___Scalar>::call(self, other, alpha);
+}
+
+// self - alpha * other, written back through the same in-place entry point.
+Tensor& sub__scalar_kernel(Tensor& self, const Scalar& other, const Scalar& alpha) {
+    if (scalar_op(self, other.toDouble(), alpha.toDouble(), BinOp::Sub, self)) return self;
+    return cpu_fallback::Kernel<"sub_.Scalar", sig::sub___Scalar>::call(self, other, alpha);
 }
 
 Tensor& mul__scalar_kernel(Tensor& self, const Scalar& other) {
@@ -941,6 +1114,237 @@ Tensor& addr__kernel(Tensor& self, const Tensor& vec1, const Tensor& vec2, const
     return self;
 }
 
+// -- floor_divide / atan2 / hypot -------------------------------------------
+
+// A plain two-operand elementwise entry point (no alpha): the same dtype
+// promotion and layout rules as ``binary`` above.
+std::optional<Tensor> pair_op(const Tensor& a, const Tensor& b, const OpApi& api,
+                              const std::optional<Tensor>& out) {
+    if (!a.device().is_privateuse1() || !b.device().is_privateuse1()) return std::nullopt;
+    if (a.dim() > kMaxAclDims || b.dim() > kMaxAclDims) return std::nullopt;
+    if (has_negative_stride(a) || has_negative_stride(b)) return std::nullopt;
+    if (!api.valid()) return std::nullopt;
+    const DType dtype = binary_result_dtype(a, b);
+    if (!is_native_float(dtype)) return std::nullopt;
+    const std::vector<int64_t> shape = broadcast_shapes(a.sizes(), b.sizes());
+    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    const bool inplace = out.has_value();
+    if (inplace && (!out->device().is_privateuse1() || out->dtype() != dtype ||
+                    out->sizes().vec() != shape)) {
+        return std::nullopt;
+    }
+    const int index = index_of(a.device());
+    Tensor result = inplace ? *out : empty_on(shape, dtype, index);
+    if (result.numel() == 0) return result;
+    const bool strided_target = inplace && !result.is_contiguous();
+    Tensor target = strided_target ? empty_on(shape, dtype, index) : result;
+    const bool direct = inplace && !strided_target;
+    AclArgs args;
+    const AclTensorRef ar = args.tensor(compute_operand(a, dtype));
+    const AclTensorRef br = args.tensor(compute_operand(b, dtype));
+    const AclTensorRef tr = direct ? ar : args.tensor(target);
+    api.run(index, ar, br, tr);
+    if (direct) return result;
+    if (strided_target) strided_copy(result, target);
+    return result;
+}
+
+Tensor floor_divide_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnFloorDivide");
+    if (auto r = pair_op(self, other, api, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"floor_divide", sig::floor_divide>::call(self, other);
+}
+
+Tensor& floor_divide__kernel(Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnInplaceFloorDivide");
+    if (auto r = pair_op(self, other, api, self)) return self;
+    return cpu_fallback::Kernel<"floor_divide_.Tensor",
+                                sig::floor_divide___Tensor>::call(self, other);
+}
+
+Tensor floor_divide_scalar_kernel(const Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnFloorDivides");
+    if (self.device().is_privateuse1() && is_native_float(self.dtype()) &&
+        self.dim() <= kMaxAclDims && !has_negative_stride(self) && api.valid()) {
+        const int index = index_of(self.device());
+        Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+        if (out.numel() == 0) return out;
+        AclArgs args;
+        const AclTensorRef sr = args.tensor(self);
+        const AclTensorRef outr = args.tensor(out);
+        api.run(index, sr, args.scalar(other, self.dtype()), outr);
+        return out;
+    }
+    return cpu_fallback::Kernel<"floor_divide.Scalar",
+                                sig::floor_divide__Scalar>::call(self, other);
+}
+
+Tensor& floor_divide__scalar_kernel(Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnInplaceFloorDivides");
+    if (self.device().is_privateuse1() && is_native_float(self.dtype()) &&
+        self.dim() <= kMaxAclDims && !has_negative_stride(self) && self.is_contiguous() &&
+        api.valid()) {
+        if (self.numel() == 0) return self;
+        AclArgs args;
+        const AclTensorRef sr = args.tensor(self);
+        api.run(index_of(self.device()), sr, args.scalar(other, self.dtype()));
+        return self;
+    }
+    return cpu_fallback::Kernel<"floor_divide_.Scalar",
+                                sig::floor_divide___Scalar>::call(self, other);
+}
+
+Tensor atan2_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnAtan2");
+    if (auto r = pair_op(self, other, api, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"atan2", sig::atan2>::call(self, other);
+}
+
+Tensor& atan2__kernel(Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnInplaceAtan2");
+    if (auto r = pair_op(self, other, api, self)) return self;
+    return cpu_fallback::Kernel<"atan2_", sig::atan2_>::call(self, other);
+}
+
+Tensor hypot_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnHypot");
+    if (auto r = pair_op(self, other, api, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"hypot", sig::hypot>::call(self, other);
+}
+
+Tensor& hypot__kernel(Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnInplaceHypot");
+    if (auto r = pair_op(self, other, api, self)) return self;
+    return cpu_fallback::Kernel<"hypot_", sig::hypot_>::call(self, other);
+}
+
+// -- lerp --------------------------------------------------------------------
+
+// ``self + weight * (end - self)``: the device subtracts, scales and adds; the
+// weight may be a constant or a broadcast tensor.
+Tensor lerp_scalar_kernel(const Tensor& self, const Tensor& end, const Scalar& weight) {
+    if (auto diff = binary(end, self, 1.0, BinOp::Sub, std::nullopt)) {
+        if (auto scaled = scalar_op(*diff, weight.toDouble(), 1.0, BinOp::Mul, std::nullopt)) {
+            if (auto sum = binary(self, *scaled, 1.0, BinOp::Add, std::nullopt)) return *sum;
+        }
+    }
+    return cpu_fallback::Kernel<"lerp", sig::lerp>::call(self, end, weight);
+}
+
+Tensor lerp_tensor_kernel(const Tensor& self, const Tensor& end, const Tensor& weight) {
+    if (auto diff = binary(end, self, 1.0, BinOp::Sub, std::nullopt)) {
+        if (auto scaled = binary(*diff, weight, 1.0, BinOp::Mul, std::nullopt)) {
+            if (auto sum = binary(self, *scaled, 1.0, BinOp::Add, std::nullopt)) return *sum;
+        }
+    }
+    return cpu_fallback::Kernel<"lerp.Tensor", sig::lerp__Tensor>::call(self, end, weight);
+}
+
+Tensor& lerp__scalar_kernel(Tensor& self, const Tensor& end, const Scalar& weight) {
+    const Tensor result = lerp_scalar_kernel(self, end, weight);
+    if (result.device().is_privateuse1() && result.dtype() == self.dtype() &&
+        result.sizes().vec() == self.sizes().vec()) {
+        strided_copy(self, result);
+        return self;
+    }
+    return cpu_fallback::Kernel<"lerp_.Scalar", sig::lerp___Scalar>::call(self, end, weight);
+}
+
+Tensor& lerp__tensor_kernel(Tensor& self, const Tensor& end, const Tensor& weight) {
+    const Tensor result = lerp_tensor_kernel(self, end, weight);
+    if (result.device().is_privateuse1() && result.dtype() == self.dtype() &&
+        result.sizes().vec() == self.sizes().vec()) {
+        strided_copy(self, result);
+        return self;
+    }
+    return cpu_fallback::Kernel<"lerp_.Tensor", sig::lerp___Tensor>::call(self, end, weight);
+}
+
+// -- addcmul / addcdiv -------------------------------------------------------
+
+// The result dtype of three operands, with the same host-scalar allowances as
+// ``binary_result_dtype``.
+DType combine_dtype(DType d, const Tensor& t) {
+    if (t.dtype() == d) return d;
+    if (t.dim() == 0) {
+        const bool same_kind = isFloatingType(d) == isFloatingType(t.dtype()) &&
+                               (d == DType::Bool) == (t.dtype() == DType::Bool);
+        if (same_kind || (isFloatingType(d) && !isFloatingType(t.dtype()))) return d;
+    }
+    return promoteTypes(d, t.dtype());
+}
+
+std::optional<Tensor> triple_op(const Tensor& self, const Tensor& tensor1, const Tensor& tensor2,
+                                const Scalar& value, const OpApi& api,
+                                const std::optional<Tensor>& out) {
+    if (!self.device().is_privateuse1() || !tensor1.device().is_privateuse1() ||
+        !tensor2.device().is_privateuse1()) {
+        return std::nullopt;
+    }
+    if (self.dim() > kMaxAclDims || tensor1.dim() > kMaxAclDims ||
+        tensor2.dim() > kMaxAclDims) {
+        return std::nullopt;
+    }
+    if (has_negative_stride(self) || has_negative_stride(tensor1) ||
+        has_negative_stride(tensor2)) {
+        return std::nullopt;
+    }
+    if (!api.valid()) return std::nullopt;
+    const DType dtype = combine_dtype(binary_result_dtype(self, tensor1), tensor2);
+    if (!is_native_float(dtype)) return std::nullopt;
+    const std::vector<int64_t> shape =
+        broadcast_shapes(self.sizes(), tensor1.sizes(), tensor2.sizes());
+    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    const bool inplace = out.has_value();
+    if (inplace && (!out->device().is_privateuse1() || out->dtype() != dtype ||
+                    out->sizes().vec() != shape)) {
+        return std::nullopt;
+    }
+    const int index = index_of(self.device());
+    Tensor result = inplace ? *out : empty_on(shape, dtype, index);
+    if (result.numel() == 0) return result;
+    const bool strided_target = inplace && !result.is_contiguous();
+    Tensor target = strided_target ? empty_on(shape, dtype, index) : result;
+    const bool direct = inplace && !strided_target;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(compute_operand(self, dtype));
+    const AclTensorRef t1r = args.tensor(compute_operand(tensor1, dtype));
+    const AclTensorRef t2r = args.tensor(compute_operand(tensor2, dtype));
+    const AclTensorRef tr = direct ? sr : args.tensor(target);
+    api.run(index, sr, t1r, t2r, args.scalar(value, dtype), tr);
+    if (direct) return result;
+    if (strided_target) strided_copy(result, target);
+    return result;
+}
+
+Tensor addcmul_kernel(const Tensor& self, const Tensor& tensor1, const Tensor& tensor2,
+                      const Scalar& value) {
+    static const OpApi api("aclnnAddcmul");
+    if (auto r = triple_op(self, tensor1, tensor2, value, api, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"addcmul", sig::addcmul>::call(self, tensor1, tensor2, value);
+}
+
+Tensor& addcmul__kernel(Tensor& self, const Tensor& tensor1, const Tensor& tensor2,
+                        const Scalar& value) {
+    static const OpApi api("aclnnInplaceAddcmul");
+    if (triple_op(self, tensor1, tensor2, value, api, self)) return self;
+    return cpu_fallback::Kernel<"addcmul_", sig::addcmul_>::call(self, tensor1, tensor2, value);
+}
+
+Tensor addcdiv_kernel(const Tensor& self, const Tensor& tensor1, const Tensor& tensor2,
+                      const Scalar& value) {
+    static const OpApi api("aclnnAddcdiv");
+    if (auto r = triple_op(self, tensor1, tensor2, value, api, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"addcdiv", sig::addcdiv>::call(self, tensor1, tensor2, value);
+}
+
+Tensor& addcdiv__kernel(Tensor& self, const Tensor& tensor1, const Tensor& tensor2,
+                        const Scalar& value) {
+    static const OpApi api("aclnnInplaceAddcdiv");
+    if (triple_op(self, tensor1, tensor2, value, api, self)) return self;
+    return cpu_fallback::Kernel<"addcdiv_", sig::addcdiv_>::call(self, tensor1, tensor2, value);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
@@ -958,6 +1362,36 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("mul.Scalar", static_cast<sig::mul__Scalar*>(&mul_scalar_kernel));
     m.impl("div.Scalar", static_cast<sig::div__Scalar*>(&div_scalar_kernel));
     m.impl("add_.Scalar", static_cast<sig::add___Scalar*>(&add__scalar_kernel));
+    m.impl("sub_.Scalar", static_cast<sig::sub___Scalar*>(&sub__scalar_kernel));
+    m.impl("fmod.Tensor", static_cast<sig::fmod__Tensor*>(&fmod_tensor_kernel));
+    m.impl("fmod.Scalar", static_cast<sig::fmod__Scalar*>(&fmod_scalar_kernel));
+    m.impl("fmod_.Tensor", static_cast<sig::fmod___Tensor*>(&fmod__tensor_kernel));
+    m.impl("fmod_.Scalar", static_cast<sig::fmod___Scalar*>(&fmod__scalar_kernel));
+    m.impl("remainder.Tensor", static_cast<sig::remainder__Tensor*>(&remainder_tensor_kernel));
+    m.impl("remainder.Scalar", static_cast<sig::remainder__Scalar*>(&remainder_scalar_kernel));
+    m.impl("remainder.Scalar_Tensor",
+           static_cast<sig::remainder__Scalar_Tensor*>(&remainder_scalar_tensor_kernel));
+    m.impl("remainder_.Tensor", static_cast<sig::remainder___Tensor*>(&remainder__tensor_kernel));
+    m.impl("remainder_.Scalar", static_cast<sig::remainder___Scalar*>(&remainder__scalar_kernel));
+    m.impl("pow.Tensor_Tensor", static_cast<sig::pow__Tensor_Tensor*>(&pow_tensor_tensor_kernel));
+    m.impl("pow.Scalar", static_cast<sig::pow__Scalar*>(&pow_scalar_tensor_kernel));
+    m.impl("pow_.Scalar", static_cast<sig::pow___Scalar*>(&pow__scalar_kernel));
+    m.impl("pow_.Tensor", static_cast<sig::pow___Tensor*>(&pow__tensor_kernel));
+    m.impl("greater", static_cast<sig::greater*>(&gt_tensor_kernel));
+    m.impl("greater.Tensor", static_cast<sig::greater__Tensor*>(&gt_tensor_kernel));
+    m.impl("greater.Scalar", static_cast<sig::greater__Scalar*>(&gt_scalar_kernel));
+    m.impl("less", static_cast<sig::less*>(&lt_tensor_kernel));
+    m.impl("less.Tensor", static_cast<sig::less__Tensor*>(&lt_tensor_kernel));
+    m.impl("less.Scalar", static_cast<sig::less__Scalar*>(&lt_scalar_kernel));
+    m.impl("greater_equal", static_cast<sig::greater_equal*>(&ge_tensor_kernel));
+    m.impl("greater_equal.Tensor", static_cast<sig::greater_equal__Tensor*>(&ge_tensor_kernel));
+    m.impl("greater_equal.Scalar", static_cast<sig::greater_equal__Scalar*>(&ge_scalar_kernel));
+    m.impl("less_equal", static_cast<sig::less_equal*>(&le_tensor_kernel));
+    m.impl("less_equal.Tensor", static_cast<sig::less_equal__Tensor*>(&le_tensor_kernel));
+    m.impl("less_equal.Scalar", static_cast<sig::less_equal__Scalar*>(&le_scalar_kernel));
+    m.impl("not_equal", static_cast<sig::not_equal*>(&ne_tensor_kernel));
+    m.impl("not_equal.Tensor", static_cast<sig::not_equal__Tensor*>(&ne_tensor_kernel));
+    m.impl("not_equal.Scalar", static_cast<sig::not_equal__Scalar*>(&ne_scalar_kernel));
     m.impl("mul_.Scalar", static_cast<sig::mul___Scalar*>(&mul__scalar_kernel));
     m.impl("div_.Scalar", static_cast<sig::div___Scalar*>(&div__scalar_kernel));
     m.impl("pow.Tensor_Scalar", static_cast<sig::pow__Tensor_Scalar*>(&pow_scalar_kernel));
@@ -991,6 +1425,24 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("logaddexp2", static_cast<sig::logaddexp2*>(&logaddexp2_kernel));
     m.impl("addr", static_cast<sig::addr*>(&addr_kernel));
     m.impl("addr_", static_cast<sig::addr_*>(&addr__kernel));
+    m.impl("floor_divide", static_cast<sig::floor_divide*>(&floor_divide_kernel));
+    m.impl("floor_divide_", static_cast<sig::floor_divide___Tensor*>(&floor_divide__kernel));
+    m.impl("floor_divide.Scalar",
+           static_cast<sig::floor_divide__Scalar*>(&floor_divide_scalar_kernel));
+    m.impl("floor_divide_.Scalar",
+           static_cast<sig::floor_divide___Scalar*>(&floor_divide__scalar_kernel));
+    m.impl("atan2", static_cast<sig::atan2*>(&atan2_kernel));
+    m.impl("atan2_", static_cast<sig::atan2_*>(&atan2__kernel));
+    m.impl("hypot", static_cast<sig::hypot*>(&hypot_kernel));
+    m.impl("hypot_", static_cast<sig::hypot_*>(&hypot__kernel));
+    m.impl("lerp", static_cast<sig::lerp*>(&lerp_scalar_kernel));
+    m.impl("lerp.Tensor", static_cast<sig::lerp__Tensor*>(&lerp_tensor_kernel));
+    m.impl("lerp_.Scalar", static_cast<sig::lerp___Scalar*>(&lerp__scalar_kernel));
+    m.impl("lerp_.Tensor", static_cast<sig::lerp___Tensor*>(&lerp__tensor_kernel));
+    m.impl("addcmul", static_cast<sig::addcmul*>(&addcmul_kernel));
+    m.impl("addcmul_", static_cast<sig::addcmul_*>(&addcmul__kernel));
+    m.impl("addcdiv", static_cast<sig::addcdiv*>(&addcdiv_kernel));
+    m.impl("addcdiv_", static_cast<sig::addcdiv_*>(&addcdiv__kernel));
 }
 
 } // namespace npu
