@@ -334,6 +334,208 @@ Tensor avg_pool2d_backward_kernel(const Tensor& grad_output, const Tensor& input
     return dx;
 }
 
+// -- pooling in three dimensions --------------------------------------------
+
+// The geometry of a 3-d pooling window: the output size the input, kernel,
+// stride, padding and dilation imply, and those parameters with their
+// defaults filled in.
+struct PoolGeometry3D {
+    int64_t N = 0, C = 0, D_in = 0, H_in = 0, W_in = 0;
+    int64_t kD = 0, kH = 0, kW = 0;
+    int64_t sD = 0, sH = 0, sW = 0;
+    int64_t pD = 0, pH = 0, pW = 0;
+    int64_t dD = 0, dH = 0, dW = 0;
+    int64_t D_out = 0, H_out = 0, W_out = 0;
+};
+
+// One component of the windowed extent.  A padded extent divides away evenly
+// under floor rounding; the ceiling form keeps the tail window when the
+// window reaches into it.
+int64_t pool_extent(int64_t in, int64_t k, int64_t s, int64_t p, int64_t d, bool ceil_mode) {
+    int64_t out;
+    if (ceil_mode) {
+        out = static_cast<int64_t>(
+                  std::ceil(static_cast<double>(in + 2 * p - d * (k - 1)) / s)) +
+              1;
+    } else {
+        out = (in + 2 * p - d * (k - 1) - 1) / s + 1;
+    }
+    return out < 1 ? 1 : out;
+}
+
+bool pool_geometry3d(const Tensor& input, const std::vector<int64_t>& kernel_size,
+                     const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+                     const std::vector<int64_t>& dilation, bool ceil_mode,
+                     PoolGeometry3D* g) {
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) ||
+        input.dim() != 5 || has_negative_stride(input)) {
+        return false;
+    }
+    g->N = input.sizes()[0];
+    g->C = input.sizes()[1];
+    g->D_in = input.sizes()[2];
+    g->H_in = input.sizes()[3];
+    g->W_in = input.sizes()[4];
+    g->kD = kernel_size.empty() ? g->D_in : kernel_size[0];
+    g->kH = kernel_size.size() > 1 ? kernel_size[1] : g->kD;
+    g->kW = kernel_size.size() > 2 ? kernel_size[2] : g->kH;
+    g->sD = stride.empty() ? g->kD : stride[0];
+    g->sH = stride.size() > 1 ? stride[1] : g->sD;
+    g->sW = stride.size() > 2 ? stride[2] : g->sH;
+    g->pD = padding.empty() ? 0 : padding[0];
+    g->pH = padding.size() > 1 ? padding[1] : g->pD;
+    g->pW = padding.size() > 2 ? padding[2] : g->pH;
+    g->dD = dilation.empty() ? 1 : dilation[0];
+    g->dH = dilation.size() > 1 ? dilation[1] : g->dD;
+    g->dW = dilation.size() > 2 ? dilation[2] : g->dH;
+    g->D_out = pool_extent(g->D_in, g->kD, g->sD, g->pD, g->dD, ceil_mode);
+    g->H_out = pool_extent(g->H_in, g->kH, g->sH, g->pH, g->dH, ceil_mode);
+    g->W_out = pool_extent(g->W_in, g->kW, g->sW, g->pW, g->dW, ceil_mode);
+    return true;
+}
+
+std::vector<int64_t> pool3d_out_shape(const PoolGeometry3D& g) {
+    return {g.N, g.C, g.D_out, g.H_out, g.W_out};
+}
+
+Tensor avg_pool3d_kernel(const Tensor& input, const std::vector<int64_t>& kernel_size,
+                         const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+                         bool ceil_mode, bool count_include_pad,
+                         ::std::optional<int64_t> divisor_override) {
+    static const OpApi api("aclnnAvgPool3d");
+    PoolGeometry3D g;
+    if (!pool_geometry3d(input, kernel_size, stride, padding, {}, ceil_mode, &g) ||
+        !api.valid()) {
+        return cpu_fallback::Kernel<"avg_pool3d", sig::avg_pool3d>::call(
+            input, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override);
+    }
+    const int index = index_of(input.device());
+    Tensor out = empty_on(pool3d_out_shape(g), input.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ir = args.tensor(input);
+    const AclIntArrayRef kr = args.ints({g.kD, g.kH, g.kW});
+    const AclIntArrayRef strr = args.ints({g.sD, g.sH, g.sW});
+    const AclIntArrayRef padr = args.ints({g.pD, g.pH, g.pW});
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, ir, kr, strr, padr, ceil_mode, count_include_pad,
+            divisor_override.value_or(0), outr);
+    return out;
+}
+
+Tensor avg_pool3d_backward_kernel(const Tensor& grad_output, const Tensor& input,
+                                  const std::vector<int64_t>& kernel_size,
+                                  const std::vector<int64_t>& stride,
+                                  const std::vector<int64_t>& padding, bool ceil_mode,
+                                  bool count_include_pad,
+                                  ::std::optional<int64_t> divisor_override) {
+    static const OpApi api("aclnnAvgPool3dBackward");
+    PoolGeometry3D g;
+    if (!pool_geometry3d(input, kernel_size, stride, padding, {}, ceil_mode, &g) || !api.valid() ||
+        grad_output.dtype() != input.dtype() ||
+        grad_output.sizes().vec() != pool3d_out_shape(g)) {
+        return cpu_fallback::Kernel<"avg_pool3d_backward", sig::avg_pool3d_backward>::call(
+            grad_output, input, kernel_size, stride, padding, ceil_mode, count_include_pad,
+            divisor_override);
+    }
+    const int index = index_of(input.device());
+    const Tensor dy = compute_operand(grad_output, input.dtype());
+    const Tensor x = compute_operand(input, input.dtype());
+    Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor(dy);
+    const AclTensorRef xr = args.tensor(x);
+    const AclIntArrayRef kr = args.ints({g.kD, g.kH, g.kW});
+    const AclIntArrayRef strr = args.ints({g.sD, g.sH, g.sW});
+    const AclIntArrayRef padr = args.ints({g.pD, g.pH, g.pW});
+    const AclTensorRef dxr = args.tensor(dx);
+    api.run(index, dyr, xr, kr, strr, padr, ceil_mode, count_include_pad,
+            divisor_override.value_or(0), dxr);
+    return dx;
+}
+
+// Both max-pool forms publish the window indices alongside the values; the
+// plain form drops them.
+std::tuple<Tensor, Tensor> max_pool3d_indices_kernel(
+    const Tensor& input, const std::vector<int64_t>& kernel_size,
+    const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation, bool ceil_mode) {
+    static const OpApi api("aclnnMaxPool3dWithArgmax");
+    PoolGeometry3D g;
+    if (!pool_geometry3d(input, kernel_size, stride, padding, dilation, ceil_mode, &g) ||
+        !api.valid()) {
+        return cpu_fallback::Kernel<"max_pool3d_with_indices",
+                                    sig::max_pool3d_with_indices>::call(
+            input, kernel_size, stride, padding, dilation, ceil_mode);
+    }
+    const int index = index_of(input.device());
+    const std::vector<int64_t> shape = pool3d_out_shape(g);
+    Tensor out = empty_on(shape, input.dtype(), index);
+    Tensor idx = empty_on(shape, DType::Int32, index);
+    if (out.numel() == 0) return {out, cast_on_device(idx, DType::Int64)};
+    AclArgs args;
+    const AclTensorRef ir = args.tensor(input);
+    const AclIntArrayRef kr = args.ints({g.kD, g.kH, g.kW});
+    const AclIntArrayRef strr = args.ints({g.sD, g.sH, g.sW});
+    const AclIntArrayRef padr = args.ints({g.pD, g.pH, g.pW});
+    const AclIntArrayRef dilr = args.ints({g.dD, g.dH, g.dW});
+    const AclTensorRef outr = args.tensor(out);
+    const AclTensorRef idxr = args.tensor(idx);
+    api.run(index, ir, kr, strr, padr, dilr, ceil_mode, outr, idxr);
+    return {out, cast_on_device(idx, DType::Int64)};
+}
+
+Tensor max_pool3d_kernel(const Tensor& input, const std::vector<int64_t>& kernel_size,
+                         const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+                         const std::vector<int64_t>& dilation, bool ceil_mode) {
+    PoolGeometry3D g;
+    if (!pool_geometry3d(input, kernel_size, stride, padding, dilation, ceil_mode, &g)) {
+        return cpu_fallback::Kernel<"max_pool3d", sig::max_pool3d>::call(
+            input, kernel_size, stride, padding, dilation, ceil_mode);
+    }
+    const auto [values, indices] = max_pool3d_indices_kernel(
+        input, kernel_size, stride, padding, dilation, ceil_mode);
+    (void)indices;
+    return values;
+}
+
+Tensor max_pool3d_with_indices_backward_kernel(
+    const Tensor& grad_output, const Tensor& input, const std::vector<int64_t>& kernel_size,
+    const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation, bool ceil_mode,
+    const std::optional<Tensor>& indices) {
+    static const OpApi api("aclnnMaxPool3dWithArgmaxBackward");
+    PoolGeometry3D g;
+    const bool have_indices = indices.has_value() && indices->device().is_privateuse1();
+    if (!pool_geometry3d(input, kernel_size, stride, padding, dilation, ceil_mode, &g) ||
+        !api.valid() || !have_indices || grad_output.dtype() != input.dtype() ||
+        grad_output.sizes().vec() != pool3d_out_shape(g) ||
+        indices->sizes().vec() != grad_output.sizes().vec()) {
+        return cpu_fallback::Kernel<"max_pool3d_with_indices_backward",
+                                    sig::max_pool3d_with_indices_backward>::call(
+            grad_output, input, kernel_size, stride, padding, dilation, ceil_mode, indices);
+    }
+    const int index = index_of(input.device());
+    const Tensor dy = compute_operand(grad_output, input.dtype());
+    const Tensor x = compute_operand(input, input.dtype());
+    const Tensor idx = indices->dtype() == DType::Int32
+                           ? *indices
+                           : cast_on_device(*indices, DType::Int32);
+    Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor(dy);
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef idxr = args.tensor(idx);
+    const AclIntArrayRef kr = args.ints({g.kD, g.kH, g.kW});
+    const AclIntArrayRef strr = args.ints({g.sD, g.sH, g.sW});
+    const AclIntArrayRef padr = args.ints({g.pD, g.pH, g.pW});
+    const AclIntArrayRef dilr = args.ints({g.dD, g.dH, g.dW});
+    const AclTensorRef dxr = args.tensor(dx);
+    api.run(index, dyr, xr, idxr, kr, strr, padr, dilr, ceil_mode, dxr);
+    return dx;
+}
 // -- adaptive pooling -------------------------------------------------------
 
 // ``output_size`` names the spatial size of the result; a zero stands for the
@@ -1176,6 +1378,15 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("avg_pool2d", static_cast<sig::avg_pool2d*>(&avg_pool2d_kernel));
     m.impl("avg_pool2d_backward",
            static_cast<sig::avg_pool2d_backward*>(&avg_pool2d_backward_kernel));
+    m.impl("avg_pool3d", static_cast<sig::avg_pool3d*>(&avg_pool3d_kernel));
+    m.impl("avg_pool3d_backward",
+           static_cast<sig::avg_pool3d_backward*>(&avg_pool3d_backward_kernel));
+    m.impl("max_pool3d", static_cast<sig::max_pool3d*>(&max_pool3d_kernel));
+    m.impl("max_pool3d_with_indices",
+           static_cast<sig::max_pool3d_with_indices*>(&max_pool3d_indices_kernel));
+    m.impl("max_pool3d_with_indices_backward",
+           static_cast<sig::max_pool3d_with_indices_backward*>(
+               &max_pool3d_with_indices_backward_kernel));
     m.impl("adaptive_avg_pool2d",
            static_cast<sig::adaptive_avg_pool2d*>(&adaptive_avg_pool2d_kernel));
     m.impl("adaptive_avg_pool2d_backward",
