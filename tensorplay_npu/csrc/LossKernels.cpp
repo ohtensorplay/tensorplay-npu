@@ -231,6 +231,68 @@ Tensor binary_cross_entropy_with_logits_kernel(const Tensor& self, const Tensor&
     return out;
 }
 
+// The gradient of the logit-fused form: the same weighted plane the forward
+// pass reads, differentiated with respect to either operand.  The operator
+// differs only in which operand it answers about, so one launch body serves
+// both.
+std::optional<Tensor> bce_logits_grad_on_device(const Tensor& grad_output, const Tensor& self,
+                                                const Tensor& target,
+                                                const std::optional<Tensor>& weight,
+                                                const std::optional<Tensor>& pos_weight,
+                                                int64_t reduction, const OpApi& api) {
+    const bool companion = loss_companion(weight, self.dtype()) &&
+                           loss_companion(pos_weight, self.dtype());
+    if (!loss_pair(self, target) || !loss_companion(grad_output, self.dtype()) ||
+        grad_output.dtype() != self.dtype() || !companion || !loss_reduction(reduction) ||
+        !api.valid()) {
+        return std::nullopt;
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    std::vector<int64_t> shape = broadcast_shapes(self.sizes().vec(), target.sizes().vec());
+    shape = broadcast_shapes(shape, grad_output.sizes().vec());
+    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    Tensor out = empty_on(shape, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef gr = args.tensor(grad_output);
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef tr = args.tensor(target);
+    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
+    const AclMaybeTensorRef pwr = args.maybe_tensor(pos_weight);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, gr, sr, tr, wr, pwr, reduction, outr);
+    return out;
+}
+
+Tensor binary_cross_entropy_with_logits_backward_kernel(
+    const Tensor& grad_output, const Tensor& self, const Tensor& target,
+    const std::optional<Tensor>& weight, const std::optional<Tensor>& pos_weight,
+    int64_t reduction) {
+    static const OpApi api("aclnnBinaryCrossEntropyWithLogitsBackward");
+    if (auto result = bce_logits_grad_on_device(grad_output, self, target, weight, pos_weight,
+                                                reduction, api)) {
+        return *result;
+    }
+    return cpu_fallback::Kernel<"binary_cross_entropy_with_logits_backward",
+                                sig::binary_cross_entropy_with_logits_backward>::call(
+        grad_output, self, target, weight, pos_weight, reduction);
+}
+
+Tensor binary_cross_entropy_with_logits_target_backward_kernel(
+    const Tensor& grad_output, const Tensor& self, const Tensor& target,
+    const std::optional<Tensor>& weight, const std::optional<Tensor>& pos_weight,
+    int64_t reduction) {
+    static const OpApi api("aclnnBinaryCrossEntropyWithLogitsTargetBackward");
+    if (auto result = bce_logits_grad_on_device(grad_output, self, target, weight, pos_weight,
+                                                reduction, api)) {
+        return *result;
+    }
+    return cpu_fallback::Kernel<"binary_cross_entropy_with_logits_target_backward",
+                                sig::binary_cross_entropy_with_logits_target_backward>::call(
+        grad_output, self, target, weight, pos_weight, reduction);
+}
+
 Tensor mse_loss_backward_kernel(const Tensor& grad_output, const Tensor& self,
                                 const Tensor& target, int64_t reduction) {
     static const OpApi api("aclnnMseLossBackward");
@@ -272,6 +334,12 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
     m.impl("binary_cross_entropy_with_logits",
            static_cast<sig::binary_cross_entropy_with_logits*>(
                &binary_cross_entropy_with_logits_kernel));
+    m.impl("binary_cross_entropy_with_logits_backward",
+           static_cast<sig::binary_cross_entropy_with_logits_backward*>(
+               &binary_cross_entropy_with_logits_backward_kernel));
+    m.impl("binary_cross_entropy_with_logits_target_backward",
+           static_cast<sig::binary_cross_entropy_with_logits_target_backward*>(
+               &binary_cross_entropy_with_logits_target_backward_kernel));
     m.impl("mse_loss_backward",
            static_cast<sig::mse_loss_backward*>(&mse_loss_backward_kernel));
 }
