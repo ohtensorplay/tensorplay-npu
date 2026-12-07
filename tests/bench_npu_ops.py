@@ -351,6 +351,19 @@ def main():
     cpu_ms, _ = bench(tp.linalg_cross, c1_cpu, c2_cpu, 1)
     report("linalg_cross(1024,3) dim=1", npu_ms, cpu_ms)
 
+    x3 = tp.randn(2, 4, 16, 32, 32, device="npu")
+    w3 = tp.randn(8, 4, 3, 3, 3, device="npu")
+    x3_cpu, w3_cpu = x3.cpu(), w3.cpu()
+    npu_ms, _ = bench(F.conv3d, x3, w3)
+    cpu_ms, _ = bench(F.conv3d, x3_cpu, w3_cpu)
+    report("conv3d(2,4,16,32,32) <- (8,4,3,3,3)", npu_ms, cpu_ms)
+
+    px = tp.randn(4096, 256, device="npu")
+    px_cpu = px.cpu()
+    npu_ms, _ = bench(tp.pdist, px, 2.0)
+    cpu_ms, _ = bench(tp.pdist, px_cpu, 2.0)
+    report("pdist(4096,256)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

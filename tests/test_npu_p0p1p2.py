@@ -1615,3 +1615,25 @@ def test_linalg_cross():
     y = rand(1, 4, 3, seed=1, dtype=tp.float32)
     close(tp.linalg_cross(x.to("npu"), y.to("npu"), dim=2),
           tp.linalg_cross(x, y, dim=2), 1e-5, "linalg_cross broadcast")
+
+
+# -- P18: three-dimensional convolution and pairwise distances ----------------
+
+def test_conv3d(dtype, tol):
+    x = rand(2, 3, 6, 7, 8, dtype=dtype)
+    w = rand(4, 3, 3, 3, 3, seed=1, dtype=dtype)
+    b = rand(4, seed=2, dtype=dtype)
+    got = F.conv3d(x.to("npu"), w.to("npu"), b.to("npu"), stride=2, padding=1)
+    want = F.conv3d(x, w, b, stride=2, padding=1)
+    close(got, want, tol, "conv3d")
+
+    got = F.conv3d(x.to("npu"), w.to("npu"), None, dilation=2)
+    want = F.conv3d(x, w, None, dilation=2)
+    close(got, want, tol, "conv3d dilation")
+
+
+def test_pdist():
+    x = rand(8, 5, dtype=tp.float32)
+    for p in (1.0, 2.0, 3.0, float("inf")):
+        close(tp.pdist(x.to("npu"), p), tp.pdist(x, p), 1e-4, "pdist p=%s" % p)
+    close(tp.pdist(x[:1].to("npu"), 2), tp.pdist(x[:1], 2), 1e-4, "pdist single row")
