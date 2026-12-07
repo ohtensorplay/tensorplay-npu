@@ -1693,3 +1693,26 @@ def test_circular_pad():
     hn = x.clone().requires_grad_(True)
     F.pad(hn, (1, 1, 1, 1), mode="circular").sum().backward()
     close(dn.grad, hn.grad, 1e-5, "circular pad backward")
+
+
+# -- P21: masked fill with a constant and with a tensor value -----------------
+
+def test_masked_fill_value_forms():
+    x = rand(4, 6, dtype=tp.float32)
+    mask = x > 0
+    dn = x.to("npu")
+    hn = x.clone()
+    close(tp.masked_fill(dn, mask.to("npu"), -1.5), tp.masked_fill(hn, mask, -1.5),
+          1e-5, "masked_fill.Scalar")
+    close(tp.masked_fill(dn, mask.to("npu"), tp.tensor(2.5).to("npu")),
+          tp.masked_fill(hn, mask, tp.tensor(2.5)), 1e-5, "masked_fill.Tensor")
+    dn2 = x.to("npu")
+    dn2.masked_fill_(mask.to("npu"), -1.5)
+    hn2 = x.clone()
+    hn2.masked_fill_(mask, -1.5)
+    close(dn2, hn2, 1e-5, "masked_fill_.Scalar")
+    dn3 = x.to("npu")
+    dn3.masked_fill_(mask.to("npu"), tp.tensor(2.5).to("npu"))
+    hn3 = x.clone()
+    hn3.masked_fill_(mask, tp.tensor(2.5))
+    close(dn3, hn3, 1e-5, "masked_fill_.Tensor")
