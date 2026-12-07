@@ -211,9 +211,36 @@ AclArgs::~AclArgs() {
     for (aclScalar* scalar : scalars_) aclDestroyScalar(scalar);
     for (aclIntArray* array : arrays_) aclDestroyIntArray(array);
     for (aclBoolArray* array : bool_arrays_) aclDestroyBoolArray(array);
+    for (aclTensorList* list : tensor_lists_) aclDestroyTensorList(list);
 }
 
 AclTensorRef AclArgs::tensor(const Tensor& t) {
+    return tensor_format(t, ACL_FORMAT_ND);
+}
+
+AclTensorRef AclArgs::tensor_0d(const Tensor& t) {
+    TP_CHECK(t.dim() == 0, "tensor_0d requires a 0-d tensor, got rank ", t.dim());
+    TP_CHECK(t.device().is_privateuse1(), "aclnn operand is not a device tensor");
+    aclDataType data_type = ACL_DT_UNDEFINED;
+    TP_CHECK(acl_dtype_of(t.dtype(), &data_type), "no acl element type for ", t.dtype());
+    const Storage& storage = t.impl()->storage();
+    const int64_t storage_elems = static_cast<int64_t>(storage.nbytes() / t.itemsize());
+    aclTensor* created = aclCreateTensor(
+        nullptr, 0, data_type, nullptr, static_cast<int64_t>(t.impl()->storage_offset()),
+        ACL_FORMAT_ND, &storage_elems, 1, const_cast<void*>(storage.data()));
+    TP_CHECK(created != nullptr, "aclCreateTensor failed for 0-d ", t.dtype());
+    tensors_.push_back(created);
+    AclTensorRef view;
+    view.ptr = created;
+    view.storage = const_cast<void*>(storage.data());
+    view.dtype = t.dtype();
+    view.storage_offset = static_cast<int64_t>(t.impl()->storage_offset());
+    view.storage_elems = storage_elems;
+    view.ndim = 0;
+    return view;
+}
+
+AclTensorRef AclArgs::tensor_format(const Tensor& t, aclFormat format) {
     TP_CHECK(t.device().is_privateuse1(), "aclnn operand is not a device tensor");
     TP_CHECK(t.dim() <= kMaxAclDims, "rank ", t.dim(), " exceeds the acl tensor limit");
     aclDataType data_type = ACL_DT_UNDEFINED;
@@ -242,7 +269,7 @@ AclTensorRef AclArgs::tensor(const Tensor& t) {
     const int64_t storage_elems = static_cast<int64_t>(storage.nbytes() / t.itemsize());
     aclTensor* created = aclCreateTensor(
         dims, static_cast<uint64_t>(ndim), data_type, strides,
-        static_cast<int64_t>(t.impl()->storage_offset()), ACL_FORMAT_ND, &storage_elems, 1,
+        static_cast<int64_t>(t.impl()->storage_offset()), format, &storage_elems, 1,
         const_cast<void*>(storage.data()));
     TP_CHECK(created != nullptr, "aclCreateTensor failed for ", t.dtype(), " rank ", t.dim());
     tensors_.push_back(created);
@@ -339,9 +366,15 @@ AclIntArrayRef AclArgs::ints(const std::vector<int64_t>& values) {
     aclIntArray* created = aclCreateIntArray(values.data(), values.size());
     TP_CHECK(created != nullptr, "aclCreateIntArray failed");
     arrays_.push_back(created);
+    // Keep our own copy: the descriptor copies the values, but the returned
+    // view is still read by the executor-cache hash after this call returns,
+    // and the caller may have passed a temporary vector.
+    int_storage_.push_back(std::unique_ptr<int64_t[]>(new int64_t[values.size() + 1]));
+    int64_t* storage = int_storage_.back().get();
+    for (size_t i = 0; i < values.size(); ++i) storage[i] = values[i];
     AclIntArrayRef view;
     view.ptr = created;
-    view.values = values.data();
+    view.values = storage;
     view.size = static_cast<int64_t>(values.size());
     return view;
 }
@@ -358,6 +391,40 @@ AclBoolArrayRef AclArgs::bools(const std::vector<bool>& values) {
     view.values = storage;
     view.size = static_cast<int64_t>(values.size());
     return view;
+}
+
+AclTensorListRef AclArgs::tensor_list(const std::vector<Tensor>& tensors) {
+    list_storage_.push_back(std::unique_ptr<std::vector<AclTensorRef>>(
+        new std::vector<AclTensorRef>()));
+    std::vector<AclTensorRef>& views = *list_storage_.back();
+    views.reserve(tensors.size());
+    std::vector<aclTensor*> elements;
+    elements.reserve(tensors.size());
+    for (const Tensor& t : tensors) {
+        views.push_back(tensor(t));
+        elements.push_back(views.back().ptr);
+    }
+    aclTensorList* created = aclCreateTensorList(elements.data(), elements.size());
+    TP_CHECK(created != nullptr, "aclCreateTensorList failed");
+    tensor_lists_.push_back(created);
+    AclTensorListRef view;
+    view.ptr = created;
+    view.tensors = views.data();
+    view.size = static_cast<int64_t>(views.size());
+    return view;
+}
+
+std::vector<int64_t> view_shape_of(const aclTensor* tensor) {
+    // ``aclGetViewShape`` hands the extents back in an array the caller frees.
+    using GetViewShape = int (*)(const aclTensor*, int64_t**, uint64_t*);
+    static GetViewShape fn = reinterpret_cast<GetViewShape>(op_api_symbol("aclGetViewShape"));
+    TP_CHECK(fn != nullptr, "aclGetViewShape is missing from the operator library");
+    int64_t* dims = nullptr;
+    uint64_t count = 0;
+    TP_CHECK(fn(tensor, &dims, &count) == 0, "aclGetViewShape failed: ", detail::acl_error());
+    std::vector<int64_t> shape(dims, dims + count);
+    delete[] dims;
+    return shape;
 }
 
 OpApi::OpApi(const char* name) : name_(name) {

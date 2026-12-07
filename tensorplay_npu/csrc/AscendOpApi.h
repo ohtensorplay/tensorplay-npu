@@ -8,7 +8,10 @@
 #include <aclnn/acl_meta.h>
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -90,6 +93,17 @@ struct AclBoolArrayRef {
     operator aclBoolArray*() const { return ptr; }
 };
 
+// A list argument (``aclTensorList``), used by operators such as cat that
+// read a variable number of tensors.  ``tensors`` points into storage owned
+// by the AclArgs that produced the view, so the executor-cache hash can keep
+// reading it after the call returns.
+struct AclTensorListRef {
+    aclTensorList* ptr = nullptr;
+    const AclTensorRef* tensors = nullptr;
+    int64_t size = 0;
+    operator aclTensorList*() const { return ptr; }
+};
+
 // An optional tensor argument: absent arguments hand the operator a null
 // pointer, which is how aclnn spells "not provided".
 struct AclMaybeTensorRef {
@@ -111,6 +125,11 @@ public:
     // that is a transposed or sliced view is read without a repack.  A
     // negative stride has no such descriptor and is refused.
     AclTensorRef tensor(const Tensor& t);
+    // Same as tensor() but with an explicit memory format (NCHW for conv/pooling).
+    AclTensorRef tensor_format(const Tensor& t, aclFormat format);
+    // Creates a true 0-d aclTensor (viewDimsNum=0) for operators that require
+    // a scalar output.  The tensor must be 0-d.
+    AclTensorRef tensor_0d(const Tensor& t);
     // ``t`` when it holds a value, a null pointer otherwise.
     AclMaybeTensorRef maybe_tensor(const std::optional<Tensor>& t);
     // ``value`` narrowed to ``dtype``.
@@ -120,13 +139,23 @@ public:
     AclIntArrayRef ints(const std::vector<int64_t>& values);
     // Boolean flags, for operators whose arguments are `bool[]`.
     AclBoolArrayRef bools(const std::vector<bool>& values);
+    // A variable-length tensor list, for operators that read `Tensor[]`.
+    AclTensorListRef tensor_list(const std::vector<Tensor>& tensors);
 
 private:
     std::vector<aclTensor*> tensors_;
     std::vector<aclScalar*> scalars_;
     std::vector<aclIntArray*> arrays_;
     std::vector<aclBoolArray*> bool_arrays_;
+    std::vector<aclTensorList*> tensor_lists_;
     std::vector<std::unique_ptr<bool[]>> bool_storage_;
+    // Each list's element views live in their own heap vector so a later
+    // descriptor does not move them.
+    std::vector<std::unique_ptr<std::vector<AclTensorRef>>> list_storage_;
+    // Owned copies of the int-array values.  The AclIntArrayRef keeps a
+    // pointer for the executor-cache hash, so the buffer must outlive the
+    // call even when the caller passed a temporary (``args.ints({0, 0})``).
+    std::vector<std::unique_ptr<int64_t[]>> int_storage_;
 };
 
 namespace detail {
@@ -154,6 +183,10 @@ struct acl_arg<AclBoolArrayRef> {
 template <>
 struct acl_arg<AclMaybeTensorRef> {
     using type = aclTensor*;
+};
+template <>
+struct acl_arg<AclTensorListRef> {
+    using type = aclTensorList*;
 };
 
 template <typename A>
@@ -194,6 +227,11 @@ inline void hash_arg(uint64_t& h, const AclBoolArrayRef& a) {
 inline void hash_arg(uint64_t& h, const AclMaybeTensorRef& t) {
     hash_mix(h, t.defined ? 1u : 0u);
     if (t.defined) hash_arg(h, t.tensor);
+}
+
+inline void hash_arg(uint64_t& h, const AclTensorListRef& l) {
+    hash_mix(h, static_cast<uint64_t>(l.size));
+    for (int64_t i = 0; i < l.size; ++i) hash_arg(h, l.tensors[i]);
 }
 
 inline void hash_arg(uint64_t& h, int64_t v) { hash_mix(h, static_cast<uint64_t>(v)); }
@@ -239,6 +277,9 @@ inline void note_tensor_addr(const ExecCacheApi& cache, const AclTensorRef& t) {
 inline void note_tensor_addr(const ExecCacheApi& cache, const AclMaybeTensorRef& t) {
     if (t.defined) cache.add_tensor_addr(t.tensor.storage);
 }
+inline void note_tensor_addr(const ExecCacheApi& cache, const AclTensorListRef& l) {
+    for (int64_t i = 0; i < l.size; ++i) cache.add_tensor_addr(l.tensors[i].storage);
+}
 template <typename... A>
 inline void note_tensor_addrs(const ExecCacheApi& cache, A... args) {
     (note_tensor_addr(cache, args), ...);
@@ -250,6 +291,19 @@ void* workspace_for(int index, uint64_t nbytes);
 inline const char* acl_error() {
     const char* message = aclGetRecentErrMsg();
     return message != nullptr ? message : "(no runtime message)";
+}
+
+// Opt-in launch tracing (TP_NPU_TRACE=1) prints where a call spends its
+// host time: the executor-cache lookup, the aclnn workspace query (phase one)
+// and the launch (phase two).  Compiled in, dormant unless the env is set.
+inline bool trace_enabled() {
+    static const bool on = std::getenv("TP_NPU_TRACE") != nullptr;
+    return on;
+}
+inline void trace_now(timespec* ts) { clock_gettime(CLOCK_MONOTONIC, ts); }
+inline double trace_us(const timespec& a, const timespec& b) {
+    return static_cast<double>(b.tv_sec - a.tv_sec) * 1e6 +
+           static_cast<double>(b.tv_nsec - a.tv_nsec) / 1e3;
 }
 
 } // namespace detail
@@ -265,6 +319,9 @@ public:
 
     template <typename... A>
     void run(int index, A... args) const {
+        const bool trace = detail::trace_enabled();
+        timespec t_start{}, t_hash{}, t_cache{}, t_phase1{}, t_phase2{};
+        if (trace) detail::trace_now(&t_start);
         DeviceGuard guard(index);
         aclrtStream stream = npu::stream(index);
         uint64_t key = 0xcbf29ce484222325ull;
@@ -274,6 +331,7 @@ public:
         (detail::hash_arg(key, args), ...);
         detail::hash_mix(key, static_cast<uint64_t>(index));
         detail::hash_mix(key, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stream)));
+        if (trace) detail::trace_now(&t_hash);
 
         const detail::ExecCacheApi& cache = detail::exec_cache_api();
         const bool cacheable = cacheable_ && cache.get != nullptr && cache.init != nullptr &&
@@ -288,6 +346,8 @@ public:
             cache.set_key(key);
             executor = cache.get(key, &workspace_size);
         }
+        if (trace) detail::trace_now(&t_cache);
+        const bool cache_hit = executor != nullptr;
         struct Release {
             const detail::ExecCacheApi* cache;
             bool live;
@@ -305,12 +365,85 @@ public:
                      " workspace query failed: ", detail::acl_error());
             TP_CHECK(executor != nullptr, "aclnn ", name_, " produced no executor");
         }
+        if (trace) {
+            detail::trace_now(&t_phase1);
+            if (!cache_hit && cacheable) {
+                uint64_t probe_ws = 0;
+                aclOpExecutor* probe = cache.get(key, &probe_ws);
+                std::fprintf(stderr,
+                             "[TPTRACE]   store-check %-18s key=%016llx stored=%d probe_ws=%llu\n",
+                             name_, static_cast<unsigned long long>(key), probe != nullptr ? 1 : 0,
+                             static_cast<unsigned long long>(probe_ws));
+            }
+        }
         void* workspace = workspace_size == 0 ? nullptr
                                               : detail::workspace_for(index, workspace_size);
         using Phase2 = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
         const aclnnStatus status =
             reinterpret_cast<Phase2>(execute_)(workspace, workspace_size, executor, stream);
         TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_, " failed: ", detail::acl_error());
+        if (trace) {
+            detail::trace_now(&t_phase2);
+            static thread_local int printed = 0;
+            if (printed < 40) {
+                std::fprintf(
+                    stderr,
+                    "[TPTRACE] %-22s key=%016llx cacheable=%d hit=%d hash=%.2fus cache=%.2fus "
+                    "phase1=%.2fus phase2=%.2fus total=%.2fus\n",
+                    name_, static_cast<unsigned long long>(key), cacheable ? 1 : 0,
+                    cache_hit ? 1 : 0,
+                    detail::trace_us(t_start, t_hash), detail::trace_us(t_hash, t_cache),
+                    detail::trace_us(t_cache, t_phase1), detail::trace_us(t_phase1, t_phase2),
+                    detail::trace_us(t_start, t_phase2));
+                ++printed;
+            }
+        }
+    }
+
+    // Launches an operator whose output extents the device only decides while
+    // it runs (masked_select, nonzero, unique).  The call waits for the device
+    // before returning, so the caller can read the real shape back from its
+    // output descriptor with ``view_shape_of``.  The executor cache is
+    // bypassed: a cached plan holds the descriptors of the call that built it,
+    // not the fresh ones this call passes in, so the shape read back would be
+    // stale.
+    template <typename... A>
+    void run_dynamic(int index, A... args) const {
+        DeviceGuard guard(index);
+        aclrtStream stream = npu::stream(index);
+        // The reference implementation surrounds a synchronising launch with
+        // the cache's per-thread setup under the null key: nothing is looked
+        // up, but the executor this call creates is handed back to the
+        // thread-local on the way out instead of being leaked.
+        const detail::ExecCacheApi& cache = detail::exec_cache_api();
+        const bool session = cache.init != nullptr && cache.uninit != nullptr;
+        if (session) {
+            cache.init();
+            if (cache.set_key != nullptr) cache.set_key(0);
+        }
+        struct EndSession {
+            const detail::ExecCacheApi* cache;
+            bool live;
+            ~EndSession() {
+                if (live) cache->uninit();
+            }
+        } end_session{&cache, session};
+        uint64_t workspace_size = 0;
+        aclOpExecutor* executor = nullptr;
+        using Phase1 = aclnnStatus (*)(typename detail::acl_arg<A>::type..., uint64_t*,
+                                       aclOpExecutor**);
+        aclnnStatus status = reinterpret_cast<Phase1>(get_workspace_)(
+            detail::native_arg(args)..., &workspace_size, &executor);
+        TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_,
+                 " workspace query failed: ", detail::acl_error());
+        TP_CHECK(executor != nullptr, "aclnn ", name_, " produced no executor");
+        void* workspace = workspace_size == 0 ? nullptr
+                                              : detail::workspace_for(index, workspace_size);
+        using Phase2 = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
+        status = reinterpret_cast<Phase2>(execute_)(workspace, workspace_size, executor, stream);
+        TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_, " failed: ", detail::acl_error());
+        // The output extents live on the device until the launch completes.
+        synchronize(index);
     }
 
 private:
@@ -319,6 +452,11 @@ private:
     void* execute_ = nullptr;
     bool cacheable_ = false;
 };
+
+// The extents an operator wrote into an output descriptor.  Dynamic-output
+// operators decide them during execution, so read this after a synchronized
+// launch (``OpApi::run_dynamic``) and describe the result with them.
+std::vector<int64_t> view_shape_of(const aclTensor* tensor);
 
 } // namespace npu
 } // namespace tensorplay
