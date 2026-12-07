@@ -388,6 +388,16 @@ def main():
     cpu_ms, _ = bench(F.max_unpool2d, uv_cpu, uid_cpu, 2)
     report("max_unpool2d(8,16,64,64)", npu_ms, cpu_ms)
 
+    p1 = tp.randn(8, 64, 4096, device="npu")
+    p1_cpu = p1.cpu()
+    npu_ms, _ = bench(F.avg_pool1d, p1, 4, 4)
+    cpu_ms, _ = bench(F.avg_pool1d, p1_cpu, 4, 4)
+    report("avg_pool1d(8,64,4096) k=4 s=4", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(F.max_pool1d, p1, 4, 4)
+    cpu_ms, _ = bench(F.max_pool1d, p1_cpu, 4, 4)
+    report("max_pool1d(8,64,4096) k=4 s=4", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

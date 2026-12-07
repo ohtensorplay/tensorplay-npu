@@ -1747,3 +1747,21 @@ def test_max_unpool():
     dv3, didx3 = F.max_pool3d(y.to("npu"), 2, return_indices=True)
     close(F.max_unpool3d(dv3, didx3, 2), F.max_unpool3d(v3, idx3, 2), 1e-5,
           "max_unpool3d")
+
+
+# -- P24: pooling in one dimension --------------------------------------------
+
+def test_pool1d():
+    x = rand(2, 3, 33, dtype=tp.float32)
+    close(F.avg_pool1d(x.to("npu"), 3, 2, 1), F.avg_pool1d(x, 3, 2, 1), 1e-5,
+          "avg_pool1d")
+    close(F.avg_pool1d(x.to("npu"), 4, ceil_mode=True),
+          F.avg_pool1d(x, 4, ceil_mode=True), 1e-5, "avg_pool1d ceil")
+    close(F.max_pool1d(x.to("npu"), 3, 2, 1), F.max_pool1d(x, 3, 2, 1), 1e-5,
+          "max_pool1d")
+    dv, didx = F.max_pool1d(x.to("npu"), 3, 2, 1, return_indices=True)
+    hv, hidx = F.max_pool1d(x, 3, 2, 1, return_indices=True)
+    close(dv, hv, 1e-5, "max_pool1d values")
+    same(didx, hidx, "max_pool1d indices")
+    close(F.max_pool1d(x.to("npu"), 2, dilation=2), F.max_pool1d(x, 2, dilation=2),
+          1e-5, "max_pool1d dilation")
