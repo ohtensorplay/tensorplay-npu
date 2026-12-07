@@ -2628,3 +2628,45 @@ def test_angle_units(dtype, tol):
     want = x.clone()
     want.rad2deg_()
     close(got, want, tol, "rad2deg_")
+
+# -- P41: layout queries answer from metadata ---------------------------------
+
+def test_layout_queries():
+    x = rand(3, 4, 5)
+    xn = x.to("npu")
+    assert xn.dim() == 3
+    assert xn.numel() == 60
+    assert tuple(xn.size()) == (3, 4, 5)
+    assert xn.size(1) == 4
+    assert xn.size(-1) == 5
+    assert tuple(xn.stride()) == (20, 5, 1)
+    assert xn.stride(2) == 1
+    assert xn.stride(-3) == 20
+    assert xn.is_contiguous()
+    assert not xn.clone().transpose(0, 1).is_contiguous()
+    assert xn.is_contiguous(memory_format=tp.preserve_format)
+
+
+def test_dtype_flags():
+    for dtype, is_float, is_signed in ((tp.float32, True, True),
+                                       (tp.float16, True, True),
+                                       (tp.int64, False, True),
+                                       (tp.int32, False, True),
+                                       (tp.uint8, False, False),
+                                       (tp.bool, False, True)):
+        x = rand(2, 3).to(dtype).to("npu")
+        assert x.is_floating_point() == is_float, dtype
+        assert x.is_signed() == is_signed, dtype
+        assert not x.is_complex(), dtype
+        assert not x.is_quantized(), dtype
+        assert not x.is_distributed(), dtype
+        assert not x.is_pinned(), dtype
+
+
+def test_version_counter():
+    xn = rand(2, 3).to("npu")
+    start = xn._version
+    xn.add_(1.0)
+    assert xn._version == start + 1
+    xn.mul_(2.0)
+    assert xn._version == start + 2

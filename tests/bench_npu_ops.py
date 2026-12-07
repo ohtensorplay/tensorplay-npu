@@ -509,6 +509,14 @@ def main():
     cpu_ms, _ = bench(tp.deg2rad, xa_cpu)
     report("deg2rad(8,1024,1024)", npu_ms, cpu_ms)
 
+    npu_ms, _ = bench(lambda t: t.numel(), xa)
+    cpu_ms, _ = bench(lambda t: t.numel(), xa_cpu)
+    report("numel(8,1024,1024)", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(lambda t: t.is_contiguous(), xa.transpose(0, 1))
+    cpu_ms, _ = bench(lambda t: t.is_contiguous(), xa_cpu.transpose(0, 1))
+    report("is_contiguous(8M)", npu_ms, cpu_ms)
+
     npu_ms, _ = bench(tp._foreach_lerp, params, grads, 0.01)
     cpu_ms, _ = bench(tp._foreach_lerp, params_cpu, grads_cpu, 0.01)
     report("foreach_lerp 64 x (1024,1024)", npu_ms, cpu_ms)
