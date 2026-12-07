@@ -1,11 +1,14 @@
-// Regression losses through the Ascend operator library.
+// Regression losses through the Ascend operator library: smooth L1, L1,
+// mean-squared error backward and the cross-entropy family.
 
+#include <optional>
 #include <vector>
 
 #include "AscendOpApi.h"
 #include "AscendTensor.h"
 #include "CpuFallback.h"
 #include "Dispatcher.h"
+#include "Utils.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
 namespace tensorplay {
@@ -54,10 +57,223 @@ Tensor smooth_l1_loss_kernel(const Tensor& self, const Tensor& target, int64_t r
     return loss;
 }
 
+// -- loss family -------------------------------------------------------------
+
+// A pair of elementwise operands the device can read together.  The dtype must
+// agree, because the device reduction writes the operand's own type.
+bool loss_pair(const Tensor& self, const Tensor& target) {
+    return self.device().is_privateuse1() && target.device().is_privateuse1() &&
+           self.dtype() == target.dtype() && is_native_float(self.dtype()) &&
+           self.dim() <= kMaxAclDims && target.dim() <= kMaxAclDims &&
+           !has_negative_stride(self) && !has_negative_stride(target);
+}
+
+// An optional companion plane (a weight) that the device can read.
+bool loss_companion(const std::optional<Tensor>& t, DType dtype) {
+    return !t.has_value() || !t->defined() ||
+           (t->device().is_privateuse1() && t->dtype() == dtype &&
+            t->dim() <= kMaxAclDims && !has_negative_stride(*t));
+}
+
+bool loss_reduction(int64_t reduction) { return reduction >= 0 && reduction <= 2; }
+
+// The loss plane, or the 0-d total.  ``none`` is reduction 0.
+Tensor loss_plane(const Tensor& self, const Tensor& target, DType dtype, int index,
+                  int64_t reduction, bool broadcast_shape) {
+    if (reduction != 0) return empty_on({}, dtype, index);
+    std::vector<int64_t> shape = self.sizes().vec();
+    if (broadcast_shape) shape = broadcast_shapes(self.sizes().vec(), target.sizes().vec());
+    return empty_on(shape, dtype, index);
+}
+
+Tensor l1_loss_kernel(const Tensor& self, const Tensor& target, int64_t reduction) {
+    static const OpApi api("aclnnL1Loss");
+    if (!loss_pair(self, target) || !loss_reduction(reduction) || !api.valid()) {
+        return cpu_fallback::Kernel<"l1_loss", sig::l1_loss>::call(self, target, reduction);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    const std::vector<int64_t> shape =
+        broadcast_shapes(self.sizes().vec(), target.sizes().vec());
+    if (shape.empty() || shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"l1_loss", sig::l1_loss>::call(self, target, reduction);
+    }
+    Tensor out = loss_plane(self, target, dtype, index, reduction, true);
+    if (reduction == 0 && out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef tr = args.tensor(target);
+    const AclTensorRef outr = reduction == 0 ? args.tensor(out) : args.tensor_0d(out);
+    api.run(index, sr, tr, reduction, outr);
+    return out;
+}
+
+Tensor soft_margin_loss_kernel(const Tensor& self, const Tensor& target, int64_t reduction) {
+    static const OpApi api("aclnnSoftMarginLoss");
+    if (!loss_pair(self, target) || !loss_reduction(reduction) || !api.valid()) {
+        return cpu_fallback::Kernel<"soft_margin_loss", sig::soft_margin_loss>::call(
+            self, target, reduction);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    const std::vector<int64_t> shape =
+        broadcast_shapes(self.sizes().vec(), target.sizes().vec());
+    if (shape.empty() || shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"soft_margin_loss", sig::soft_margin_loss>::call(
+            self, target, reduction);
+    }
+    Tensor out = loss_plane(self, target, dtype, index, reduction, true);
+    if (reduction == 0 && out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef tr = args.tensor(target);
+    const AclTensorRef outr = reduction == 0 ? args.tensor(out) : args.tensor_0d(out);
+    api.run(index, sr, tr, reduction, outr);
+    return out;
+}
+
+Tensor kl_div_kernel(const Tensor& self, const Tensor& target, int64_t reduction,
+                     bool log_target) {
+    static const OpApi api("aclnnKlDiv");
+    if (!loss_pair(self, target) || !loss_reduction(reduction) || !api.valid()) {
+        return cpu_fallback::Kernel<"kl_div", sig::kl_div>::call(self, target, reduction,
+                                                                 log_target);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    const std::vector<int64_t> shape =
+        broadcast_shapes(self.sizes().vec(), target.sizes().vec());
+    if (shape.empty() || shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"kl_div", sig::kl_div>::call(self, target, reduction,
+                                                                 log_target);
+    }
+    Tensor out = loss_plane(self, target, dtype, index, reduction, true);
+    if (reduction == 0 && out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef tr = args.tensor(target);
+    const AclTensorRef outr = reduction == 0 ? args.tensor(out) : args.tensor_0d(out);
+    api.run(index, sr, tr, reduction, log_target, outr);
+    return out;
+}
+
+Tensor binary_cross_entropy_kernel(const Tensor& self, const Tensor& target,
+                                   const std::optional<Tensor>& weight, int64_t reduction) {
+    static const OpApi api("aclnnBinaryCrossEntropy");
+    if (!loss_pair(self, target) || !loss_companion(weight, self.dtype()) ||
+        !loss_reduction(reduction) || !api.valid()) {
+        return cpu_fallback::Kernel<"binary_cross_entropy", sig::binary_cross_entropy>::call(
+            self, target, weight, reduction);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    Tensor out = loss_plane(self, target, dtype, index, reduction, false);
+    if (reduction == 0 && out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef tr = args.tensor(target);
+    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
+    const AclTensorRef outr = reduction == 0 ? args.tensor(out) : args.tensor_0d(out);
+    api.run(index, sr, tr, wr, reduction, outr);
+    return out;
+}
+
+Tensor binary_cross_entropy_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                            const Tensor& target,
+                                            const std::optional<Tensor>& weight,
+                                            int64_t reduction) {
+    static const OpApi api("aclnnBinaryCrossEntropyBackward");
+    if (!loss_pair(self, target) || !loss_companion(weight, self.dtype()) ||
+        !loss_reduction(reduction) || !api.valid()) {
+        return cpu_fallback::Kernel<"binary_cross_entropy_backward",
+                                    sig::binary_cross_entropy_backward>::call(
+            grad_output, self, target, weight, reduction);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    Tensor out = empty_on(broadcast_shapes(self.sizes().vec(), target.sizes().vec()), dtype,
+                          index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef gr = args.tensor(grad_output);
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef tr = args.tensor(target);
+    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, gr, sr, tr, wr, reduction, outr);
+    return out;
+}
+
+Tensor binary_cross_entropy_with_logits_kernel(const Tensor& self, const Tensor& target,
+                                               const std::optional<Tensor>& weight,
+                                               const std::optional<Tensor>& pos_weight,
+                                               int64_t reduction) {
+    static const OpApi api("aclnnBinaryCrossEntropyWithLogits");
+    const bool companion = loss_companion(weight, self.dtype()) &&
+                           loss_companion(pos_weight, self.dtype());
+    if (!loss_pair(self, target) || !companion || !loss_reduction(reduction) ||
+        self.dtype() != DType::Float32 || !api.valid()) {
+        return cpu_fallback::Kernel<"binary_cross_entropy_with_logits",
+                                    sig::binary_cross_entropy_with_logits>::call(
+            self, target, weight, pos_weight, reduction);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    Tensor out = loss_plane(self, target, dtype, index, reduction, false);
+    if (reduction == 0 && out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef tr = args.tensor(target);
+    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
+    const AclMaybeTensorRef pwr = args.maybe_tensor(pos_weight);
+    const AclTensorRef outr = reduction == 0 ? args.tensor(out) : args.tensor_0d(out);
+    api.run(index, sr, tr, wr, pwr, reduction, outr);
+    return out;
+}
+
+Tensor mse_loss_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                const Tensor& target, int64_t reduction) {
+    static const OpApi api("aclnnMseLossBackward");
+    if (!loss_pair(self, target) || !is_native_float(grad_output.dtype()) ||
+        grad_output.dtype() != self.dtype() || !loss_reduction(reduction) || !api.valid()) {
+        return cpu_fallback::Kernel<"mse_loss_backward", sig::mse_loss_backward>::call(
+            grad_output, self, target, reduction);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    std::vector<int64_t> shape = broadcast_shapes(self.sizes().vec(), target.sizes().vec());
+    shape = broadcast_shapes(shape, grad_output.sizes().vec());
+    if (shape.empty() || shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"mse_loss_backward", sig::mse_loss_backward>::call(
+            grad_output, self, target, reduction);
+    }
+    Tensor out = empty_on(shape, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef gr = args.tensor(grad_output);
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef tr = args.tensor(target);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, gr, sr, tr, reduction, outr);
+    return out;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
     m.impl("smooth_l1_loss", static_cast<sig::smooth_l1_loss*>(&smooth_l1_loss_kernel));
+    m.impl("l1_loss", static_cast<sig::l1_loss*>(&l1_loss_kernel));
+    m.impl("soft_margin_loss", static_cast<sig::soft_margin_loss*>(&soft_margin_loss_kernel));
+    m.impl("kl_div", static_cast<sig::kl_div*>(&kl_div_kernel));
+    m.impl("binary_cross_entropy",
+           static_cast<sig::binary_cross_entropy*>(&binary_cross_entropy_kernel));
+    m.impl("binary_cross_entropy_backward",
+           static_cast<sig::binary_cross_entropy_backward*>(&binary_cross_entropy_backward_kernel));
+    m.impl("binary_cross_entropy_with_logits",
+           static_cast<sig::binary_cross_entropy_with_logits*>(
+               &binary_cross_entropy_with_logits_kernel));
+    m.impl("mse_loss_backward",
+           static_cast<sig::mse_loss_backward*>(&mse_loss_backward_kernel));
 }
 
 } // namespace npu
