@@ -2423,3 +2423,98 @@ def test_heaviside(dtype, tol):
     want = x.clone()
     want.heaviside_(values)
     close(got, want, tol, "heaviside_")
+
+# -- P38: renorm, masked scatter and the remaining writing forms --------------
+
+def test_selu_forward():
+    x = rand(8, 16)
+    xn = x.to("npu")
+    close(xn.selu(), x.selu(), 1e-5, "selu")
+    y = xn.clone()
+    y.selu_()
+    z = x.clone()
+    z.selu_()
+    close(y, z, 1e-5, "selu_")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_gelu_inplace(dtype, tol):
+    x = rand(8, 16, dtype=dtype)
+    for approximate in ("none", "tanh"):
+        xn = x.to("npu")
+        got = xn.clone()
+        got.gelu_(approximate)
+        want = x.clone()
+        want.gelu_(approximate)
+        close(got, want, tol, f"gelu_ {approximate}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_logit_inplace(dtype, tol):
+    x = rand(8, 16, dtype=dtype).sigmoid()
+    xn = x.to("npu")
+    for eps in (None, 1e-3):
+        got = xn.clone()
+        got.logit_(eps=eps)
+        want = x.clone()
+        want.logit_(eps=eps)
+        close(got, want, tol, f"logit_ eps={eps}")
+
+
+def test_gcd_inplace():
+    a = tp.tensor([12, 18, 24, 30], dtype=tp.int32)
+    b = tp.tensor([8, 12, 16, 20], dtype=tp.int32)
+    got = a.to("npu").clone()
+    got.gcd_(b.to("npu"))
+    same(got, a.clone().gcd_(b), "gcd_")
+    assert got.dtype == tp.int32
+
+
+def test_logical_xor_inplace():
+    x = rand(8, 16)
+    m = x.to("npu") > 0
+    n = x.to("npu") < -0.5
+    got = m.clone()
+    got.logical_xor_(n)
+    want = (x > 0).clone()
+    want.logical_xor_(x < -0.5)
+    same(got, want, "logical_xor_")
+    assert got.dtype == tp.bool
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_masked_scatter(dtype, tol):
+    x = rand(2, 8, dtype=dtype)
+    mask = x.gt(0)
+    source = rand(int(mask.sum().item()), seed=1, dtype=dtype)
+    xn, maskn, sourcen = x.to("npu"), mask.to("npu"), source.to("npu")
+    close(xn.masked_scatter(maskn, sourcen), x.masked_scatter(mask, source), tol,
+          "masked_scatter")
+    got = xn.clone()
+    got.masked_scatter_(maskn, sourcen)
+    want = x.clone()
+    want.masked_scatter_(mask, source)
+    close(got, want, tol, "masked_scatter_")
+
+
+def test_masked_scatter_broadcast_mask():
+    x = rand(2, 3, 4)
+    row = rand(1, 3, 1, seed=1)
+    mask = row.gt(0)
+    source = rand(int(mask.expand(2, 3, 4).sum().item()), seed=2)
+    close(x.to("npu").masked_scatter(mask.to("npu"), source.to("npu")),
+          x.masked_scatter(mask, source), 1e-4, "masked_scatter broadcast mask")
+
+
+@pytest.mark.parametrize("p", [1.0, 2.0, float("inf")])
+def test_renorm(p):
+    x = rand(4, 6)
+    xn = x.to("npu")
+    for dim in (0, 1, -1):
+        close(tp.renorm(xn, p, dim, 1.0), tp.renorm(x, p, dim, 1.0), 1e-5,
+              f"renorm p={p} dim={dim}")
+        got = xn.clone()
+        got.renorm_(p, dim, 1.0)
+        want = x.clone()
+        want.renorm_(p, dim, 1.0)
+        close(got, want, 1e-5, f"renorm_ p={p} dim={dim}")

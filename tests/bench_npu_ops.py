@@ -476,6 +476,20 @@ def main():
     cpu_ms, _ = bench(tp.lgamma, xl_cpu)
     report("lgamma(4,512,512)", npu_ms, cpu_ms)
 
+    xr = tp.randn(8, 1024, 1024, device="npu")
+    xr_cpu = xr.cpu()
+    npu_ms, _ = bench(tp.renorm, xr, 2.0, -1, 1.0)
+    cpu_ms, _ = bench(tp.renorm, xr_cpu, 2.0, -1, 1.0)
+    report("renorm(8,1024,1024) dim=-1", npu_ms, cpu_ms)
+
+    xm = tp.randn(1000000, device="npu")
+    mm = xm.gt(0)
+    sm = tp.randn(int(mm.sum().item()), device="npu")
+    xm_cpu, mm_cpu, sm_cpu = xm.cpu(), mm.cpu(), sm.cpu()
+    npu_ms, _ = bench(tp.masked_scatter, xm, mm, sm)
+    cpu_ms, _ = bench(tp.masked_scatter, xm_cpu, mm_cpu, sm_cpu)
+    report("masked_scatter 1e6", npu_ms, cpu_ms)
+
     npu_ms, _ = bench(tp._foreach_lerp, params, grads, 0.01)
     cpu_ms, _ = bench(tp._foreach_lerp, params_cpu, grads_cpu, 0.01)
     report("foreach_lerp 64 x (1024,1024)", npu_ms, cpu_ms)
