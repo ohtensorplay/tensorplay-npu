@@ -1786,3 +1786,33 @@ def test_linalg_norm():
     v = rand(9, seed=2, dtype=tp.float32)
     close(tp.linalg.norm(v.to("npu"), ord=1), tp.linalg.norm(v, ord=1), 1e-4,
           "linalg.norm vector ord")
+
+
+# -- P26: the writing scatter forms --------------------------------------------
+
+def test_scatter_writing():
+    base = rand(3, 4, dtype=tp.float32)
+    index = tp.tensor([[0, 1, 2, 0]], dtype=tp.int64)
+    src = rand(1, 4, seed=1, dtype=tp.float32)
+    dn = base.to("npu")
+    dn.scatter_(1, index.to("npu"), src.to("npu"))
+    hn = base.clone()
+    hn.scatter_(1, index, src)
+    close(dn, hn, 1e-5, "scatter_.src")
+    dn = base.to("npu")
+    dn.scatter_(1, index.to("npu"), 1.5)
+    hn = base.clone()
+    hn.scatter_(1, index, 1.5)
+    close(dn, hn, 1e-5, "scatter_.value")
+    ones = tp.ones(1, 4, dtype=tp.float32)
+    dn = base.to("npu")
+    dn.scatter_reduce_(1, index.to("npu"), ones.to("npu"), "sum")
+    hn = base.clone()
+    hn.scatter_reduce_(1, index, ones, "sum")
+    close(dn, hn, 1e-5, "scatter_reduce_.two sum")
+    dn = base.to("npu") + 1.0
+    dn.scatter_reduce_(0, tp.tensor([[0, 1, 2, 0]], dtype=tp.int64).to("npu"),
+                       ones.to("npu"), "prod")
+    hn = base + 1.0
+    hn.scatter_reduce_(0, tp.tensor([[0, 1, 2, 0]], dtype=tp.int64), ones, "prod")
+    close(dn, hn, 1e-5, "scatter_reduce_.two prod")
