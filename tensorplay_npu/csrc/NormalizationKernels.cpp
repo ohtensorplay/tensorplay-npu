@@ -330,6 +330,28 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_kernel(const Tensor& input,
     return layer_norm_impl(input, normalized_shape, weight, bias, eps);
 }
 
+// The plain spelling keeps only the normalized output; the statistics the
+// fused entry also produces are dropped.
+Tensor layer_norm_plain_kernel(const Tensor& input,
+                               const std::vector<int64_t>& normalized_shape,
+                               const std::optional<Tensor>& weight,
+                               const std::optional<Tensor>& bias, double eps) {
+    bool native = native_float_on_device(input) && input.is_contiguous() &&
+                  input.numel() > 0 && trailing_shape_matches(input, normalized_shape) &&
+                  layer_norm_api().valid();
+    if (native && weight.has_value() && weight->defined()) {
+        native = native_float_on_device(*weight) && weight->dtype() == input.dtype();
+    }
+    if (native && bias.has_value() && bias->defined()) {
+        native = native_float_on_device(*bias) && bias->dtype() == input.dtype();
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"layer_norm", sig::layer_norm>::call(
+            input, normalized_shape, weight, bias, eps);
+    }
+    return std::get<0>(layer_norm_impl(input, normalized_shape, weight, bias, eps));
+}
+
 std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_kernel(
     const Tensor& grad_out, const Tensor& input, const std::vector<int64_t>& normalized_shape,
     const Tensor& mean, const Tensor& rstd, const std::optional<Tensor>& weight,
@@ -949,6 +971,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUNormalizationKernels) {
     m.impl("_fused_rms_norm", static_cast<sig::_fused_rms_norm*>(&fused_rms_norm_kernel));
     m.impl("_fused_rms_norm_backward",
            static_cast<sig::_fused_rms_norm_backward*>(&fused_rms_norm_backward_kernel));
+    m.impl("layer_norm", static_cast<sig::layer_norm*>(&layer_norm_plain_kernel));
     m.impl("native_layer_norm", static_cast<sig::native_layer_norm*>(&layer_norm_kernel));
     m.impl("native_group_norm", static_cast<sig::native_group_norm*>(&native_group_norm_kernel));
     m.impl("native_group_norm_backward",
