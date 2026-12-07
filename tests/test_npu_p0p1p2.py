@@ -2670,3 +2670,91 @@ def test_version_counter():
     assert xn._version == start + 1
     xn.mul_(2.0)
     assert xn._version == start + 2
+
+# -- P42: reversed subtraction, rounding modes and scalar shifts --------------
+
+def test_rsub_device():
+    x = rand(4, 6)
+    y = rand(4, 6, seed=1)
+    close(tp.rsub(x.to("npu"), y.to("npu")), tp.rsub(x, y), 1e-5, "rsub")
+    close(1.0 - x.to("npu"), 1.0 - x, 1e-5, "one minus tensor")
+    close(tp.rsub(x.to("npu"), y.to("npu"), alpha=2.0),
+          tp.rsub(x, y, alpha=2.0), 1e-5, "rsub alpha")
+
+
+@pytest.mark.parametrize("dtype,tol", [d for d in DTYPES if d[0] in (tp.float32, tp.float16)])
+def test_division_rounding_modes(dtype, tol):
+    x = rand(4, 6, dtype=dtype).mul(8).sub(4)
+    y = rand(4, 6, seed=1, dtype=dtype).mul(3).add(0.5)
+    xn, yn = x.to("npu"), y.to("npu")
+    for mode in ("floor", "trunc"):
+        close(tp.divide(xn, yn, rounding_mode=mode),
+              tp.divide(x, y, rounding_mode=mode), tol, mode)
+        close(tp.divide(xn, 1.7, rounding_mode=mode),
+              tp.divide(x, 1.7, rounding_mode=mode), tol, mode + " scalar")
+    got = xn.clone()
+    got.divide_(yn, rounding_mode="floor")
+    want = x.clone()
+    want.divide_(y, rounding_mode="floor")
+    close(got, want, tol, "divide_ floor")
+
+
+def test_integer_division_modes():
+    x = tp.tensor([[5, 7, -7], [9, -9, 4]], dtype=tp.int64)
+    y = tp.tensor([[2, 2, 2], [4, 4, 3]], dtype=tp.int64)
+    xn, yn = x.to("npu"), y.to("npu")
+    for mode in ("floor", "trunc"):
+        got = tp.divide(xn, yn, rounding_mode=mode)
+        want = tp.divide(x, y, rounding_mode=mode)
+        assert got.dtype == want.dtype, mode
+        same(got, want, mode)
+
+
+def test_aminmax_dim():
+    x = rand(3, 4, 5)
+    xn = x.to("npu")
+    got_lo, got_hi = tp._C._aminmax(xn, 1, False)
+    want_lo, want_hi = tp._C._aminmax(x, 1, False)
+    close(got_lo, want_lo, 1e-5, "aminmax dim min")
+    close(got_hi, want_hi, 1e-5, "aminmax dim max")
+    keep_lo, keep_hi = tp._C._aminmax(xn, -1, True)
+    klo, khi = tp._C._aminmax(x, -1, True)
+    assert tuple(keep_lo.shape) == tuple(klo.shape)
+    close(keep_lo, klo, 1e-5, "aminmax dim keepdim")
+    close(keep_hi, khi, 1e-5, "aminmax dim keepdim max")
+
+
+def test_scalar_shift():
+    n = tp.tensor([1, 2, 3, 4], dtype=tp.int64)
+    nn = n.to("npu")
+    same(tp.bitwise_left_shift(3, nn), tp.bitwise_left_shift(3, n), "left shift scalar")
+    same(tp.bitwise_right_shift(256, nn), tp.bitwise_right_shift(256, n),
+         "right shift scalar")
+
+
+def test_inplace_floor_divide():
+    x = rand(4, 6).mul(8).sub(4)
+    y = rand(4, 6, seed=1).mul(3).add(0.5)
+    got = x.to("npu").clone()
+    got.floor_divide_(y.to("npu"))
+    want = x.clone()
+    want.floor_divide_(y)
+    close(got, want, 1e-5, "floor_divide_")
+
+
+def test_index_fill_spellings():
+    x = rand(3, 5)
+    idx = tp.tensor([0, 2], dtype=tp.int64)
+    xn, idxn = x.to("npu"), idx.to("npu")
+    got = tp.index_fill(xn, 0, idxn, 1.5)
+    want = tp.index_fill(x, 0, idx, 1.5)
+    assert got.device.type == "npu"
+    close(got, want, 1e-5, "index_fill int scalar")
+    got = tp.index_fill(xn, -1, idxn, tp.tensor(2.5))
+    want = tp.index_fill(x, -1, idx, tp.tensor(2.5))
+    close(got, want, 1e-5, "index_fill int tensor")
+    filled = xn.clone()
+    filled.index_fill_(1, idxn, -1.0)
+    want_filled = x.clone()
+    want_filled.index_fill_(1, idx, -1.0)
+    close(filled, want_filled, 1e-5, "index_fill_ int scalar")

@@ -517,6 +517,14 @@ def main():
     cpu_ms, _ = bench(lambda t: t.is_contiguous(), xa_cpu.transpose(0, 1))
     report("is_contiguous(8M)", npu_ms, cpu_ms)
 
+    npu_ms, _ = bench(tp.rsub, xa, xb)
+    cpu_ms, _ = bench(tp.rsub, xa_cpu, xb_cpu)
+    report("rsub(8,1024,1024)", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(tp.divide, xa, xb, rounding_mode="floor")
+    cpu_ms, _ = bench(tp.divide, xa_cpu, xb_cpu, rounding_mode="floor")
+    report("div floor(8,1024,1024)", npu_ms, cpu_ms)
+
     npu_ms, _ = bench(tp._foreach_lerp, params, grads, 0.01)
     cpu_ms, _ = bench(tp._foreach_lerp, params_cpu, grads_cpu, 0.01)
     report("foreach_lerp 64 x (1024,1024)", npu_ms, cpu_ms)
