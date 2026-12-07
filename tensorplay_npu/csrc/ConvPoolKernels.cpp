@@ -389,6 +389,49 @@ Tensor adaptive_avg_pool2d_backward_kernel(const Tensor& grad_output, const Tens
     return dx;
 }
 
+// -- adaptive pooling in three dimensions ------------------------------------
+
+Tensor adaptive_avg_pool3d_kernel(const Tensor& input, const std::vector<int64_t>& output_size) {
+    static const OpApi api("aclnnAdaptiveAvgPool3d");
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 5 ||
+        has_negative_stride(input) || output_size.size() != 3 || !api.valid()) {
+        return cpu_fallback::Kernel<"_adaptive_avg_pool3d", sig::_adaptive_avg_pool3d>::call(
+            input, output_size);
+    }
+    const int index = index_of(input.device());
+    const std::vector<int64_t> sizes = adaptive_output_size(input, output_size);
+    Tensor out = empty_on({input.sizes()[0], input.sizes()[1], sizes[0], sizes[1], sizes[2]},
+                          input.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCDHW);
+    const AclIntArrayRef sr = args.ints(sizes);
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCDHW);
+    api.run(index, ir, sr, outr);
+    return out;
+}
+
+Tensor adaptive_avg_pool3d_backward_kernel(const Tensor& grad_output, const Tensor& input) {
+    static const OpApi api("aclnnAdaptiveAvgPool3dBackward");
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 5 ||
+        has_negative_stride(input) || has_negative_stride(grad_output) ||
+        grad_output.dtype() != input.dtype() || !api.valid()) {
+        return cpu_fallback::Kernel<"_adaptive_avg_pool3d_backward",
+                                    sig::_adaptive_avg_pool3d_backward>::call(grad_output, input);
+    }
+    const int index = index_of(input.device());
+    const Tensor dy = compute_operand(grad_output, input.dtype());
+    const Tensor x = compute_operand(input, input.dtype());
+    Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor_format(dy, ACL_FORMAT_NCDHW);
+    const AclTensorRef xr = args.tensor_format(x, ACL_FORMAT_NCDHW);
+    const AclTensorRef dxr = args.tensor_format(dx, ACL_FORMAT_NCDHW);
+    api.run(index, dyr, xr, dxr);
+    return dx;
+}
+
 Tensor adaptive_max_pool2d_kernel(const Tensor& input, const std::vector<int64_t>& output_size) {
     static const OpApi api("aclnnAdaptiveMaxPool2d");
     if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 4 ||
@@ -559,6 +602,65 @@ Tensor embedding_kernel(const Tensor& weight, const Tensor& indices, int64_t pad
     return out;
 }
 
+// The gradient of a dense index lookup accumulates the incoming rows at the
+// weights the indices name, which is one operator over the whole table.
+Tensor embedding_dense_backward_kernel(const Tensor& grad_output, const Tensor& indices,
+                                       int64_t num_weights, int64_t padding_idx,
+                                       bool scale_grad_by_freq) {
+    static const OpApi api("aclnnEmbeddingDenseBackward");
+    const bool native = grad_output.device().is_privateuse1() &&
+                        indices.device().is_privateuse1() &&
+                        is_native_float(grad_output.dtype()) &&
+                        (indices.dtype() == DType::Int64 || indices.dtype() == DType::Int32) &&
+                        grad_output.dim() >= 1 && num_weights > 0 &&
+                        !has_negative_stride(grad_output) && !has_negative_stride(indices) &&
+                        api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"embedding_dense_backward",
+                                    sig::embedding_dense_backward>::call(
+            grad_output, indices, num_weights, padding_idx, scale_grad_by_freq);
+    }
+    const int index = index_of(grad_output.device());
+    const DType dtype = grad_output.dtype();
+    const std::vector<int64_t> shape = {
+        num_weights, grad_output.sizes()[static_cast<size_t>(grad_output.dim() - 1)]};
+    Tensor out = empty_on(shape, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef gr = args.tensor(grad_output);
+    const AclTensorRef ir = args.tensor(indices);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, gr, ir, num_weights, padding_idx, scale_grad_by_freq, outr);
+    return out;
+}
+
+// -- grid sampling -----------------------------------------------------------
+
+Tensor grid_sampler_2d_kernel(const Tensor& input, const Tensor& grid,
+                              int64_t interpolation_mode, int64_t padding_mode,
+                              bool align_corners) {
+    static const OpApi api("aclnnGridSampler2D");
+    const bool native = input.device().is_privateuse1() && grid.device().is_privateuse1() &&
+                        is_native_float(input.dtype()) && input.dtype() == grid.dtype() &&
+                        input.dim() == 4 && grid.dim() == 4 && grid.sizes()[3] == 2 &&
+                        grid.sizes()[0] == input.sizes()[0] &&
+                        !has_negative_stride(input) && !has_negative_stride(grid) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"grid_sampler_2d", sig::grid_sampler_2d>::call(
+            input, grid, interpolation_mode, padding_mode, align_corners);
+    }
+    const int index = index_of(input.device());
+    Tensor out = empty_on({input.sizes()[0], input.sizes()[1], grid.sizes()[1], grid.sizes()[2]},
+                          input.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCHW);
+    const AclTensorRef gr = args.tensor(grid);
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
+    api.run(index, ir, gr, interpolation_mode, padding_mode, align_corners, outr);
+    return out;
+}
+
 // -- exact nearest upsampling -----------------------------------------------
 
 Tensor upsample_nearest_exact2d_kernel(const Tensor& self,
@@ -645,6 +747,19 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
            static_cast<sig::_upsample_nearest_exact2d_backward*>(
                &upsample_nearest_exact2d_backward_kernel));
     m.impl("embedding", static_cast<sig::embedding*>(&embedding_kernel));
+    m.impl("embedding_dense_backward",
+           static_cast<sig::embedding_dense_backward*>(&embedding_dense_backward_kernel));
+    m.impl("grid_sampler_2d", static_cast<sig::grid_sampler_2d*>(&grid_sampler_2d_kernel));
+    m.impl("_adaptive_avg_pool2d",
+           static_cast<sig::_adaptive_avg_pool2d*>(&adaptive_avg_pool2d_kernel));
+    m.impl("_adaptive_avg_pool2d_backward",
+           static_cast<sig::_adaptive_avg_pool2d_backward*>(
+               &adaptive_avg_pool2d_backward_kernel));
+    m.impl("_adaptive_avg_pool3d",
+           static_cast<sig::_adaptive_avg_pool3d*>(&adaptive_avg_pool3d_kernel));
+    m.impl("_adaptive_avg_pool3d_backward",
+           static_cast<sig::_adaptive_avg_pool3d_backward*>(
+               &adaptive_avg_pool3d_backward_kernel));
 }
 
 } // namespace npu

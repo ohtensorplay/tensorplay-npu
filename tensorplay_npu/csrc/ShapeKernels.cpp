@@ -374,6 +374,54 @@ Tensor im2col_kernel(const Tensor& self, const std::vector<int64_t>& kernel_size
     return out;
 }
 
+// -- col2im ------------------------------------------------------------------
+
+// The adjoint of the im2col gather: patches fold back into an image.
+Tensor col2im_kernel(const Tensor& self, const std::vector<int64_t>& output_size,
+                     const std::vector<int64_t>& kernel_size,
+                     const std::vector<int64_t>& dilation,
+                     const std::vector<int64_t>& padding,
+                     const std::vector<int64_t>& stride) {
+    static const OpApi api("aclnnIm2colBackward");
+    const bool native = on_device(self) && is_native_float(self.dtype()) && self.dim() == 3 &&
+                        output_size.size() == 2 && kernel_size.size() == 2 &&
+                        dilation.size() == 2 && padding.size() == 2 && stride.size() == 2 &&
+                        !has_negative_stride(self) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"col2im", sig::col2im>::call(
+            self, output_size, kernel_size, dilation, padding, stride);
+    }
+    const int64_t kH = kernel_size[0], kW = kernel_size[1];
+    const int64_t H = output_size[0], W = output_size[1];
+    const int64_t kernel_area = kH * kW;
+    if (H <= 0 || W <= 0 || self.sizes()[1] % kernel_area != 0) {
+        return cpu_fallback::Kernel<"col2im", sig::col2im>::call(
+            self, output_size, kernel_size, dilation, padding, stride);
+    }
+    const int64_t N = self.sizes()[0];
+    const int64_t C = self.sizes()[1] / kernel_area;
+    const int64_t OH = (H + 2 * padding[0] - (dilation[0] * (kH - 1) + 1)) / stride[0] + 1;
+    const int64_t OW = (W + 2 * padding[1] - (dilation[1] * (kW - 1) + 1)) / stride[1] + 1;
+    if (self.sizes()[2] != OH * OW) {
+        return cpu_fallback::Kernel<"col2im", sig::col2im>::call(
+            self, output_size, kernel_size, dilation, padding, stride);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on({N, C, H, W}, self.dtype(), index);
+    if (out.numel() == 0) return out;
+    const Tensor x = dense(self);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclIntArrayRef orr = args.ints({H, W});
+    const AclIntArrayRef kr = args.ints({kH, kW});
+    const AclIntArrayRef dr = args.ints(dilation);
+    const AclIntArrayRef pr = args.ints(padding);
+    const AclIntArrayRef sr = args.ints(stride);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, orr, kr, dr, pr, sr, outr);
+    return out;
+}
+
 // -- diag / trace -----------------------------------------------------------
 
 Tensor diag_kernel(const Tensor& self, int64_t diagonal) {
@@ -651,6 +699,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("tril_", static_cast<sig::tril_*>(&tril__kernel));
     m.impl("triu_", static_cast<sig::triu_*>(&triu__kernel));
     m.impl("fill_diagonal_", static_cast<sig::fill_diagonal_*>(&fill_diagonal__kernel));
+    m.impl("col2im", static_cast<sig::col2im*>(&col2im_kernel));
 }
 
 } // namespace npu

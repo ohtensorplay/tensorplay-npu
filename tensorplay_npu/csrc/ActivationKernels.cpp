@@ -609,6 +609,35 @@ Tensor glu_kernel(const Tensor& self, int64_t dim) {
     return out;
 }
 
+// The gradient of the gate split; the operator reads the split operand and the
+// incoming gradient and writes the full-width gradient in one pass.
+Tensor glu_backward_kernel(const Tensor& grad_output, const Tensor& self, int64_t dim) {
+    static const OpApi api("aclnnGluBackward");
+    if (!native_operand(self) || !native_operand(grad_output) ||
+        grad_output.dtype() != self.dtype() || self.dim() == 0 || !api.valid()) {
+        return cpu_fallback::Kernel<"glu_backward", sig::glu_backward>::call(
+            grad_output, self, dim);
+    }
+    const int64_t nd = self.dim();
+    int64_t axis = dim < 0 ? dim + nd : dim;
+    if (axis < 0 || axis >= nd) {
+        return cpu_fallback::Kernel<"glu_backward", sig::glu_backward>::call(
+            grad_output, self, dim);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    const Tensor dy = compute_operand(grad_output, dtype);
+    const Tensor x = compute_operand(self, dtype);
+    Tensor dx = empty_on(x.sizes().vec(), dtype, index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor(dy);
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef dxr = args.tensor(dx);
+    api.run(index, dyr, xr, axis, dxr);
+    return dx;
+}
+
 // -- in-place activations ----------------------------------------------------
 
 // The writing variants follow the same two shapes as the elementwise ones: a
@@ -757,6 +786,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUActivationKernels) {
     m.impl("celu", static_cast<sig::celu*>(&celu_kernel));
     m.impl("tanhshrink", static_cast<sig::tanhshrink*>(&tanhshrink_kernel));
     m.impl("glu", static_cast<sig::glu*>(&glu_kernel));
+    m.impl("glu_backward", static_cast<sig::glu_backward*>(&glu_backward_kernel));
+    m.impl("_prelu_kernel", static_cast<sig::_prelu_kernel*>(&prelu_kernel));
     // In-place forms.
     m.impl("elu_", static_cast<sig::elu_*>(&elu__kernel));
     m.impl("celu_", static_cast<sig::celu_*>(&celu__kernel));
