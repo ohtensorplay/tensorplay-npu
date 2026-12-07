@@ -1345,6 +1345,337 @@ Tensor& addcdiv__kernel(Tensor& self, const Tensor& tensor1, const Tensor& tenso
     return cpu_fallback::Kernel<"addcdiv_", sig::addcdiv_>::call(self, tensor1, tensor2, value);
 }
 
+// -- bitwise binary ----------------------------------------------------------
+
+// The bitwise operators read integral and boolean elements, in the operand's
+// own type.
+bool bitwise_operand(const Tensor& t) {
+    if (!t.device().is_privateuse1() || has_negative_stride(t)) return false;
+    switch (t.dtype()) {
+        case DType::UInt8:
+        case DType::Int8:
+        case DType::Int16:
+        case DType::Int32:
+        case DType::Int64:
+        case DType::Bool:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool shift_operand(const Tensor& t) {
+    return bitwise_operand(t) && t.dtype() != DType::Bool;
+}
+
+// A boolean operand combined with a non-boolean constant widens to int64,
+// which the scalar entry cannot express in place; that case takes the host.
+bool bitwise_scalar_type(const Tensor& self, const Scalar& other) {
+    return self.dtype() != DType::Bool || other.dtype() == DType::Bool;
+}
+
+std::optional<Tensor> bitwise_tensor(const Tensor& self, const Tensor& other, const OpApi& api) {
+    if (!bitwise_operand(self) || !bitwise_operand(other) || self.dtype() != other.dtype() ||
+        !api.valid()) {
+        return std::nullopt;
+    }
+    const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
+    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    const int index = index_of(self.device());
+    Tensor out = empty_on(shape, self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef yr = args.tensor(other);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, yr, outr);
+    return out;
+}
+
+std::optional<Tensor> bitwise_scalar(const Tensor& self, const Scalar& other, const OpApi& api) {
+    if (!bitwise_operand(self) || !bitwise_scalar_type(self, other) || !api.valid() ||
+        self.dim() > kMaxAclDims) {
+        return std::nullopt;
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, args.scalar(other, self.dtype()), outr);
+    return out;
+}
+
+bool bitwise_tensor_inplace(Tensor& self, const Tensor& other, const OpApi& api) {
+    if (!bitwise_operand(self) || !bitwise_operand(other) || self.dtype() != other.dtype() ||
+        other.sizes().vec() != self.sizes().vec() || !self.is_contiguous() || !api.valid()) {
+        return false;
+    }
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef yr = args.tensor(other);
+    api.run(index_of(self.device()), xr, yr);
+    return true;
+}
+
+bool bitwise_scalar_inplace(Tensor& self, const Scalar& other, const OpApi& api) {
+    if (!bitwise_operand(self) || !bitwise_scalar_type(self, other) || !self.is_contiguous() ||
+        !api.valid()) {
+        return false;
+    }
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    api.run(index_of(self.device()), xr, args.scalar(other, self.dtype()));
+    return true;
+}
+
+// ``and``, ``or`` and ``xor`` share the same five spellings.
+
+Tensor bitwise_and_tensor_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnBitwiseAndTensor");
+    if (auto r = bitwise_tensor(self, other, api)) return *r;
+    return cpu_fallback::Kernel<"bitwise_and.Tensor", sig::bitwise_and__Tensor>::call(self,
+                                                                                     other);
+}
+
+Tensor bitwise_and_scalar_kernel(const Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnBitwiseAndScalar");
+    if (auto r = bitwise_scalar(self, other, api)) return *r;
+    return cpu_fallback::Kernel<"bitwise_and.Scalar", sig::bitwise_and__Scalar>::call(self,
+                                                                                      other);
+}
+
+Tensor bitwise_and_scalar_tensor_kernel(const Scalar& self, const Tensor& other) {
+    static const OpApi api("aclnnBitwiseAndScalar");
+    if (auto r = bitwise_scalar(other, self, api)) return *r;
+    return cpu_fallback::Kernel<"bitwise_and.Scalar_Tensor",
+                                sig::bitwise_and__Scalar_Tensor>::call(self, other);
+}
+
+Tensor& bitwise_and__tensor_kernel(Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnInplaceBitwiseAndTensor");
+    if (bitwise_tensor_inplace(self, other, api)) return self;
+    return cpu_fallback::Kernel<"bitwise_and_.Tensor", sig::bitwise_and___Tensor>::call(self,
+                                                                                       other);
+}
+
+Tensor& bitwise_and__scalar_kernel(Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnInplaceBitwiseAndScalar");
+    if (bitwise_scalar_inplace(self, other, api)) return self;
+    return cpu_fallback::Kernel<"bitwise_and_.Scalar", sig::bitwise_and___Scalar>::call(self,
+                                                                                        other);
+}
+
+Tensor bitwise_or_tensor_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnBitwiseOrTensor");
+    if (auto r = bitwise_tensor(self, other, api)) return *r;
+    return cpu_fallback::Kernel<"bitwise_or.Tensor", sig::bitwise_or__Tensor>::call(self, other);
+}
+
+Tensor bitwise_or_scalar_kernel(const Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnBitwiseOrScalar");
+    if (auto r = bitwise_scalar(self, other, api)) return *r;
+    return cpu_fallback::Kernel<"bitwise_or.Scalar", sig::bitwise_or__Scalar>::call(self, other);
+}
+
+Tensor bitwise_or_scalar_tensor_kernel(const Scalar& self, const Tensor& other) {
+    static const OpApi api("aclnnBitwiseOrScalar");
+    if (auto r = bitwise_scalar(other, self, api)) return *r;
+    return cpu_fallback::Kernel<"bitwise_or.Scalar_Tensor",
+                                sig::bitwise_or__Scalar_Tensor>::call(self, other);
+}
+
+// The ``or`` entry has no writing form of its own: the result is computed
+// densely and laid back over the operand.
+Tensor& bitwise_or__tensor_kernel(Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnBitwiseOrTensor");
+    if (bitwise_operand(self) && bitwise_operand(other) && self.dtype() == other.dtype() &&
+        other.sizes().vec() == self.sizes().vec() && api.valid()) {
+        const int index = index_of(self.device());
+        Tensor dense = empty_on(self.sizes().vec(), self.dtype(), index);
+        if (dense.numel() == 0) return self;
+        AclArgs args;
+        const AclTensorRef sr = args.tensor(self);
+        const AclTensorRef yr = args.tensor(other);
+        const AclTensorRef dr = args.tensor(dense);
+        api.run(index, sr, yr, dr);
+        strided_copy(self, dense);
+        return self;
+    }
+    return cpu_fallback::Kernel<"bitwise_or_.Tensor", sig::bitwise_or___Tensor>::call(self,
+                                                                                      other);
+}
+
+Tensor& bitwise_or__scalar_kernel(Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnBitwiseOrScalar");
+    if (bitwise_operand(self) && bitwise_scalar_type(self, other) && api.valid()) {
+        const int index = index_of(self.device());
+        Tensor dense = empty_on(self.sizes().vec(), self.dtype(), index);
+        if (dense.numel() == 0) return self;
+        AclArgs args;
+        const AclTensorRef sr = args.tensor(self);
+        const AclTensorRef dr = args.tensor(dense);
+        api.run(index, sr, args.scalar(other, self.dtype()), dr);
+        strided_copy(self, dense);
+        return self;
+    }
+    return cpu_fallback::Kernel<"bitwise_or_.Scalar", sig::bitwise_or___Scalar>::call(self,
+                                                                                       other);
+}
+
+Tensor bitwise_xor_tensor_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnBitwiseXorTensor");
+    if (auto r = bitwise_tensor(self, other, api)) return *r;
+    return cpu_fallback::Kernel<"bitwise_xor.Tensor", sig::bitwise_xor__Tensor>::call(self,
+                                                                                      other);
+}
+
+Tensor bitwise_xor_scalar_kernel(const Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnBitwiseXorScalar");
+    if (auto r = bitwise_scalar(self, other, api)) return *r;
+    return cpu_fallback::Kernel<"bitwise_xor.Scalar", sig::bitwise_xor__Scalar>::call(self,
+                                                                                      other);
+}
+
+Tensor bitwise_xor_scalar_tensor_kernel(const Scalar& self, const Tensor& other) {
+    static const OpApi api("aclnnBitwiseXorScalar");
+    if (auto r = bitwise_scalar(other, self, api)) return *r;
+    return cpu_fallback::Kernel<"bitwise_xor.Scalar_Tensor",
+                                sig::bitwise_xor__Scalar_Tensor>::call(self, other);
+}
+
+Tensor& bitwise_xor__tensor_kernel(Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnInplaceBitwiseXorTensor");
+    if (bitwise_tensor_inplace(self, other, api)) return self;
+    return cpu_fallback::Kernel<"bitwise_xor_.Tensor", sig::bitwise_xor___Tensor>::call(self,
+                                                                                        other);
+}
+
+Tensor& bitwise_xor__scalar_kernel(Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnInplaceBitwiseXorScalar");
+    if (bitwise_scalar_inplace(self, other, api)) return self;
+    return cpu_fallback::Kernel<"bitwise_xor_.Scalar", sig::bitwise_xor___Scalar>::call(self,
+                                                                                        other);
+}
+
+// -- shifts -----------------------------------------------------------------
+
+// A shift is a bitwise product by a power of two; the dense form reads both
+// operands, the scalar form takes the count as an attribute.
+
+std::optional<Tensor> shift_tensor_kernel(const Tensor& self, const Tensor& other,
+                                          const OpApi& api) {
+    if (!shift_operand(self) || !shift_operand(other) || self.dtype() != other.dtype() ||
+        !api.valid()) {
+        return std::nullopt;
+    }
+    const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
+    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    const int index = index_of(self.device());
+    Tensor out = empty_on(shape, self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef yr = args.tensor(other);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, yr, outr);
+    return out;
+}
+
+std::optional<Tensor> shift_scalar_kernel(const Tensor& self, const Scalar& other,
+                                          const OpApi& api) {
+    if (!shift_operand(self) || !api.valid() || self.dim() > kMaxAclDims) return std::nullopt;
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, args.scalar(other, self.dtype()), outr);
+    return out;
+}
+
+Tensor bitwise_left_shift_tensor_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnLeftShift");
+    if (auto r = shift_tensor_kernel(self, other, api)) return *r;
+    return cpu_fallback::Kernel<"bitwise_left_shift.Tensor",
+                                sig::bitwise_left_shift__Tensor>::call(self, other);
+}
+
+Tensor bitwise_left_shift_scalar_kernel(const Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnLeftShifts");
+    if (auto r = shift_scalar_kernel(self, other, api)) return *r;
+    return cpu_fallback::Kernel<"bitwise_left_shift.Tensor_Scalar",
+                                sig::bitwise_left_shift__Tensor_Scalar>::call(self, other);
+}
+
+Tensor& bitwise_left_shift__tensor_kernel(Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnLeftShift");
+    if (shift_operand(self) && shift_operand(other) && self.dtype() == other.dtype() &&
+        other.sizes().vec() == self.sizes().vec() && self.is_contiguous() && api.valid()) {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(self);
+        const AclTensorRef yr = args.tensor(other);
+        api.run(index_of(self.device()), xr, yr, xr);
+        return self;
+    }
+    return cpu_fallback::Kernel<"bitwise_left_shift_.Tensor",
+                                sig::bitwise_left_shift___Tensor>::call(self, other);
+}
+
+Tensor& bitwise_left_shift__scalar_kernel(Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnLeftShifts");
+    if (shift_operand(self) && self.is_contiguous() && api.valid()) {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(self);
+        api.run(index_of(self.device()), xr, args.scalar(other, self.dtype()), xr);
+        return self;
+    }
+    return cpu_fallback::Kernel<"bitwise_left_shift_.Tensor_Scalar",
+                                sig::bitwise_left_shift___Tensor_Scalar>::call(self, other);
+}
+
+Tensor bitwise_right_shift_tensor_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnRightShift");
+    if (auto r = shift_tensor_kernel(self, other, api)) return *r;
+    return cpu_fallback::Kernel<"bitwise_right_shift.Tensor",
+                                sig::bitwise_right_shift__Tensor>::call(self, other);
+}
+
+Tensor bitwise_right_shift_scalar_kernel(const Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnRightShifts");
+    if (auto r = shift_scalar_kernel(self, other, api)) return *r;
+    return cpu_fallback::Kernel<"bitwise_right_shift.Tensor_Scalar",
+                                sig::bitwise_right_shift__Tensor_Scalar>::call(self, other);
+}
+
+Tensor& bitwise_right_shift__tensor_kernel(Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnRightShift");
+    if (shift_operand(self) && shift_operand(other) && self.dtype() == other.dtype() &&
+        other.sizes().vec() == self.sizes().vec() && self.is_contiguous() && api.valid()) {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(self);
+        const AclTensorRef yr = args.tensor(other);
+        api.run(index_of(self.device()), xr, yr, xr);
+        return self;
+    }
+    return cpu_fallback::Kernel<"bitwise_right_shift_.Tensor",
+                                sig::bitwise_right_shift___Tensor>::call(self, other);
+}
+
+Tensor& bitwise_right_shift__scalar_kernel(Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnRightShifts");
+    if (shift_operand(self) && self.is_contiguous() && api.valid()) {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(self);
+        api.run(index_of(self.device()), xr, args.scalar(other, self.dtype()), xr);
+        return self;
+    }
+    return cpu_fallback::Kernel<"bitwise_right_shift_.Tensor_Scalar",
+                                sig::bitwise_right_shift___Tensor_Scalar>::call(self, other);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
@@ -1392,6 +1723,74 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("not_equal", static_cast<sig::not_equal*>(&ne_tensor_kernel));
     m.impl("not_equal.Tensor", static_cast<sig::not_equal__Tensor*>(&ne_tensor_kernel));
     m.impl("not_equal.Scalar", static_cast<sig::not_equal__Scalar*>(&ne_scalar_kernel));
+    m.impl("bitwise_and.Tensor", static_cast<sig::bitwise_and__Tensor*>(&bitwise_and_tensor_kernel));
+    m.impl("bitwise_and.Scalar", static_cast<sig::bitwise_and__Scalar*>(&bitwise_and_scalar_kernel));
+    m.impl("bitwise_and.Scalar_Tensor",
+           static_cast<sig::bitwise_and__Scalar_Tensor*>(&bitwise_and_scalar_tensor_kernel));
+    m.impl("bitwise_and_.Tensor",
+           static_cast<sig::bitwise_and___Tensor*>(&bitwise_and__tensor_kernel));
+    m.impl("bitwise_and_.Scalar",
+           static_cast<sig::bitwise_and___Scalar*>(&bitwise_and__scalar_kernel));
+    m.impl("bitwise_or.Tensor", static_cast<sig::bitwise_or__Tensor*>(&bitwise_or_tensor_kernel));
+    m.impl("bitwise_or.Scalar", static_cast<sig::bitwise_or__Scalar*>(&bitwise_or_scalar_kernel));
+    m.impl("bitwise_or.Scalar_Tensor",
+           static_cast<sig::bitwise_or__Scalar_Tensor*>(&bitwise_or_scalar_tensor_kernel));
+    m.impl("bitwise_or_.Tensor",
+           static_cast<sig::bitwise_or___Tensor*>(&bitwise_or__tensor_kernel));
+    m.impl("bitwise_or_.Scalar",
+           static_cast<sig::bitwise_or___Scalar*>(&bitwise_or__scalar_kernel));
+    m.impl("bitwise_xor.Tensor", static_cast<sig::bitwise_xor__Tensor*>(&bitwise_xor_tensor_kernel));
+    m.impl("bitwise_xor.Scalar", static_cast<sig::bitwise_xor__Scalar*>(&bitwise_xor_scalar_kernel));
+    m.impl("bitwise_xor.Scalar_Tensor",
+           static_cast<sig::bitwise_xor__Scalar_Tensor*>(&bitwise_xor_scalar_tensor_kernel));
+    m.impl("bitwise_xor_.Tensor",
+           static_cast<sig::bitwise_xor___Tensor*>(&bitwise_xor__tensor_kernel));
+    m.impl("bitwise_xor_.Scalar",
+           static_cast<sig::bitwise_xor___Scalar*>(&bitwise_xor__scalar_kernel));
+    m.impl("bitwise_left_shift.Tensor",
+           static_cast<sig::bitwise_left_shift__Tensor*>(&bitwise_left_shift_tensor_kernel));
+    m.impl("bitwise_left_shift.Tensor_Scalar",
+           static_cast<sig::bitwise_left_shift__Tensor_Scalar*>(
+               &bitwise_left_shift_scalar_kernel));
+    m.impl("bitwise_left_shift_.Tensor",
+           static_cast<sig::bitwise_left_shift___Tensor*>(&bitwise_left_shift__tensor_kernel));
+    m.impl("bitwise_left_shift_.Tensor_Scalar",
+           static_cast<sig::bitwise_left_shift___Tensor_Scalar*>(
+               &bitwise_left_shift__scalar_kernel));
+    m.impl("bitwise_right_shift.Tensor",
+           static_cast<sig::bitwise_right_shift__Tensor*>(&bitwise_right_shift_tensor_kernel));
+    m.impl("bitwise_right_shift.Tensor_Scalar",
+           static_cast<sig::bitwise_right_shift__Tensor_Scalar*>(
+               &bitwise_right_shift_scalar_kernel));
+    m.impl("bitwise_right_shift_.Tensor",
+           static_cast<sig::bitwise_right_shift___Tensor*>(&bitwise_right_shift__tensor_kernel));
+    m.impl("bitwise_right_shift_.Tensor_Scalar",
+           static_cast<sig::bitwise_right_shift___Tensor_Scalar*>(
+               &bitwise_right_shift__scalar_kernel));
+    m.impl("__iand__.Tensor",
+           static_cast<sig::__iand____Tensor*>(&bitwise_and__tensor_kernel));
+    m.impl("__iand__.Scalar",
+           static_cast<sig::__iand____Scalar*>(&bitwise_and__scalar_kernel));
+    m.impl("__ior__.Tensor", static_cast<sig::__ior____Tensor*>(&bitwise_or__tensor_kernel));
+    m.impl("__ior__.Scalar", static_cast<sig::__ior____Scalar*>(&bitwise_or__scalar_kernel));
+    m.impl("__ixor__.Tensor", static_cast<sig::__ixor____Tensor*>(&bitwise_xor__tensor_kernel));
+    m.impl("__ixor__.Scalar", static_cast<sig::__ixor____Scalar*>(&bitwise_xor__scalar_kernel));
+    m.impl("__lshift__.Tensor",
+           static_cast<sig::__lshift____Tensor*>(&bitwise_left_shift_tensor_kernel));
+    m.impl("__lshift__.Scalar",
+           static_cast<sig::__lshift____Scalar*>(&bitwise_left_shift_scalar_kernel));
+    m.impl("__rshift__.Tensor",
+           static_cast<sig::__rshift____Tensor*>(&bitwise_right_shift_tensor_kernel));
+    m.impl("__rshift__.Scalar",
+           static_cast<sig::__rshift____Scalar*>(&bitwise_right_shift_scalar_kernel));
+    m.impl("__ilshift__.Tensor",
+           static_cast<sig::__ilshift____Tensor*>(&bitwise_left_shift__tensor_kernel));
+    m.impl("__ilshift__.Scalar",
+           static_cast<sig::__ilshift____Scalar*>(&bitwise_left_shift__scalar_kernel));
+    m.impl("__irshift__.Tensor",
+           static_cast<sig::__irshift____Tensor*>(&bitwise_right_shift__tensor_kernel));
+    m.impl("__irshift__.Scalar",
+           static_cast<sig::__irshift____Scalar*>(&bitwise_right_shift__scalar_kernel));
     m.impl("mul_.Scalar", static_cast<sig::mul___Scalar*>(&mul__scalar_kernel));
     m.impl("div_.Scalar", static_cast<sig::div___Scalar*>(&div__scalar_kernel));
     m.impl("pow.Tensor_Scalar", static_cast<sig::pow__Tensor_Scalar*>(&pow_scalar_kernel));
