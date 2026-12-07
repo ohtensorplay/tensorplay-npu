@@ -790,6 +790,64 @@ Tensor channel_shuffle_kernel(const Tensor& self, int64_t groups) {
     return out;
 }
 
+// -- pixel shuffle / unshuffle -----------------------------------------------
+
+// The channel axis splits into the block position and the pixels; a split of
+// the spatial axes then interleaves the blocks.  The split is a view, the
+// interleave a permutation, and the merge a materialising reshape, so the
+// whole rearrangement stays on the device.
+Tensor pixel_shuffle_kernel(const Tensor& self, int64_t upscale_factor) {
+    const int64_t rank = self.dim();
+    const bool factor_ok =
+        upscale_factor > 0 && upscale_factor <= std::numeric_limits<int64_t>::max() / upscale_factor;
+    const bool native =
+        on_device(self) && rank >= 3 && factor_ok &&
+        self.sizes()[static_cast<size_t>(rank - 3)] % (upscale_factor * upscale_factor) == 0;
+    if (!native) {
+        return cpu_fallback::Kernel<"pixel_shuffle", sig::pixel_shuffle>::call(
+            self, upscale_factor);
+    }
+    const std::vector<int64_t> sizes = self.sizes().vec();
+    const int64_t factor_squared = upscale_factor * upscale_factor;
+    const int64_t channels = sizes[static_cast<size_t>(rank - 3)] / factor_squared;
+    const int64_t height = sizes[static_cast<size_t>(rank - 2)];
+    const int64_t width = sizes[static_cast<size_t>(rank - 1)];
+    const int64_t batch = rank - 3;
+    std::vector<int64_t> viewed(sizes.begin(), sizes.end() - 3);
+    viewed.insert(viewed.end(), {channels, upscale_factor, upscale_factor, height, width});
+    std::vector<int64_t> perm;
+    for (int64_t d = 0; d < batch; ++d) perm.push_back(d);
+    perm.insert(perm.end(), {batch, batch + 3, batch + 1, batch + 4, batch + 2});
+    std::vector<int64_t> shape(sizes.begin(), sizes.end() - 3);
+    shape.insert(shape.end(), {channels, height * upscale_factor, width * upscale_factor});
+    return self.contiguous().view(viewed).permute(perm).reshape(shape);
+}
+
+Tensor pixel_unshuffle_kernel(const Tensor& self, int64_t downscale_factor) {
+    const int64_t rank = self.dim();
+    const bool native =
+        on_device(self) && rank >= 3 && downscale_factor > 0 &&
+        self.sizes()[static_cast<size_t>(rank - 2)] % downscale_factor == 0 &&
+        self.sizes()[static_cast<size_t>(rank - 1)] % downscale_factor == 0;
+    if (!native) {
+        return cpu_fallback::Kernel<"pixel_unshuffle", sig::pixel_unshuffle>::call(
+            self, downscale_factor);
+    }
+    const std::vector<int64_t> sizes = self.sizes().vec();
+    const int64_t channels = sizes[static_cast<size_t>(rank - 3)];
+    const int64_t height = sizes[static_cast<size_t>(rank - 2)] / downscale_factor;
+    const int64_t width = sizes[static_cast<size_t>(rank - 1)] / downscale_factor;
+    const int64_t batch = rank - 3;
+    std::vector<int64_t> viewed(sizes.begin(), sizes.end() - 3);
+    viewed.insert(viewed.end(), {channels, height, downscale_factor, width, downscale_factor});
+    std::vector<int64_t> perm;
+    for (int64_t d = 0; d < batch; ++d) perm.push_back(d);
+    perm.insert(perm.end(), {batch, batch + 2, batch + 4, batch + 1, batch + 3});
+    std::vector<int64_t> shape(sizes.begin(), sizes.end() - 3);
+    shape.insert(shape.end(), {channels * downscale_factor * downscale_factor, height, width});
+    return self.contiguous().view(viewed).permute(perm).reshape(shape);
+}
+
 // -- stack ------------------------------------------------------------------
 
 Tensor stack_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
@@ -889,6 +947,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("diag_embed", static_cast<sig::diag_embed*>(&diag_embed_kernel));
     m.impl("flip", static_cast<sig::flip*>(&flip_kernel));
     m.impl("channel_shuffle", static_cast<sig::channel_shuffle*>(&channel_shuffle_kernel));
+    m.impl("pixel_shuffle", static_cast<sig::pixel_shuffle*>(&pixel_shuffle_kernel));
+    m.impl("pixel_unshuffle", static_cast<sig::pixel_unshuffle*>(&pixel_unshuffle_kernel));
     m.impl("stack", static_cast<sig::stack*>(&stack_kernel));
     m.impl("tril_", static_cast<sig::tril_*>(&tril__kernel));
     m.impl("triu_", static_cast<sig::triu_*>(&triu__kernel));
