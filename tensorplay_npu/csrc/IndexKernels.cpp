@@ -366,6 +366,23 @@ Tensor scatter_add_kernel(const Tensor& self, int64_t dim, const Tensor& index,
     return scatter_impl(self, dim, index, src, 1, true);
 }
 
+// The plain writing forms compute the scattered result and lay it over the
+// operand, which keeps its storage and layout.
+Tensor& scatter_src__kernel(Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
+    if (self.numel() == 0) return self;
+    Tensor out = scatter_src_kernel(self, dim, index, src);
+    strided_copy(self, out);
+    return self;
+}
+
+Tensor& scatter_value__kernel(Tensor& self, int64_t dim, const Tensor& index,
+                              const Scalar& value) {
+    if (self.numel() == 0) return self;
+    Tensor out = scatter_value_kernel(self, dim, index, value);
+    strided_copy(self, out);
+    return self;
+}
+
 // The writing form accumulates through the out-of-place operator and writes
 // the sum back, so the operand keeps its storage and layout.
 Tensor& scatter_add__kernel(Tensor& self, int64_t dim, const Tensor& index,
@@ -421,6 +438,15 @@ Tensor scatter_reduce_two_kernel(const Tensor& self, int64_t dim, const Tensor& 
                                  const Tensor& src, const std::string& reduce,
                                  bool include_self) {
     return scatter_reduce_impl(self, dim, index, src, reduce, include_self, true);
+}
+
+Tensor& scatter_reduce_two__kernel(Tensor& self, int64_t dim, const Tensor& index,
+                                   const Tensor& src, const std::string& reduce,
+                                   bool include_self) {
+    if (self.numel() == 0) return self;
+    Tensor out = scatter_reduce_two_kernel(self, dim, index, src, reduce, include_self);
+    strided_copy(self, out);
+    return self;
 }
 
 // -- gcd --------------------------------------------------------------------
@@ -944,11 +970,15 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
     m.impl("cat", static_cast<sig::cat*>(&cat_kernel));
     m.impl("scatter.src", static_cast<sig::scatter__src*>(&scatter_src_kernel));
     m.impl("scatter.value", static_cast<sig::scatter__value*>(&scatter_value_kernel));
+    m.impl("scatter_.src", static_cast<sig::scatter___src*>(&scatter_src__kernel));
+    m.impl("scatter_.value", static_cast<sig::scatter___value*>(&scatter_value__kernel));
     m.impl("scatter_add", static_cast<sig::scatter_add*>(&scatter_add_kernel));
     m.impl("scatter_add_", static_cast<sig::scatter_add_*>(&scatter_add__kernel));
     m.impl("scatter_reduce", static_cast<sig::scatter_reduce*>(&scatter_reduce_kernel));
     m.impl("scatter_reduce.two",
            static_cast<sig::scatter_reduce__two*>(&scatter_reduce_two_kernel));
+    m.impl("scatter_reduce_.two",
+           static_cast<sig::scatter_reduce___two*>(&scatter_reduce_two__kernel));
     m.impl("gcd", static_cast<sig::gcd*>(&gcd_kernel));
     m.impl("sort", static_cast<sig::sort*>(&sort_kernel));
     m.impl("sort.stable", static_cast<sig::sort__stable*>(&sort_stable_kernel));
