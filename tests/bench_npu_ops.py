@@ -380,6 +380,14 @@ def main():
     cpu_ms, _ = bench(F.adaptive_avg_pool3d, a3_cpu, (4, 8, 8))
     report("adaptive_avg_pool3d(8,32,16,32,32)", npu_ms, cpu_ms)
 
+    ux = tp.randn(8, 16, 128, 128, device="npu")
+    uv, uid = F.max_pool2d(ux, 2, return_indices=True)
+    ux_cpu = ux.cpu()
+    uv_cpu, uid_cpu = F.max_pool2d(ux_cpu, 2, return_indices=True)
+    npu_ms, _ = bench(F.max_unpool2d, uv, uid, 2)
+    cpu_ms, _ = bench(F.max_unpool2d, uv_cpu, uid_cpu, 2)
+    report("max_unpool2d(8,16,64,64)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

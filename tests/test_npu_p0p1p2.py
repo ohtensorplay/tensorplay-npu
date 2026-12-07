@@ -1728,3 +1728,22 @@ def test_layer_norm_spelling():
           tp.layer_norm(x, [6], w, b), 1e-5, "layer_norm weighted")
     close(tp.layer_norm(x.to("npu"), [5, 6], None, None, 1e-3),
           tp.layer_norm(x, [5, 6], None, None, 1e-3), 1e-5, "layer_norm plain")
+
+
+# -- P23: max unpooling --------------------------------------------------------
+
+def test_max_unpool():
+    x = rand(2, 3, 8, 8, dtype=tp.float32)
+    v, idx = F.max_pool2d(x, 2, return_indices=True)
+    dv, didx = F.max_pool2d(x.to("npu"), 2, return_indices=True)
+    close(F.max_unpool2d(dv, didx, 2), F.max_unpool2d(v, idx, 2), 1e-5,
+          "max_unpool2d")
+    close(F.max_unpool2d(dv, didx, 2, output_size=(9, 9)),
+          F.max_unpool2d(v, idx, 2, output_size=(9, 9)), 1e-5,
+          "max_unpool2d output size")
+
+    y = rand(2, 3, 4, 4, 4, dtype=tp.float32)
+    v3, idx3 = F.max_pool3d(y, 2, return_indices=True)
+    dv3, didx3 = F.max_pool3d(y.to("npu"), 2, return_indices=True)
+    close(F.max_unpool3d(dv3, didx3, 2), F.max_unpool3d(v3, idx3, 2), 1e-5,
+          "max_unpool3d")
