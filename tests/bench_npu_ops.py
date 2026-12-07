@@ -536,6 +536,13 @@ def main():
     cpu_ms, _ = bench(tp.slogdet, sq.cpu())
     report("slogdet 16x128x128", npu_ms, cpu_ms)
 
+    tg = tp.rand(8, 1024, 1024, device="npu")
+    tg_cpu = tg.cpu()
+    npu_ms, _ = bench(tp._C.binary_cross_entropy_with_logits_backward, xa, xb, tg, None, None, 1)
+    cpu_ms, _ = bench(tp._C.binary_cross_entropy_with_logits_backward, xa_cpu, xb_cpu, tg_cpu,
+                      None, None, 1)
+    report("bce logits grad(8M)", npu_ms, cpu_ms)
+
     npu_ms, _ = bench(tp._foreach_lerp, params, grads, 0.01)
     cpu_ms, _ = bench(tp._foreach_lerp, params_cpu, grads_cpu, 0.01)
     report("foreach_lerp 64 x (1024,1024)", npu_ms, cpu_ms)

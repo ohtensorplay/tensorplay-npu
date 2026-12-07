@@ -2841,3 +2841,26 @@ def test_xlog1py():
     got = tp.xlog1py(zero.to("npu"), tp.full((4, 6), -1.0).to("npu"))
     assert got.device.type == "npu"
     same(got, tp.xlog1py(zero, tp.full((4, 6), -1.0)), "xlog1py zero times")
+
+
+# -- P45: the gradient of the logit-fused cross entropy ------------------------
+
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_binary_cross_entropy_with_logits_backward(reduction, weighted):
+    g = rand(3, 4)
+    x = rand(3, 4, seed=1)
+    t = rand(3, 4, seed=2)
+    w = rand(4, seed=3) if weighted else None
+    pw = rand(4, seed=4) if weighted else None
+    gn, xn, tn = g.to("npu"), x.to("npu"), t.to("npu")
+    wn = w.to("npu") if weighted else None
+    pwn = pw.to("npu") if weighted else None
+    got = tp._C.binary_cross_entropy_with_logits_backward(gn, xn, tn, wn, pwn, reduction)
+    want = tp._C.binary_cross_entropy_with_logits_backward(g, x, t, w, pw, reduction)
+    assert got.device.type == "npu"
+    close(got, want, 1e-4, "bce logits grad")
+    got_t = tp._C.binary_cross_entropy_with_logits_target_backward(
+        gn, xn, tn, wn, pwn, reduction)
+    want_t = tp._C.binary_cross_entropy_with_logits_target_backward(g, x, t, w, pw, reduction)
+    close(got_t, want_t, 1e-4, "bce logits target grad")
