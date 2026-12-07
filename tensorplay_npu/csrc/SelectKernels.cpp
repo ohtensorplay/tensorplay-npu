@@ -459,6 +459,42 @@ std::tuple<Tensor, Tensor> unique_dimless_kernel(const Tensor& self, bool sorted
     return cpu_fallback::Kernel<"_unique", sig::_unique>::call(self, sorted, return_inverse);
 }
 
+// -- kthvalue ----------------------------------------------------------------
+
+// The k-th smallest value along ``dim`` together with its position.  Both
+// outputs are dense in the reduced shape; the rank-one case is the only one
+// left to the host, where the range checks read more naturally.
+std::tuple<Tensor, Tensor> kthvalue_kernel(const Tensor& self, int64_t k, int64_t dim,
+                                           bool keepdim) {
+    static const OpApi api("aclnnKthvalue");
+    aclDataType probe = ACL_DT_UNDEFINED;
+    if (!on_device(self) || !api.valid() || self.dim() == 0 || self.dim() > kMaxAclDims ||
+        !acl_dtype_of(self.dtype(), &probe) || self.dtype() == DType::Bool) {
+        return cpu_fallback::Kernel<"kthvalue", sig::kthvalue>::call(self, k, dim, keepdim);
+    }
+    const int64_t rank = self.dim();
+    dim = dim < 0 ? dim + rank : dim;
+    if (dim < 0 || dim >= rank || k < 1 || k > self.size(dim)) {
+        return cpu_fallback::Kernel<"kthvalue", sig::kthvalue>::call(self, k, dim, keepdim);
+    }
+    std::vector<int64_t> shape = self.sizes().vec();
+    if (keepdim) {
+        shape[static_cast<size_t>(dim)] = 1;
+    } else {
+        shape.erase(shape.begin() + dim);
+    }
+    const int index = index_of(self.device());
+    Tensor values = empty_on(shape, self.dtype(), index);
+    Tensor indices = empty_on(shape, DType::Int64, index);
+    if (values.numel() == 0) return std::make_tuple(values, indices);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(dense(self));
+    const AclTensorRef vr = args.tensor(values);
+    const AclTensorRef ir = args.tensor(indices);
+    api.run(index, xr, k, dim, keepdim, vr, ir);
+    return std::make_tuple(values, indices);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUSelectKernels) {
@@ -474,6 +510,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUSelectKernels) {
     m.impl("nanmedian.dim", static_cast<sig::nanmedian__dim*>(&nanmedian_dim_kernel));
     m.impl("_unique2", static_cast<sig::_unique2*>(&unique2_kernel));
     m.impl("_unique", static_cast<sig::_unique*>(&unique_dimless_kernel));
+    m.impl("kthvalue", static_cast<sig::kthvalue*>(&kthvalue_kernel));
 }
 
 } // namespace npu
