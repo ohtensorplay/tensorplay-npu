@@ -126,16 +126,16 @@ The backend implements the hot paths natively on the device:
 | --- | --- |
 | Memory | `empty`, `*_like`, `empty.memory_format`, `zeros`/`ones`/`full` and their `*_like` forms, `copy_` (host/device, casts, broadcasting), `fill_`, `zero_`, `clone`, `contiguous`, `item` |
 | Binary | `add`/`sub`/`mul`/`div` with broadcasting, in-place and scalar forms, `pow` (tensor-scalar), `rsub`, `maximum`/`minimum`, the clamp family, `logaddexp`/`logaddexp2`, `addr` |
-| Unary | `exp`, `log`, `sqrt`, `rsqrt`, `neg`, `abs`, `relu`, `sigmoid`, `tanh`, `silu`, `gelu` and their backward kernels, plus `exp2`/`frac`/`reciprocal`/`erfinv`/`sgn` and the writing form of every elementwise operator |
+| Unary | `exp`, `log`, `sqrt`, `rsqrt`, `neg`, `abs`, `relu`, `sigmoid`, `tanh`, `silu`, `gelu` and their backward kernels, plus `exp2`/`frac`/`reciprocal`/`erfinv`/`sgn`, the writing form of every elementwise operator and `nan_to_num` with its writing form |
 | Activation | `elu`, `celu`, `leaky_relu`, `mish`, `selu`, `relu6`, `hardsigmoid`, `hardswish`, `hardtanh`, `threshold`, `softplus`, `softshrink`, `hardshrink`, their backward kernels and their writing forms |
 | Logical | `logical_and`/`or`/`xor`/`not` with writing forms, `bitwise_not`, `isfinite`, `isclose`, `all`/`any` |
 | Blas | `mm`, `addmm`, `bmm`, `matmul`, `linear` (transposed operands read in place), `dot`, `vdot`, `inverse` |
 | Convolution and sampling | `conv2d`, max/average/adaptive pooling in 2-D and 3-D, the max forms with their window indices, and all of their backward kernels, upsampling in 1-D, 2-D and 3-D (nearest, exact nearest, linear, trilinear, bicubic) with their gradients, `embedding` and its backward, `grid_sample` in 2-D and 3-D with its gradients, `im2col`/`col2im` |
 | Loss | `smooth_l1_loss`, `l1_loss`, `soft_margin_loss`, `kl_div`, `binary_cross_entropy` (plain, weighted and logit-fused), the mean-squared backward and the cross-entropy / `nll_loss` family |
 | Normalization | `rms_norm` (with `_fused_rms_norm` and its backward), `native_layer_norm` (with backward), `batch_norm` / `native_batch_norm`, `group_norm` / `native_group_norm` (with backward), `nll_loss` / `nll_loss_forward` / `nll_loss_backward` over channel-first 1-D–5-D input |
-| Indexing | `argmax`/`argmin`, `gather`, `index_select`, `scatter.src`/`.value`, `scatter_add`, `scatter_reduce` (`sum`/`prod` on device, `amin`/`amax` on the host), `cumsum`/`cumprod`, `cummax`/`cummin`, `sort`/`topk`, `take`, `index_copy`, `gcd`, `median`/`nanmedian` |
+| Indexing | `argmax`/`argmin`, `gather`, `index_select`, `scatter.src`/`.value`, `scatter_add`, `scatter_reduce` (`sum`/`prod` on device, `amin`/`amax` on the host), `cumsum`/`cumprod`, `cummax`/`cummin`, `sort`/`topk`, `take`, `index_copy`, `gcd`, `median`/`nanmedian`, `kthvalue` |
 | Shape | `expand`, `diagonal`, `diag`/`diag_embed`, `trace`, `tril`/`triu` with writing forms, `roll`, `repeat`, `constant_pad_nd`, `flip`, `channel_shuffle`, `stack`, `fill_diagonal_` |
-| Reduce | `sum`, `mean`, `softmax`/`log_softmax` with backward, `max`/`min`/`prod`/`var`/`std`/`amax`/`amin`/`aminmax` |
+| Reduce | `sum`, `mean`, `softmax`/`log_softmax` with backward, `max`/`min`/`prod`/`var`/`std`/`amax`/`amin`/`aminmax`, `norm` / `linalg_vector_norm` / `dist` |
 | Profiling | per-operation device time, device memory events |
 
 The device computes in `float32`, `float16` and `bfloat16`.  Everything else
