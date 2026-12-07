@@ -127,7 +127,7 @@ print(z.cpu().shape, float(loss.cpu()))
 | 归一化 | `rms_norm`（含 `_fused_rms_norm` 及其反向）、`layer_norm`、`native_layer_norm` 及反向、`batch_norm` / `native_batch_norm`、`group_norm` / `native_group_norm` 及反向、`nll_loss` / `nll_loss_forward` / `nll_loss_backward`（channel-first 1–5 维） |
 | 索引 | `argmax`/`argmin`、`gather`、`index_select`、`scatter.src`/`.value`、`scatter_add`、`scatter_reduce`（`sum`/`prod` 在设备，`amin`/`amax` 在主机）、`cumsum`/`cumprod`、`cummax`/`cummin`、`sort`/`topk`、`take`、`index_copy`、`gcd`、`median`/`nanmedian`、`kthvalue` |
 | 形状 | `expand`、`diagonal`、`diag`/`diag_embed`、`trace`、`tril`/`triu`（含原地）、`roll`、`repeat`、`constant_pad_nd`、复制、反射与循环填充及反向、`flip`、`channel_shuffle`、`stack`、`fill_diagonal_` |
-| 归约 | `sum`、`mean`、`softmax`/`log_softmax` 及反向，`max`/`min`/`prod`/`var`/`std`/`amax`/`amin`/`aminmax`、`norm` / `linalg_vector_norm` / `dist`、`pdist`、`nansum` |
+| 归约 | `sum`、`mean`、`softmax`/`log_softmax` 及反向，`max`/`min`/`prod`/`var`/`std`/`amax`/`amin`/`aminmax`、`norm` / `linalg_vector_norm` / `linalg_norm` / `dist`、`pdist`、`nansum` |
 | 性能剖析 | 逐算子设备时间、设备内存事件 |
 
 设备以 `float32`、`float16` 和 `bfloat16` 计算。其余算子通过
