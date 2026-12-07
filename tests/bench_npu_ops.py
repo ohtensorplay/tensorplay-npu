@@ -374,6 +374,12 @@ def main():
     cpu_ms, _ = bench(F.pad, pd_cpu, (2, 2, 2, 2), mode="reflect")
     report("reflection_pad2d(8,16,128,128) +2", npu_ms, cpu_ms)
 
+    a3 = tp.randn(8, 32, 16, 32, 32, device="npu")
+    a3_cpu = a3.cpu()
+    npu_ms, _ = bench(F.adaptive_avg_pool3d, a3, (4, 8, 8))
+    cpu_ms, _ = bench(F.adaptive_avg_pool3d, a3_cpu, (4, 8, 8))
+    report("adaptive_avg_pool3d(8,32,16,32,32)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

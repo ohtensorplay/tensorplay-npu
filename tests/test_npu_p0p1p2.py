@@ -1666,3 +1666,30 @@ def test_pad_reflect():
           F.pad(x, (2, 2), mode="reflect"), 1e-5, "reflect pad1d")
     _pad_round("reflect", (2, 3, 8, 9), (1, 2, 2, 1))
     _pad_round("reflect", (2, 3, 6, 7, 8), (1, 1, 1, 1, 1, 1))
+
+
+# -- P20: adaptive average pooling in 3-D and circular padding ---------------
+
+def test_adaptive_avg_pool3d():
+    x = rand(2, 3, 6, 7, 8, dtype=tp.float32)
+    close(F.adaptive_avg_pool3d(x.to("npu"), (3, 3, 4)),
+          F.adaptive_avg_pool3d(x, (3, 3, 4)), 1e-4, "adaptive_avg_pool3d")
+    dn = x.to("npu").requires_grad_(True)
+    F.adaptive_avg_pool3d(dn, (2, 2, 2)).sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.adaptive_avg_pool3d(hn, (2, 2, 2)).sum().backward()
+    close(dn.grad, hn.grad, 1e-4, "adaptive_avg_pool3d backward")
+
+
+def test_circular_pad():
+    x = rand(2, 3, 6, 7, dtype=tp.float32)
+    close(F.pad(x.to("npu"), (1, 2, 2, 1), mode="circular"),
+          F.pad(x, (1, 2, 2, 1), mode="circular"), 1e-5, "circular pad2d")
+    x3 = rand(2, 3, 5, 6, 7, dtype=tp.float32)
+    close(F.pad(x3.to("npu"), (1, 1, 1, 1, 1, 1), mode="circular"),
+          F.pad(x3, (1, 1, 1, 1, 1, 1), mode="circular"), 1e-5, "circular pad3d")
+    dn = x.to("npu").requires_grad_(True)
+    F.pad(dn, (1, 1, 1, 1), mode="circular").sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.pad(hn, (1, 1, 1, 1), mode="circular").sum().backward()
+    close(dn.grad, hn.grad, 1e-5, "circular pad backward")
