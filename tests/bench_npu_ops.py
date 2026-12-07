@@ -317,6 +317,17 @@ def main():
     cpu_ms, _ = bench(tp.addbmm, s_cpu, b1_cpu, b2_cpu)
     report("addbmm(8,512,512)", npu_ms, cpu_ms)
 
+    a = tp.randint(0, 1 << 20, (4096, 4096), device="npu").to(tp.int32)
+    b = tp.randint(0, 1 << 20, (4096, 4096), device="npu").to(tp.int32)
+    a_cpu, b_cpu = a.cpu(), b.cpu()
+    npu_ms, _ = bench(tp.bitwise_and, a, b)
+    cpu_ms, _ = bench(tp.bitwise_and, a_cpu, b_cpu)
+    report("bitwise_and(4096,4096) int32", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(tp.bitwise_left_shift, a, 3)
+    cpu_ms, _ = bench(tp.bitwise_left_shift, a_cpu, 3)
+    report("bitwise_left_shift(4096,4096) scalar", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

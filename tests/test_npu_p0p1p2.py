@@ -1479,3 +1479,97 @@ def test_addbmm_baddbmm():
     hm = small.clone()
     hm.addbmm_(b1, b2)
     close(dm, hm, 1e-5, "addbmm_")
+
+
+# -- P16: bitwise products and shifts -----------------------------------------
+
+def _int_pair():
+    a = (rand(4, 6) * 10).to(tp.int32)
+    b = (rand(4, 6, seed=1) * 10).to(tp.int32)
+    return a, b
+
+
+def test_bitwise_binary():
+    a, b = _int_pair()
+    for name in ("bitwise_and", "bitwise_or", "bitwise_xor"):
+        fn = getattr(tp, name)
+        same(fn(a.to("npu"), b.to("npu")), fn(a, b), name)
+        same(fn(a.to("npu"), 3), fn(a, 3), name + " scalar")
+        same(fn(3, b.to("npu")), fn(3, b), name + " scalar first")
+    same(tp.bitwise_and(a.to("npu"), b[:1].to("npu")),
+         tp.bitwise_and(a, b[:1]), "bitwise_and broadcast")
+    boo = tp.tensor([[True, False, True], [False, True, False]])
+    same(tp.bitwise_and(boo.to("npu"), boo.to("npu")),
+         tp.bitwise_and(boo, boo), "bitwise_and bool")
+
+
+def test_bitwise_writing():
+    a, b = _int_pair()
+    dn = a.clone().to("npu")
+    dn.bitwise_and_(b.to("npu"))
+    hn = a.clone()
+    hn.bitwise_and_(b)
+    same(dn, hn, "bitwise_and_")
+    dn = a.clone().to("npu")
+    dn.bitwise_or_(3)
+    hn = a.clone()
+    hn.bitwise_or_(3)
+    same(dn, hn, "bitwise_or_")
+    dn = a.clone().to("npu")
+    dn.bitwise_xor_(b.to("npu"))
+    hn = a.clone()
+    hn.bitwise_xor_(b)
+    same(dn, hn, "bitwise_xor_")
+
+
+def test_bitwise_shifts():
+    a, b = _int_pair()
+    same(tp.bitwise_left_shift(a.to("npu"), b.to("npu")),
+         tp.bitwise_left_shift(a, b), "left_shift tensor")
+    same(tp.bitwise_right_shift(a.to("npu"), 2),
+         tp.bitwise_right_shift(a, 2), "right_shift scalar")
+    dn = a.clone().to("npu")
+    dn.bitwise_left_shift_(2)
+    hn = a.clone()
+    hn.bitwise_left_shift_(2)
+    same(dn, hn, "left_shift_")
+    dn = a.clone().to("npu")
+    dn.bitwise_right_shift_(b.to("npu"))
+    hn = a.clone()
+    hn.bitwise_right_shift_(b)
+    same(dn, hn, "right_shift_ tensor")
+
+
+def test_bitwise_operator_spellings():
+    a, b = _int_pair()
+    an, bn = a.to("npu"), b.to("npu")
+    same(an << 2, a << 2, "__lshift__.Scalar")
+    same(an >> bn, a >> b, "__rshift__.Tensor")
+    same(an & bn, a & b, "__and__")
+    same(an | 5, a | 5, "__or__ scalar")
+    same(an ^ bn, a ^ b, "__xor__")
+    dn = an.clone()
+    dn <<= 3
+    hn = a.clone()
+    hn <<= 3
+    same(dn, hn, "__ilshift__")
+    dn = an.clone()
+    dn >>= bn
+    hn = a.clone()
+    hn >>= b
+    same(dn, hn, "__irshift__ tensor")
+    dn = an.clone()
+    dn &= bn
+    hn = a.clone()
+    hn &= b
+    same(dn, hn, "__iand__")
+    dn = an.clone()
+    dn |= 7
+    hn = a.clone()
+    hn |= 7
+    same(dn, hn, "__ior__")
+    dn = an.clone()
+    dn ^= bn
+    hn = a.clone()
+    hn ^= b
+    same(dn, hn, "__ixor__")
