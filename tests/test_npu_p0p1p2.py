@@ -2057,3 +2057,28 @@ def test_foreach_max():
     want = tp._foreach_max(a)
     for g, w in zip(got, want):
         close(g, w, 1e-5, "foreach max")
+
+
+# -- P32: pixel shuffle and unshuffle -----------------------------------------
+
+def test_pixel_shuffle():
+    x = rand(2, 4, 3, 5, dtype=tp.float32)
+    xn = x.to("npu")
+    close(tp.pixel_shuffle(xn, 2), tp.pixel_shuffle(x, 2), 0, "pixel shuffle")
+    y = rand(2, 1, 6, 10, seed=1, dtype=tp.float32)
+    yn = y.to("npu")
+    close(tp.pixel_unshuffle(yn, 2), tp.pixel_unshuffle(y, 2), 0, "pixel unshuffle")
+    round_trip = tp.pixel_unshuffle(tp.pixel_shuffle(xn, 2), 2)
+    close(round_trip, x, 0, "pixel round trip")
+
+
+def test_pixel_shuffle_other_ranks():
+    x3 = rand(4, 3, 5, dtype=tp.float32)
+    close(tp.pixel_shuffle(x3.to("npu"), 2), tp.pixel_shuffle(x3, 2), 0,
+          "pixel shuffle 3d")
+    x5 = rand(2, 3, 4, 3, 5, seed=2, dtype=tp.float32)
+    close(tp.pixel_shuffle(x5.to("npu"), 2), tp.pixel_shuffle(x5, 2), 0,
+          "pixel shuffle 5d")
+    integers = tp.arange(2 * 4 * 3 * 5, dtype=tp.int64).reshape(2, 4, 3, 5)
+    close(tp.pixel_shuffle(integers.to("npu"), 2), tp.pixel_shuffle(integers, 2), 0,
+          "pixel shuffle integer")

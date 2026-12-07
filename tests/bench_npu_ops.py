@@ -458,6 +458,11 @@ def main():
     npu_ms, _ = bench(tp.isposinf, pos)
     cpu_ms, _ = bench(tp.isposinf, pos_cpu)
     report("isposinf(4096,4096)", npu_ms, cpu_ms)
+    ps = tp.randn(16, 64, 56, 56, device="npu")
+    ps_cpu = ps.cpu()
+    npu_ms, _ = bench(tp.pixel_shuffle, ps, 2)
+    cpu_ms, _ = bench(tp.pixel_shuffle, ps_cpu, 2)
+    report("pixel_shuffle(16,64,56,56)x2", npu_ms, cpu_ms)
 
     print("\n" + "=" * 80)
     print("Benchmark complete.")
