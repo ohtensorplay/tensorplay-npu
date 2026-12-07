@@ -498,6 +498,17 @@ def main():
     cpu_ms, _ = bench(tp.linspace, 0.0, 1.0, 1000000)
     report("linspace 1e6", npu_ms, cpu_ms)
 
+    xa = tp.randn(8, 1024, 1024, device="npu")
+    xb = tp.randn(8, 1024, 1024, device="npu")
+    xa_cpu, xb_cpu = xa.cpu(), xb.cpu()
+    npu_ms, _ = bench(tp.divide, xa, xb)
+    cpu_ms, _ = bench(tp.divide, xa_cpu, xb_cpu)
+    report("divide(8,1024,1024)", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(tp.deg2rad, xa)
+    cpu_ms, _ = bench(tp.deg2rad, xa_cpu)
+    report("deg2rad(8,1024,1024)", npu_ms, cpu_ms)
+
     npu_ms, _ = bench(tp._foreach_lerp, params, grads, 0.01)
     cpu_ms, _ = bench(tp._foreach_lerp, params_cpu, grads_cpu, 0.01)
     report("foreach_lerp 64 x (1024,1024)", npu_ms, cpu_ms)

@@ -2558,3 +2558,73 @@ def test_eye_integer():
     assert got.device.type == "npu"
     assert got.dtype == tp.int32
     same(got, tp.eye(4, dtype=tp.int32), "eye int32")
+
+# -- P40: legacy arithmetic spellings and angle units -------------------------
+
+def test_arithmetic_aliases():
+    x = rand(4, 6)
+    y = rand(4, 6, seed=1)
+    xn, yn = x.to("npu"), y.to("npu")
+    close(tp.multiply(xn, yn), tp.multiply(x, y), 1e-5, "multiply tensor")
+    close(tp.multiply(xn, 2.0), tp.multiply(x, 2.0), 1e-5, "multiply scalar")
+    close(tp.subtract(xn, yn, alpha=2.0), tp.subtract(x, y, alpha=2.0), 1e-5, "subtract")
+    close(tp.subtract(xn, 0.1), tp.subtract(x, 0.1), 1e-5, "subtract scalar")
+    close(tp.divide(xn, yn), tp.divide(x, y), 1e-5, "divide tensor")
+    close(tp.divide(xn, 2.0), tp.divide(x, 2.0), 1e-5, "divide scalar")
+    close(tp.true_divide(xn, yn), tp.true_divide(x, y), 1e-5, "true divide")
+    for name, args, kwargs in (("multiply_", (yn,), {}), ("subtract_", (0.1,), {"alpha": 2.0}),
+                               ("divide_", (yn,), {}), ("true_divide_", (2.0,), {})):
+        got = xn.clone()
+        getattr(got, name)(*args, **kwargs)
+        want = x.clone()
+        getattr(want, name)(*args, **kwargs)
+        close(got, want, 1e-5, name)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_elementwise_aliases(dtype, tol):
+    x = rand(4, 6, dtype=dtype)
+    xn = x.to("npu")
+    close(tp.negative(xn), tp.negative(x), tol, "negative")
+    close(tp.absolute(xn), tp.absolute(x), tol, "absolute")
+    got = xn.clone()
+    got.negative_()
+    want = x.clone()
+    want.negative_()
+    close(got, want, tol, "negative_")
+    got = xn.clone()
+    got.absolute_()
+    want = x.clone()
+    want.absolute_()
+    close(got, want, tol, "absolute_")
+    unit = tp.rand(4, 6, dtype=dtype).mul(1.6).sub(0.8)
+    un = unit.to("npu")
+    above = tp.rand(4, 6, dtype=dtype).add(1.5)
+    an = above.to("npu")
+    for name, src, srcn in (("arccos", unit, un), ("arcsin", unit, un),
+                            ("arctan", unit, un), ("arctanh", unit, un),
+                            ("arccosh", above, an), ("arcsinh", above, an)):
+        close(getattr(tp, name)(srcn), getattr(tp, name)(src), tol, name)
+        got = srcn.clone()
+        getattr(got, name + "_")()
+        want = src.clone()
+        getattr(want, name + "_")()
+        close(got, want, tol, name + "_")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_angle_units(dtype, tol):
+    x = rand(4, 6, dtype=dtype).mul(360)
+    xn = x.to("npu")
+    close(tp.deg2rad(xn), tp.deg2rad(x), tol, "deg2rad")
+    close(tp.rad2deg(xn), tp.rad2deg(x), tol, "rad2deg")
+    got = xn.clone()
+    got.deg2rad_()
+    want = x.clone()
+    want.deg2rad_()
+    close(got, want, tol, "deg2rad_")
+    got = xn.clone()
+    got.rad2deg_()
+    want = x.clone()
+    want.rad2deg_()
+    close(got, want, tol, "rad2deg_")
