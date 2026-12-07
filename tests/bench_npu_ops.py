@@ -424,6 +424,13 @@ def main():
     cpu_ms, _ = bench(tp._foreach_clamp_min, params_cpu, 0.0)
     report("foreach_clamp_min 64 x (1024,1024)", npu_ms, cpu_ms)
 
+    bnd = tp.rand(1000000).sort()[0]
+    vals = tp.randn(1000000) * 2
+    bnd_npu, vals_npu = bnd.to("npu"), vals.to("npu")
+    npu_ms, _ = bench(tp.searchsorted, bnd_npu, vals_npu)
+    cpu_ms, _ = bench(tp.searchsorted, bnd, vals)
+    report("searchsorted 1e6 in 1e6", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

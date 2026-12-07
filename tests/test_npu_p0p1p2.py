@@ -1928,3 +1928,49 @@ def test_foreach_clamp():
     tp._foreach_clamp_min_(dn, 0.0)
     tp._foreach_clamp_min_(hn, 0.0)
     _foreach_equal(dn, hn, "foreach clamp_min_ scalar")
+
+
+# -- P29: searchsorted ---------------------------------------------------------
+
+def test_searchsorted():
+    s = tp.tensor([1.0, 3.0, 5.0, 7.0, 9.0], dtype=tp.float32)
+    sn = s.to("npu")
+    v = tp.tensor([0.0, 2.5, 4.0, 5.0, 10.0], dtype=tp.float32)
+    vn = v.to("npu")
+    close(tp.searchsorted(sn, vn), tp.searchsorted(s, v), 0, "searchsorted tensor")
+    close(tp.searchsorted(sn, vn, right=True), tp.searchsorted(s, v, right=True),
+          0, "searchsorted right")
+    close(tp.searchsorted(sn, vn, side="right"), tp.searchsorted(s, v, side="right"),
+          0, "searchsorted side right")
+    assert tp.searchsorted(sn, vn, out_int32=True).dtype == tp.int32
+    close(tp.searchsorted(sn, vn, out_int32=True),
+          tp.searchsorted(s, v, out_int32=True), 0, "searchsorted int32")
+
+
+def test_searchsorted_scalar():
+    s = tp.tensor([1.0, 3.0, 5.0, 7.0, 9.0], dtype=tp.float32)
+    sn = s.to("npu")
+    for value in (0.0, 3.0, 3.5, 9.0, 12.0):
+        got = tp.searchsorted(sn, value)
+        assert got.shape == (), got.shape
+        close(got, tp.searchsorted(s, value), 0, "searchsorted scalar")
+
+
+def test_searchsorted_two_dimensional():
+    s = tp.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=tp.float32)
+    sn = s.to("npu")
+    v = tp.tensor([[0.0, 2.5, 2.0], [4.5, 7.0, 6.0]], dtype=tp.float32)
+    vn = v.to("npu")
+    close(tp.searchsorted(sn, vn), tp.searchsorted(s, v), 0, "searchsorted 2d")
+    close(tp.searchsorted(sn, vn, right=True), tp.searchsorted(s, v, right=True),
+          0, "searchsorted 2d right")
+
+
+def test_searchsorted_sorter():
+    boundaries = tp.tensor([5.0, 1.0, 7.0, 3.0], dtype=tp.float32)
+    sorter = tp.tensor([1, 3, 0, 2], dtype=tp.int64)
+    values = tp.tensor([4.0, 6.0], dtype=tp.float32)
+    close(tp.searchsorted(boundaries.to("npu"), values.to("npu"),
+                          sorter=sorter.to("npu")),
+          tp.searchsorted(boundaries, values, sorter=sorter), 0,
+          "searchsorted sorter")
