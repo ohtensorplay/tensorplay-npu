@@ -252,6 +252,15 @@ Tensor bitwise_not_kernel(const Tensor& self) {
     return out;
 }
 
+// The writing form: the complement is computed dense, then written back into
+// the operand's own storage so a strided target needs no special case.
+Tensor& bitwise_not__kernel(Tensor& self) {
+    if (self.numel() == 0) return self;
+    Tensor out = bitwise_not_kernel(self);
+    strided_copy(self, out);
+    return self;
+}
+
 Tensor& logical_and__kernel(Tensor& self, const Tensor& other) {
     static const OpApi api("aclnnInplaceLogicalAnd");
     const bool native = device_operand(self) && self.dtype() == DType::Bool &&
@@ -430,6 +439,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULogicalKernels) {
     m.impl("logical_xor", static_cast<sig::logical_xor*>(&logical_xor_kernel));
     m.impl("logical_not", static_cast<sig::logical_not*>(&logical_not_kernel));
     m.impl("bitwise_not", static_cast<sig::bitwise_not*>(&bitwise_not_kernel));
+    m.impl("bitwise_not_", static_cast<sig::bitwise_not_*>(&bitwise_not__kernel));
     m.impl("logical_and_", static_cast<sig::logical_and_*>(&logical_and__kernel));
     m.impl("logical_not_", static_cast<sig::logical_not_*>(&logical_not__kernel));
     m.impl("isfinite", static_cast<sig::isfinite*>(&isfinite_kernel));

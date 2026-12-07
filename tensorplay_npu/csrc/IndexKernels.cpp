@@ -366,6 +366,16 @@ Tensor scatter_add_kernel(const Tensor& self, int64_t dim, const Tensor& index,
     return scatter_impl(self, dim, index, src, 1, true);
 }
 
+// The writing form accumulates through the out-of-place operator and writes
+// the sum back, so the operand keeps its storage and layout.
+Tensor& scatter_add__kernel(Tensor& self, int64_t dim, const Tensor& index,
+                            const Tensor& src) {
+    if (self.numel() == 0) return self;
+    Tensor out = scatter_add_kernel(self, dim, index, src);
+    strided_copy(self, out);
+    return self;
+}
+
 // ``scatter_reduce`` with the original values included: the operator's own
 // reduce codes cover sums and products; amax/amin have no dimensional form in
 // the library, so the host implementation handles them.
@@ -752,6 +762,99 @@ Tensor& index_add_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
     return self;
 }
 
+// -- index_put --------------------------------------------------------------
+
+// The device operator writes through a tensor list in place; the out-of-place
+// form starts from a dense copy of ``self``.  Undefined entries stand for full
+// slices and are materialised as empty placeholders, exactly as the reference
+// backend does, with trailing ones dropped.
+bool index_put_operands(const Tensor& self, const std::vector<std::optional<Tensor>>& indices,
+                        const Tensor& values) {
+    if (!self.device().is_privateuse1() || self.dim() > kMaxAclDims ||
+        has_negative_stride(self)) {
+        return false;
+    }
+    for (const std::optional<Tensor>& index : indices) {
+        if (index.has_value() && index->defined()) {
+            if (!is_index_dtype(index->dtype()) || index->dim() > kMaxAclDims ||
+                has_negative_stride(*index)) {
+                return false;
+            }
+        }
+    }
+    return values.dim() <= kMaxAclDims && !has_negative_stride(values);
+}
+
+// A dense device copy of an operand that may live on the host or be strided.
+Tensor as_device(const Tensor& t, int index) {
+    return t.device().is_privateuse1() ? dense(t) : t.to(Device(DeviceType::PrivateUse1, index));
+}
+
+bool launch_index_put(Tensor& self, const std::vector<std::optional<Tensor>>& indices,
+                      const Tensor& values, bool accumulate, const OpApi& api) {
+    const int index = index_of(self.device());
+    std::vector<Tensor> operands;
+    operands.reserve(indices.size());
+    int64_t last_defined = -1;
+    for (size_t i = 0; i < indices.size(); ++i) {
+        if (indices[i].has_value() && indices[i]->defined()) {
+            operands.push_back(as_device(*indices[i], index));
+            last_defined = static_cast<int64_t>(i);
+        } else {
+            operands.push_back(empty_on({0}, self.dtype(), index));
+        }
+    }
+    // Trailing full slices are redundant and the operator mishandles their
+    // placeholder; an all-full-slice list is left untouched.
+    if (last_defined >= 0) operands.resize(static_cast<size_t>(last_defined) + 1);
+    const Tensor value = compute_operand(as_device(values, index), self.dtype());
+    if (self.numel() == 0 || value.numel() == 0) return true;
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorListRef list = args.tensor_list(operands);
+    const AclTensorRef valr = args.tensor(value);
+    api.run(index, selfr, list, valr, accumulate, false);
+    return true;
+}
+
+Tensor index_put_kernel(const Tensor& self, const std::vector<std::optional<Tensor>>& indices,
+                        const Tensor& values, bool accumulate) {
+    static const OpApi api("aclnnIndexPutImpl");
+    if (!index_put_operands(self, indices, values) || !api.valid()) {
+        return cpu_fallback::Kernel<"index_put", sig::index_put>::call(self, indices, values,
+                                                                       accumulate);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (self.numel() > 0) strided_copy(out, dense(self));
+    if (!launch_index_put(out, indices, values, accumulate, api)) {
+        return cpu_fallback::Kernel<"index_put", sig::index_put>::call(self, indices, values,
+                                                                       accumulate);
+    }
+    return out;
+}
+
+Tensor& index_put__kernel(Tensor& self, const std::vector<std::optional<Tensor>>& indices,
+                          const Tensor& values, bool accumulate) {
+    static const OpApi api("aclnnIndexPutImpl");
+    if (!index_put_operands(self, indices, values) || !api.valid()) {
+        return cpu_fallback::Kernel<"index_put_", sig::index_put_>::call(self, indices, values,
+                                                                         accumulate);
+    }
+    if (self.is_contiguous()) {
+        launch_index_put(self, indices, values, accumulate, api);
+        return self;
+    }
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index_of(self.device()));
+    strided_copy(out, self);
+    if (!launch_index_put(out, indices, values, accumulate, api)) {
+        return cpu_fallback::Kernel<"index_put_", sig::index_put_>::call(self, indices, values,
+                                                                         accumulate);
+    }
+    strided_copy(self, out);
+    return self;
+}
+
 // -- index_fill -------------------------------------------------------------
 
 // ``index_fill`` writes one value into every slice named by ``index`` along
@@ -842,6 +945,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
     m.impl("scatter.src", static_cast<sig::scatter__src*>(&scatter_src_kernel));
     m.impl("scatter.value", static_cast<sig::scatter__value*>(&scatter_value_kernel));
     m.impl("scatter_add", static_cast<sig::scatter_add*>(&scatter_add_kernel));
+    m.impl("scatter_add_", static_cast<sig::scatter_add_*>(&scatter_add__kernel));
     m.impl("scatter_reduce", static_cast<sig::scatter_reduce*>(&scatter_reduce_kernel));
     m.impl("scatter_reduce.two",
            static_cast<sig::scatter_reduce__two*>(&scatter_reduce_two_kernel));
@@ -852,6 +956,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
     m.impl("take", static_cast<sig::take*>(&take_kernel));
     m.impl("index_copy", static_cast<sig::index_copy*>(&index_copy_kernel));
     m.impl("index_copy_", static_cast<sig::index_copy_*>(&index_copy__kernel));
+    m.impl("index_put", static_cast<sig::index_put*>(&index_put_kernel));
+    m.impl("index_put_", static_cast<sig::index_put_*>(&index_put__kernel));
 }
 
 } // namespace npu
