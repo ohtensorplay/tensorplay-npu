@@ -186,6 +186,38 @@ Tensor triu_kernel(const Tensor& self, int64_t diagonal) {
     return out;
 }
 
+Tensor& tril__kernel(Tensor& self, int64_t diagonal) {
+    static const OpApi api("aclnnInplaceTril");
+    if (!on_device(self) || self.dim() < 2 || !api.valid()) {
+        return cpu_fallback::Kernel<"tril_", sig::tril_>::call(self, diagonal);
+    }
+    if (self.is_contiguous()) {
+        if (self.numel() == 0) return self;
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        api.run(index_of(self.device()), selfr, diagonal);
+        return self;
+    }
+    strided_copy(self, tril_kernel(self, diagonal));
+    return self;
+}
+
+Tensor& triu__kernel(Tensor& self, int64_t diagonal) {
+    static const OpApi api("aclnnInplaceTriu");
+    if (!on_device(self) || self.dim() < 2 || !api.valid()) {
+        return cpu_fallback::Kernel<"triu_", sig::triu_>::call(self, diagonal);
+    }
+    if (self.is_contiguous()) {
+        if (self.numel() == 0) return self;
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        api.run(index_of(self.device()), selfr, diagonal);
+        return self;
+    }
+    strided_copy(self, triu_kernel(self, diagonal));
+    return self;
+}
+
 // -- roll -------------------------------------------------------------------
 
 // A roll by a whole extent leaves the dimension in place; the remainder is
@@ -578,6 +610,23 @@ Tensor stack_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     return out;
 }
 
+// -- fill_diagonal_ ----------------------------------------------------------
+
+Tensor& fill_diagonal__kernel(Tensor& self, const Scalar& fill_value, bool wrap) {
+    static const OpApi api("aclnnInplaceFillDiagonal");
+    const bool native = on_device(self) && is_native_float(self.dtype()) && self.dim() >= 2 &&
+                        self.is_contiguous() && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"fill_diagonal_", sig::fill_diagonal_>::call(
+            self, fill_value, wrap);
+    }
+    if (self.numel() == 0) return self;
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    api.run(index_of(self.device()), selfr, args.scalar(fill_value, self.dtype()), wrap);
+    return self;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
@@ -599,6 +648,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("flip", static_cast<sig::flip*>(&flip_kernel));
     m.impl("channel_shuffle", static_cast<sig::channel_shuffle*>(&channel_shuffle_kernel));
     m.impl("stack", static_cast<sig::stack*>(&stack_kernel));
+    m.impl("tril_", static_cast<sig::tril_*>(&tril__kernel));
+    m.impl("triu_", static_cast<sig::triu_*>(&triu__kernel));
+    m.impl("fill_diagonal_", static_cast<sig::fill_diagonal_*>(&fill_diagonal__kernel));
 }
 
 } // namespace npu

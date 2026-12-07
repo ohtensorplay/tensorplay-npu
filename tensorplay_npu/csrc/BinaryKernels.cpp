@@ -850,6 +850,97 @@ Tensor& clamp_max___tensor_kernel(Tensor& self, const Tensor& max) {
     return self;
 }
 
+// -- logaddexp / logaddexp2 --------------------------------------------------
+
+// ``log(exp(a) + exp(b))`` and its base-2 spelling, read elementwise.
+Tensor logaddexp_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnLogAddExp");
+    if (!native_compare(self, other) || !api.valid()) {
+        return cpu_fallback::Kernel<"logaddexp", sig::logaddexp>::call(self, other);
+    }
+    const std::vector<int64_t> shape = broadcast_shapes(self.sizes().vec(), other.sizes().vec());
+    if (shape.empty() || shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"logaddexp", sig::logaddexp>::call(self, other);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(shape, self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef or_ = args.tensor(other);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, sr, or_, outr);
+    return out;
+}
+
+Tensor logaddexp2_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnLogAddExp2");
+    if (!native_compare(self, other) || !api.valid()) {
+        return cpu_fallback::Kernel<"logaddexp2", sig::logaddexp2>::call(self, other);
+    }
+    const std::vector<int64_t> shape = broadcast_shapes(self.sizes().vec(), other.sizes().vec());
+    if (shape.empty() || shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"logaddexp2", sig::logaddexp2>::call(self, other);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(shape, self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef or_ = args.tensor(other);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, sr, or_, outr);
+    return out;
+}
+
+// -- addr --------------------------------------------------------------------
+
+// ``beta * self + alpha * outer(vec1, vec2)`` over a matrix operand.
+bool addr_operands(const Tensor& self, const Tensor& vec1, const Tensor& vec2) {
+    return self.dim() == 2 && vec1.dim() == 1 && vec2.dim() == 1 &&
+           native_compare(self, vec1) && native_compare(self, vec2) &&
+           vec1.sizes()[0] == self.sizes()[0] && vec2.sizes()[0] == self.sizes()[1];
+}
+
+Tensor addr_kernel(const Tensor& self, const Tensor& vec1, const Tensor& vec2,
+                   const Scalar& beta, const Scalar& alpha) {
+    static const OpApi api("aclnnAddr");
+    if (!addr_operands(self, vec1, vec2) || !api.valid()) {
+        return cpu_fallback::Kernel<"addr", sig::addr>::call(self, vec1, vec2, beta, alpha);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    Tensor out = empty_on(self.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef vr1 = args.tensor(vec1);
+    const AclTensorRef vr2 = args.tensor(vec2);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, sr, vr1, vr2, args.scalar(beta, dtype), args.scalar(alpha, dtype), outr);
+    return out;
+}
+
+Tensor& addr__kernel(Tensor& self, const Tensor& vec1, const Tensor& vec2, const Scalar& beta,
+                     const Scalar& alpha) {
+    static const OpApi api("aclnnInplaceAddr");
+    if (!addr_operands(self, vec1, vec2) || !api.valid()) {
+        return cpu_fallback::Kernel<"addr_", sig::addr_>::call(self, vec1, vec2, beta, alpha);
+    }
+    if (self.is_contiguous()) {
+        if (self.numel() == 0) return self;
+        AclArgs args;
+        const AclTensorRef sr = args.tensor(self);
+        const AclTensorRef vr1 = args.tensor(vec1);
+        const AclTensorRef vr2 = args.tensor(vec2);
+        api.run(index_of(self.device()), sr, vr1, vr2, args.scalar(beta, self.dtype()),
+                args.scalar(alpha, self.dtype()));
+        return self;
+    }
+    strided_copy(self, addr_kernel(self, vec1, vec2, beta, alpha));
+    return self;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
@@ -896,6 +987,10 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("clamp_.Tensor", static_cast<sig::clamp___Tensor*>(&clamp___tensor_kernel));
     m.impl("clamp_min_.Tensor", static_cast<sig::clamp_min___Tensor*>(&clamp_min___tensor_kernel));
     m.impl("clamp_max_.Tensor", static_cast<sig::clamp_max___Tensor*>(&clamp_max___tensor_kernel));
+    m.impl("logaddexp", static_cast<sig::logaddexp*>(&logaddexp_kernel));
+    m.impl("logaddexp2", static_cast<sig::logaddexp2*>(&logaddexp2_kernel));
+    m.impl("addr", static_cast<sig::addr*>(&addr_kernel));
+    m.impl("addr_", static_cast<sig::addr_*>(&addr__kernel));
 }
 
 } // namespace npu

@@ -197,6 +197,27 @@ Tensor dot_kernel(const Tensor& self, const Tensor& tensor) {
     return out;
 }
 
+// -- vdot -------------------------------------------------------------------
+
+// The conjugated scalar product; the device types are all real, where the
+// conjugation is the identity.
+Tensor vdot_kernel(const Tensor& self, const Tensor& tensor) {
+    static const OpApi api("aclnnDot");
+    const bool native = native_pair(self, tensor) && self.dim() == 1 && tensor.dim() == 1 &&
+                        self.numel() == tensor.numel() && self.numel() > 0 && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"vdot", sig::vdot>::call(self, tensor);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on({}, self.dtype(), index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef yr = args.tensor(tensor);
+    const AclTensorRef outr = args.tensor_0d(out);
+    api.run(index, xr, yr, outr);
+    return out;
+}
+
 // -- inverse ----------------------------------------------------------------
 
 // The operator computes in float32; a half operand is widened for the launch
@@ -231,6 +252,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("matmul", static_cast<sig::matmul*>(&matmul_kernel));
     m.impl("linear", static_cast<sig::linear*>(&linear_kernel));
     m.impl("dot", static_cast<sig::dot*>(&dot_kernel));
+    m.impl("vdot", static_cast<sig::vdot*>(&vdot_kernel));
     m.impl("inverse", static_cast<sig::inverse*>(&inverse_kernel));
 }
 

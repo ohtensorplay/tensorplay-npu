@@ -473,6 +473,70 @@ Tensor take_kernel(const Tensor& self, const Tensor& index) {
     return out;
 }
 
+// -- index_copy -------------------------------------------------------------
+
+bool index_copy_operands(const Tensor& self, const Tensor& index, const Tensor& source) {
+    return on_device(self) && on_device(index) && on_device(source) &&
+           is_index_dtype(index.dtype()) && index.dim() == 1 &&
+           self.dtype() == source.dtype() && is_native_float(self.dtype()) &&
+           self.dim() >= 1 && self.dim() <= kMaxAclDims && source.dim() == self.dim();
+}
+
+std::optional<int64_t> index_copy_axis(const Tensor& self, int64_t dim, const Tensor& index,
+                                       const Tensor& source) {
+    int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) return std::nullopt;
+    if (index.numel() != source.sizes()[static_cast<size_t>(axis)]) return std::nullopt;
+    return axis;
+}
+
+Tensor index_copy_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                         const Tensor& source) {
+    static const OpApi api("aclnnIndexCopy");
+    if (!index_copy_operands(self, index, source) || !api.valid()) {
+        return cpu_fallback::Kernel<"index_copy", sig::index_copy>::call(self, dim, index,
+                                                                          source);
+    }
+    const std::optional<int64_t> axis = index_copy_axis(self, dim, index, source);
+    if (!axis.has_value()) {
+        return cpu_fallback::Kernel<"index_copy", sig::index_copy>::call(self, dim, index,
+                                                                          source);
+    }
+    const int i = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), i);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(dense(self));
+    const AclTensorRef ir = args.tensor(dense(index));
+    const AclTensorRef srcr = args.tensor(dense(source));
+    const AclTensorRef outr = args.tensor(out);
+    api.run(i, sr, *axis, ir, srcr, outr);
+    return out;
+}
+
+Tensor& index_copy__kernel(Tensor& self, int64_t dim, const Tensor& index,
+                           const Tensor& source) {
+    static const OpApi api("aclnnInplaceIndexCopy");
+    const std::optional<int64_t> axis = index_copy_operands(self, index, source)
+                                            ? index_copy_axis(self, dim, index, source)
+                                            : std::nullopt;
+    if (!axis.has_value() || !api.valid()) {
+        return cpu_fallback::Kernel<"index_copy_", sig::index_copy_>::call(self, dim, index,
+                                                                           source);
+    }
+    if (self.is_contiguous()) {
+        if (self.numel() == 0) return self;
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        const AclTensorRef ir = args.tensor(dense(index));
+        const AclTensorRef srcr = args.tensor(dense(source));
+        api.run(index_of(self.device()), selfr, *axis, ir, srcr);
+        return self;
+    }
+    strided_copy(self, index_copy_kernel(self, dim, index, source));
+    return self;
+}
+
 // -- sort / topk ------------------------------------------------------------
 
 bool sortable(DType dtype) {
@@ -786,6 +850,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
     m.impl("sort.stable", static_cast<sig::sort__stable*>(&sort_stable_kernel));
     m.impl("topk", static_cast<sig::topk*>(&topk_kernel));
     m.impl("take", static_cast<sig::take*>(&take_kernel));
+    m.impl("index_copy", static_cast<sig::index_copy*>(&index_copy_kernel));
+    m.impl("index_copy_", static_cast<sig::index_copy_*>(&index_copy__kernel));
 }
 
 } // namespace npu

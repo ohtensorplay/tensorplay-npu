@@ -252,6 +252,39 @@ Tensor bitwise_not_kernel(const Tensor& self) {
     return out;
 }
 
+Tensor& logical_and__kernel(Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnInplaceLogicalAnd");
+    const bool native = device_operand(self) && self.dtype() == DType::Bool &&
+                        self.is_contiguous() && boolean_operand(other) &&
+                        broadcast_shapes(self.sizes().vec(), other.sizes().vec()) ==
+                            self.sizes().vec() &&
+                        api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"logical_and_", sig::logical_and_>::call(self, other);
+    }
+    if (self.numel() == 0) return self;
+    const Tensor b = as_boolean(other);
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef br = args.tensor(b);
+    api.run(index_of(self.device()), selfr, br);
+    return self;
+}
+
+Tensor& logical_not__kernel(Tensor& self) {
+    static const OpApi api("aclnnInplaceLogicalNot");
+    const bool native = device_operand(self) && self.dtype() == DType::Bool &&
+                        self.is_contiguous() && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"logical_not_", sig::logical_not_>::call(self);
+    }
+    if (self.numel() == 0) return self;
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    api.run(index_of(self.device()), selfr);
+    return self;
+}
+
 // -- isfinite / isclose ------------------------------------------------------
 
 Tensor isfinite_kernel(const Tensor& self) {
@@ -397,6 +430,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULogicalKernels) {
     m.impl("logical_xor", static_cast<sig::logical_xor*>(&logical_xor_kernel));
     m.impl("logical_not", static_cast<sig::logical_not*>(&logical_not_kernel));
     m.impl("bitwise_not", static_cast<sig::bitwise_not*>(&bitwise_not_kernel));
+    m.impl("logical_and_", static_cast<sig::logical_and_*>(&logical_and__kernel));
+    m.impl("logical_not_", static_cast<sig::logical_not_*>(&logical_not__kernel));
     m.impl("isfinite", static_cast<sig::isfinite*>(&isfinite_kernel));
     m.impl("isclose", static_cast<sig::isclose*>(&isclose_kernel));
     m.impl("all", static_cast<sig::all*>(&all_kernel));
