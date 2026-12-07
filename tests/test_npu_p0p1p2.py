@@ -1716,3 +1716,15 @@ def test_masked_fill_value_forms():
     hn3 = x.clone()
     hn3.masked_fill_(mask, tp.tensor(2.5))
     close(dn3, hn3, 1e-5, "masked_fill_.Tensor")
+
+
+# -- P22: the plain layer-norm spelling ---------------------------------------
+
+def test_layer_norm_spelling():
+    x = rand(4, 5, 6, dtype=tp.float32)
+    w = rand(6, seed=1, dtype=tp.float32)
+    b = rand(6, seed=2, dtype=tp.float32)
+    close(tp.layer_norm(x.to("npu"), [6], w.to("npu"), b.to("npu")),
+          tp.layer_norm(x, [6], w, b), 1e-5, "layer_norm weighted")
+    close(tp.layer_norm(x.to("npu"), [5, 6], None, None, 1e-3),
+          tp.layer_norm(x, [5, 6], None, None, 1e-3), 1e-5, "layer_norm plain")
