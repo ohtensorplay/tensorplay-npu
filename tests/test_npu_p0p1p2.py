@@ -2197,3 +2197,69 @@ def test_sdpa_shape_mismatch_errors():
     v = rand(2, 4, 7, 16, seed=2)
     with pytest.raises(Exception):
         _sdpa(q.to("npu"), k.to("npu"), v.to("npu"))
+
+# -- P34: adaptive pooling in one, two and three dimensions -------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_adaptive_pool1d(dtype, tol):
+    for shape, out in (((2, 3, 9), [4]), ((2, 3, 9), [9]), ((5, 8), [3]),
+                       ((2, 4, 11), [1])):
+        x = rand(*shape, dtype=dtype)
+        xn = x.to("npu")
+        close(tp.adaptive_avg_pool1d(xn, out), tp.adaptive_avg_pool1d(x, out),
+              tol, f"adaptive avg pool1d {shape}")
+        want = tp._C.adaptive_max_pool1d(x, out)
+        got = tp._C.adaptive_max_pool1d(xn, out)
+        close(got[0], want[0], tol, f"adaptive max pool1d {shape}")
+        close(got[1], want[1], 0, f"adaptive max pool1d indices {shape}")
+        assert got[1].dtype == tp.int64
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_adaptive_pool2d_indices(dtype, tol):
+    x = rand(2, 3, 9, 11, dtype=dtype)
+    xn = x.to("npu")
+    want = tp._C.adaptive_max_pool2d_with_indices(x, [4, 5])
+    got = tp._C.adaptive_max_pool2d_with_indices(xn, [4, 5])
+    close(got[0], want[0], tol, "adaptive max pool2d values")
+    close(got[1], want[1], 0, "adaptive max pool2d indices")
+    assert got[1].dtype == tp.int64
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_adaptive_pool3d(dtype, tol):
+    x = rand(2, 3, 6, 7, 8, dtype=dtype)
+    xn = x.to("npu")
+    want = tp._C.adaptive_max_pool3d(x, [2, 3, 4])
+    got = tp._C.adaptive_max_pool3d(xn, [2, 3, 4])
+    close(got[0], want[0], tol, "adaptive max pool3d values")
+    close(got[1], want[1], 0, "adaptive max pool3d indices")
+    assert got[1].dtype == tp.int64
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_adaptive_pool_backward(dtype, tol):
+    tp.manual_seed(0)
+    x = rand(2, 3, 9, 11, dtype=dtype)
+    xn = x.to("npu")
+    dy = rand(2, 3, 4, 5, seed=1, dtype=dtype)
+    close(tp._C.adaptive_max_pool2d_backward(dy.to("npu"), xn),
+          tp._C.adaptive_max_pool2d_backward(dy, x), tol, "adaptive max pool2d backward")
+    dz = rand(2, 3, 6, 7, 8, seed=2, dtype=dtype)
+    dzn = dz.to("npu")
+    dy3 = rand(2, 3, 2, 3, 4, seed=3, dtype=dtype)
+    indices = tp._C.adaptive_max_pool3d(dz, [2, 3, 4])[1]
+    close(tp._C.adaptive_max_pool3d_backward(dy3.to("npu"), dzn, indices.to("npu")),
+          tp._C.adaptive_max_pool3d_backward(dy3, dz, indices), tol,
+          "adaptive max pool3d backward")
+
+
+def test_adaptive_pool_gradients():
+    x = rand(2, 3, 9, 11)
+    xn = x.to("npu").requires_grad_()
+    cpu = x.requires_grad_()
+    got = tp._C.adaptive_max_pool2d(xn, [4, 5])
+    want = tp._C.adaptive_max_pool2d(cpu, [4, 5])
+    (gp,) = tp.autograd.grad(got.sum(), [xn])
+    (wp,) = tp.autograd.grad(want.sum(), [cpu])
+    close(gp, wp, 1e-5, "adaptive max pool2d grad")

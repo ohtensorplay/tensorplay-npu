@@ -102,6 +102,22 @@ def main():
     cpu_ms, _ = bench(F.avg_pool2d, x_cpu, 2, 2)
     report("avg_pool2d(8,3,128,128)", npu_ms, cpu_ms)
 
+    npu_ms, _ = bench(F.adaptive_max_pool2d, x, (32, 32), return_indices=True)
+    cpu_ms, _ = bench(F.adaptive_max_pool2d, x_cpu, (32, 32), return_indices=True)
+    report("adaptive_max_pool2d(8,3,128,128)", npu_ms, cpu_ms)
+
+    x1 = tp.randn(8, 3, 4096, device="npu")
+    x1_cpu = x1.cpu()
+    npu_ms, _ = bench(F.adaptive_avg_pool1d, x1, 1024)
+    cpu_ms, _ = bench(F.adaptive_avg_pool1d, x1_cpu, 1024)
+    report("adaptive_avg_pool1d(8,3,4096)", npu_ms, cpu_ms)
+
+    x3 = tp.randn(4, 8, 32, 32, 32, device="npu")
+    x3_cpu = x3.cpu()
+    npu_ms, _ = bench(F.adaptive_max_pool3d, x3, (8, 8, 8), return_indices=True)
+    cpu_ms, _ = bench(F.adaptive_max_pool3d, x3_cpu, (8, 8, 8), return_indices=True)
+    report("adaptive_max_pool3d(4,8,32,32,32)", npu_ms, cpu_ms)
+
     # 6. Random
     print("\n[6] Random (1024x1024)")
     npu_ms, _ = bench(tp.rand, (1024, 1024), dtype=tp.float32, device="npu")
