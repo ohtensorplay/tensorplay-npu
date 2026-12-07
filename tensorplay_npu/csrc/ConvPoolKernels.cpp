@@ -644,12 +644,14 @@ Tensor adaptive_avg_pool2d_backward_kernel(const Tensor& grad_output, const Tens
 
 // -- adaptive pooling in three dimensions ------------------------------------
 
-Tensor adaptive_avg_pool3d_kernel(const Tensor& input, const std::vector<int64_t>& output_size) {
+// The device body both three-dimensional average-pool spellings share; the
+// caller supplies its own host fallback.
+std::optional<Tensor> adaptive_avg_pool3d_on(const Tensor& input,
+                                             const std::vector<int64_t>& output_size) {
     static const OpApi api("aclnnAdaptiveAvgPool3d");
     if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 5 ||
         has_negative_stride(input) || output_size.size() != 3 || !api.valid()) {
-        return cpu_fallback::Kernel<"_adaptive_avg_pool3d", sig::_adaptive_avg_pool3d>::call(
-            input, output_size);
+        return std::nullopt;
     }
     const int index = index_of(input.device());
     const std::vector<int64_t> sizes = adaptive_output_size(input, output_size);
@@ -664,13 +666,13 @@ Tensor adaptive_avg_pool3d_kernel(const Tensor& input, const std::vector<int64_t
     return out;
 }
 
-Tensor adaptive_avg_pool3d_backward_kernel(const Tensor& grad_output, const Tensor& input) {
+std::optional<Tensor> adaptive_avg_pool3d_backward_on(const Tensor& grad_output,
+                                                      const Tensor& input) {
     static const OpApi api("aclnnAdaptiveAvgPool3dBackward");
     if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 5 ||
         has_negative_stride(input) || has_negative_stride(grad_output) ||
         grad_output.dtype() != input.dtype() || !api.valid()) {
-        return cpu_fallback::Kernel<"_adaptive_avg_pool3d_backward",
-                                    sig::_adaptive_avg_pool3d_backward>::call(grad_output, input);
+        return std::nullopt;
     }
     const int index = index_of(input.device());
     const Tensor dy = compute_operand(grad_output, input.dtype());
@@ -683,6 +685,31 @@ Tensor adaptive_avg_pool3d_backward_kernel(const Tensor& grad_output, const Tens
     const AclTensorRef dxr = args.tensor_format(dx, ACL_FORMAT_NCDHW);
     api.run(index, dyr, xr, dxr);
     return dx;
+}
+
+Tensor adaptive_avg_pool3d_kernel(const Tensor& input, const std::vector<int64_t>& output_size) {
+    if (auto r = adaptive_avg_pool3d_on(input, output_size)) return *r;
+    return cpu_fallback::Kernel<"_adaptive_avg_pool3d", sig::_adaptive_avg_pool3d>::call(
+        input, output_size);
+}
+
+Tensor adaptive_avg_pool3d_backward_kernel(const Tensor& grad_output, const Tensor& input) {
+    if (auto r = adaptive_avg_pool3d_backward_on(grad_output, input)) return *r;
+    return cpu_fallback::Kernel<"_adaptive_avg_pool3d_backward",
+                                sig::_adaptive_avg_pool3d_backward>::call(grad_output, input);
+}
+
+Tensor adaptive_avg_pool3d_op_kernel(const Tensor& input,
+                                     const std::vector<int64_t>& output_size) {
+    if (auto r = adaptive_avg_pool3d_on(input, output_size)) return *r;
+    return cpu_fallback::Kernel<"adaptive_avg_pool3d", sig::adaptive_avg_pool3d>::call(
+        input, output_size);
+}
+
+Tensor adaptive_avg_pool3d_backward_op_kernel(const Tensor& grad_output, const Tensor& input) {
+    if (auto r = adaptive_avg_pool3d_backward_on(grad_output, input)) return *r;
+    return cpu_fallback::Kernel<"adaptive_avg_pool3d_backward",
+                                sig::adaptive_avg_pool3d_backward>::call(grad_output, input);
 }
 
 Tensor adaptive_max_pool2d_kernel(const Tensor& input, const std::vector<int64_t>& output_size) {
@@ -1499,6 +1526,11 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("_adaptive_avg_pool2d_backward",
            static_cast<sig::_adaptive_avg_pool2d_backward*>(
                &adaptive_avg_pool2d_backward_kernel));
+    m.impl("adaptive_avg_pool3d",
+           static_cast<sig::adaptive_avg_pool3d*>(&adaptive_avg_pool3d_op_kernel));
+    m.impl("adaptive_avg_pool3d_backward",
+           static_cast<sig::adaptive_avg_pool3d_backward*>(
+               &adaptive_avg_pool3d_backward_op_kernel));
     m.impl("_adaptive_avg_pool3d",
            static_cast<sig::_adaptive_avg_pool3d*>(&adaptive_avg_pool3d_kernel));
     m.impl("_adaptive_avg_pool3d_backward",
