@@ -276,6 +276,16 @@ def main():
                       align_corners=False)
     report("upsample_bicubic2d(16,64,64,64)", npu_ms, cpu_ms)
 
+    x = tp.randn(4, 32, 64, 64, 64, device="npu")
+    x_cpu = x.cpu()
+    npu_ms, _ = bench(F.avg_pool3d, x, (2, 2, 2), (2, 2, 2))
+    cpu_ms, _ = bench(F.avg_pool3d, x_cpu, (2, 2, 2), (2, 2, 2))
+    report("avg_pool3d(4,32,64,64,64)", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(F.max_pool3d, x, (2, 2, 2), (2, 2, 2))
+    cpu_ms, _ = bench(F.max_pool3d, x_cpu, (2, 2, 2), (2, 2, 2))
+    report("max_pool3d(4,32,64,64,64)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

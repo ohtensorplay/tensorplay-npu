@@ -1328,3 +1328,48 @@ def test_upsample_bicubic2d():
     F.interpolate(hn, scale_factor=2, mode="bicubic",
                   align_corners=False).sum().backward()
     close(dn.grad, hn.grad, 1e-5, "upsample_bicubic2d grad")
+
+
+# -- P13: three-dimensional pooling -------------------------------------------
+
+def test_avg_pool3d():
+    x = rand(2, 3, 8, 8, 8, dtype=tp.float32)
+    close(F.avg_pool3d(x.to("npu"), (2, 2, 2), (2, 2, 2)),
+          F.avg_pool3d(x, (2, 2, 2), (2, 2, 2)), 1e-5, "avg_pool3d")
+    close(F.avg_pool3d(x.to("npu"), (3, 3, 3), (2, 2, 2), (1, 1, 1),
+                       ceil_mode=True),
+          F.avg_pool3d(x, (3, 3, 3), (2, 2, 2), (1, 1, 1), ceil_mode=True),
+          1e-5, "avg_pool3d ceil")
+    dn = x.to("npu").requires_grad_(True)
+    F.avg_pool3d(dn, (2, 2, 2), (2, 2, 2)).sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.avg_pool3d(hn, (2, 2, 2), (2, 2, 2)).sum().backward()
+    close(dn.grad, hn.grad, 1e-5, "avg_pool3d grad")
+
+
+def test_max_pool3d():
+    x = rand(2, 3, 8, 8, 8, dtype=tp.float32)
+    close(F.max_pool3d(x.to("npu"), (2, 2, 2), (2, 2, 2)),
+          F.max_pool3d(x, (2, 2, 2), (2, 2, 2)), 1e-5, "max_pool3d")
+    close(F.max_pool3d(x.to("npu"), (3, 3, 3), (2, 2, 2), (1, 1, 1),
+                       ceil_mode=True),
+          F.max_pool3d(x, (3, 3, 3), (2, 2, 2), (1, 1, 1), ceil_mode=True),
+          1e-5, "max_pool3d ceil")
+    dn = x.to("npu").requires_grad_(True)
+    F.max_pool3d(dn, (2, 2, 2), (2, 2, 2)).sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.max_pool3d(hn, (2, 2, 2), (2, 2, 2)).sum().backward()
+    close(dn.grad, hn.grad, 1e-5, "max_pool3d grad")
+
+
+def test_max_pool3d_with_indices():
+    x = rand(2, 3, 8, 8, 8, dtype=tp.float32)
+    vn, in_ = F.max_pool3d_with_indices(x.to("npu"), (2, 2, 2), (2, 2, 2))
+    vh, ih = F.max_pool3d_with_indices(x, (2, 2, 2), (2, 2, 2))
+    close(vn, vh, 1e-5, "max_pool3d_with_indices")
+    assert tuple(in_.shape) == tuple(ih.shape), (in_.shape, ih.shape)
+    dn = x.to("npu").requires_grad_(True)
+    F.max_pool3d_with_indices(dn, (2, 2, 2), (2, 2, 2))[0].sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.max_pool3d_with_indices(hn, (2, 2, 2), (2, 2, 2))[0].sum().backward()
+    close(dn.grad, hn.grad, 1e-5, "max_pool3d_with_indices grad")
