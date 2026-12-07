@@ -121,10 +121,11 @@ print(z.cpu().shape, float(loss.cpu()))
 | 二元 | `add`/`sub`/`mul`/`div`（广播、原地、标量形式）、`pow`（张量-标量）、`rsub`、`maximum`/`minimum`、`fmax`/`fmin`、钳位族、`logaddexp`/`logaddexp2`、`addr` |
 | 一元 | `exp`、`log`、`sqrt`、`rsqrt`、`neg`、`abs`、`relu`、`sigmoid`、`tanh`、`silu`、`gelu` 及其反向内核，另有 `exp2`/`frac`/`reciprocal`/`erfinv`/`sgn`、每个逐元素算子的原地形式、`logit` 及反向、`nan_to_num`（含原地） |
 | 激活 | `elu`、`celu`、`leaky_relu`、`mish`、`selu`、`relu6`、`hardsigmoid`、`hardswish`、`hardtanh`、`threshold`、`softplus`、`softshrink`、`hardshrink` 及其反向与原地形式 |
-| 逻辑 | `logical_and`/`or`/`xor`/`not`（含原地）、`bitwise_and`/`or`/`xor` 与左右移位（含标量与原地形式）、`bitwise_not`、`isfinite`、`isposinf`/`isneginf`、`isclose`、`all`/`any`、`masked_fill`（常量或张量填充值，含原地） |
+| 逻辑 | `logical_and`/`or`/`xor`/`not`（含原地）、`bitwise_and`/`or`/`xor` 与左右移位（含标量与原地形式）、`bitwise_not`、`isfinite`、`isposinf`/`isneginf`、`isclose`、`all`/`any`、`where`（张量形式与带标量伙伴的形式）、`masked_fill`（常量或张量填充值，含原地） |
 | Blas | `mm`、`addmm`、`bmm`、`matmul`、`linear`（原地读转置）、`mv`、`addmv`、`addbmm`/`baddbmm`（含原地）、`dot`、`vdot`、`inverse`、`linalg_cross` |
 | 卷积与采样 | `conv2d`、`conv3d`、1 维、2 维和 3 维的 max/average/adaptive 池化（max 池化含窗口索引）、2 维和 3 维 max 反池化及其反向、1 维/2 维/3 维上采样（最近邻、精确最近邻、线性、三线性、双三次）及反向、`embedding` 及反向、2 维和 3 维 `grid_sample` 及反向、`im2col`/`col2im` |
 | 损失 | `smooth_l1_loss`、`l1_loss`、`soft_margin_loss`、`kl_div`、`binary_cross_entropy`（普通、带权、logit 融合）、均方误差反向及交叉熵 / `nll_loss` 族 |
+| 注意力 | `scaled_dot_product_attention`（普通、因果、布尔或加性掩码、分组查询头，以及自定义缩放） |
 | 归一化 | `rms_norm`（含 `_fused_rms_norm` 及其反向）、`layer_norm`、`native_layer_norm` 及反向、`batch_norm` / `native_batch_norm`、`group_norm` / `native_group_norm` 及反向、`nll_loss` / `nll_loss_forward` / `nll_loss_backward`（channel-first 1–5 维） |
 | 索引 | `argmax`/`argmin`、`gather`、`index_select`、`scatter.src`/`.value`（含原地）、`scatter_add`、`scatter_reduce`（含原地）（`sum`/`prod` 在设备，`amin`/`amax` 在主机）、`cumsum`/`cumprod`、`cummax`/`cummin`、`sort`/`topk`、`searchsorted`（张量形式与标量形式）、`bucketize`（张量形式与标量形式）、`take`、`index_copy`、`gcd`、`median`/`nanmedian`、`kthvalue` |
 | 形状 | `expand`、`diagonal`、`diag`/`diag_embed`、`trace`、`tril`/`triu`（含原地）、`roll`、`repeat`、`constant_pad_nd`、复制、反射与循环填充及反向、`flip`、`channel_shuffle`、`pixel_shuffle`/`pixel_unshuffle`、`stack`、`fill_diagonal_` |
