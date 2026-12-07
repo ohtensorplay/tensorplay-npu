@@ -323,6 +323,24 @@ Tensor logit_kernel(const Tensor& self, const std::optional<Scalar>& eps) {
     return out;
 }
 
+// The activation and the logit have no writing operator in the library, so
+// they compute a fresh result and land it back over the operand.
+Tensor& gelu__kernel(Tensor& self, const std::string& approximate) {
+    if (!native_operand(self)) {
+        return cpu_fallback::Kernel<"gelu_", sig::gelu_>::call(self, approximate);
+    }
+    strided_copy(self, gelu_kernel(self, approximate));
+    return self;
+}
+
+Tensor& logit__kernel(Tensor& self, const std::optional<Scalar>& eps) {
+    if (!native_operand(self)) {
+        return cpu_fallback::Kernel<"logit_", sig::logit_>::call(self, eps);
+    }
+    strided_copy(self, logit_kernel(self, eps));
+    return self;
+}
+
 Tensor logit_backward_kernel(const Tensor& grad_output, const Tensor& self,
                              const std::optional<Scalar>& eps) {
     static const OpApi api("aclnnLogitGrad");
@@ -426,6 +444,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
     m.impl("tanh", static_cast<sig::tanh*>(&tanh_kernel));
     m.impl("silu", static_cast<sig::silu*>(&silu_kernel));
     m.impl("gelu", static_cast<sig::gelu*>(&gelu_kernel));
+    m.impl("gelu_", static_cast<sig::gelu_*>(&gelu__kernel));
     // Trigonometric and hyperbolic.
     m.impl("sin", static_cast<sig::sin*>(&sin_kernel));
     m.impl("cos", static_cast<sig::cos*>(&cos_kernel));
@@ -507,6 +526,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
     m.impl("gelu_backward", static_cast<sig::gelu_backward*>(&gelu_backward_kernel));
     m.impl("silu_backward", static_cast<sig::silu_backward*>(&silu_backward_kernel));
     m.impl("logit", static_cast<sig::logit*>(&logit_kernel));
+    m.impl("logit_", static_cast<sig::logit_*>(&logit__kernel));
     m.impl("logit_backward", static_cast<sig::logit_backward*>(&logit_backward_kernel));
     m.impl("nan_to_num", static_cast<sig::nan_to_num*>(&nan_to_num_kernel));
     m.impl("nan_to_num_", static_cast<sig::nan_to_num_*>(&nan_to_num_kernel_));

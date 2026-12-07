@@ -964,6 +964,57 @@ Tensor cross_entropy_loss_kernel(const Tensor& self, const Tensor& target,
     return loss;
 }
 
+// -- renorm ------------------------------------------------------------------
+
+// Every row along ``dim`` is rescaled so that its p-norm stays at or below the
+// cap; the operator reads the exponent and the cap as scalars of the operand's
+// own type.
+Tensor renorm_kernel(const Tensor& self, const Scalar& p, int64_t dim, const Scalar& maxnorm) {
+    static const OpApi api("aclnnRenorm");
+    bool native = native_float_on_device(self) && self.dim() > 0 && api.valid();
+    int64_t axis = dim;
+    if (native) {
+        axis = dim < 0 ? dim + self.dim() : dim;
+        native = axis >= 0 && axis < self.dim();
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"renorm", sig::renorm>::call(self, p, dim, maxnorm);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclScalarRef pr = args.scalar(p, self.dtype());
+    const AclScalarRef capr = args.scalar(maxnorm, self.dtype());
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, pr, axis, capr, outr);
+    return out;
+}
+
+Tensor& renorm__kernel(Tensor& self, const Scalar& p, int64_t dim, const Scalar& maxnorm) {
+    static const OpApi api("aclnnInplaceRenorm");
+    bool native = native_float_on_device(self) && self.dim() > 0 && api.valid();
+    int64_t axis = dim;
+    if (native) {
+        axis = dim < 0 ? dim + self.dim() : dim;
+        native = axis >= 0 && axis < self.dim();
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"renorm_", sig::renorm_>::call(self, p, dim, maxnorm);
+    }
+    if (self.numel() == 0) return self;
+    if (self.is_contiguous()) {
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        api.run(index_of(self.device()), selfr, args.scalar(p, self.dtype()), axis,
+                args.scalar(maxnorm, self.dtype()));
+        return self;
+    }
+    strided_copy(self, renorm_kernel(self, p, dim, maxnorm));
+    return self;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUNormalizationKernels) {
@@ -991,6 +1042,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUNormalizationKernels) {
     m.impl("nll_loss2d_backward",
            static_cast<sig::nll_loss2d_backward*>(&nll_loss2d_backward_kernel));
     m.impl("cross_entropy_loss", static_cast<sig::cross_entropy_loss*>(&cross_entropy_loss_kernel));
+    m.impl("renorm", static_cast<sig::renorm*>(&renorm_kernel));
+    m.impl("renorm_", static_cast<sig::renorm_*>(&renorm__kernel));
 }
 
 } // namespace npu

@@ -395,6 +395,68 @@ Tensor& logical_not__kernel(Tensor& self) {
     return self;
 }
 
+// A boolean operand written in place: the result fits the operand's own
+// shape, so the negated comparison lands straight back over it.
+Tensor& logical_xor__kernel(Tensor& self, const Tensor& other) {
+    const bool native = device_operand(self) && self.dtype() == DType::Bool &&
+                        boolean_operand(other) &&
+                        broadcast_shapes(self.sizes().vec(), other.sizes().vec()) ==
+                            self.sizes().vec();
+    if (!native) {
+        return cpu_fallback::Kernel<"logical_xor_", sig::logical_xor_>::call(self, other);
+    }
+    if (self.numel() == 0) return self;
+    strided_copy(self, logical_xor_kernel(self, other));
+    return self;
+}
+
+// -- masked_scatter ----------------------------------------------------------
+
+// The library writes in place only, so the out-of-place form starts from a copy
+// of the operand and the writing form works on the operand itself.
+bool masked_scatter_operands(const Tensor& self, const Tensor& mask, const Tensor& source) {
+    return device_operand(self) && is_native_float(self.dtype()) && mask.dtype() == DType::Bool &&
+           device_operand(mask) && device_operand(source) && source.dtype() == self.dtype() &&
+           broadcast_shapes(self.sizes().vec(), mask.sizes().vec()) == self.sizes().vec();
+}
+
+Tensor masked_scatter_kernel(const Tensor& self, const Tensor& mask, const Tensor& source) {
+    static const OpApi api("aclnnInplaceMaskedScatter");
+    if (!masked_scatter_operands(self, mask, source) || !api.valid()) {
+        return cpu_fallback::Kernel<"masked_scatter", sig::masked_scatter>::call(self, mask,
+                                                                                 source);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return out;
+    strided_copy(out, self);
+    AclArgs args;
+    const AclTensorRef outr = args.tensor(out);
+    const AclTensorRef maskr = args.tensor(mask);
+    const AclTensorRef sourcer = args.tensor(source);
+    api.run(index, outr, maskr, sourcer);
+    return out;
+}
+
+Tensor& masked_scatter__kernel(Tensor& self, const Tensor& mask, const Tensor& source) {
+    static const OpApi api("aclnnInplaceMaskedScatter");
+    if (!masked_scatter_operands(self, mask, source) || !api.valid()) {
+        return cpu_fallback::Kernel<"masked_scatter_", sig::masked_scatter_>::call(self, mask,
+                                                                                    source);
+    }
+    if (self.numel() == 0) return self;
+    if (self.is_contiguous()) {
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        const AclTensorRef maskr = args.tensor(mask);
+        const AclTensorRef sourcer = args.tensor(source);
+        api.run(index_of(self.device()), selfr, maskr, sourcer);
+        return self;
+    }
+    strided_copy(self, masked_scatter_kernel(self, mask, source));
+    return self;
+}
+
 // -- isnan / isinf -----------------------------------------------------------
 
 // A value that differs from itself is not a number.  The comparison reports
@@ -610,6 +672,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULogicalKernels) {
     m.impl("logical_or_", static_cast<sig::logical_or_*>(&logical_or__kernel));
     m.impl("logical_and", static_cast<sig::logical_and*>(&logical_and_kernel));
     m.impl("logical_xor", static_cast<sig::logical_xor*>(&logical_xor_kernel));
+    m.impl("logical_xor_", static_cast<sig::logical_xor_*>(&logical_xor__kernel));
+    m.impl("masked_scatter", static_cast<sig::masked_scatter*>(&masked_scatter_kernel));
+    m.impl("masked_scatter_", static_cast<sig::masked_scatter_*>(&masked_scatter__kernel));
     m.impl("logical_not", static_cast<sig::logical_not*>(&logical_not_kernel));
     m.impl("bitwise_not", static_cast<sig::bitwise_not*>(&bitwise_not_kernel));
     m.impl("bitwise_not_", static_cast<sig::bitwise_not_*>(&bitwise_not__kernel));

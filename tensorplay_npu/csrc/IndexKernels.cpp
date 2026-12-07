@@ -12,6 +12,7 @@
 #include "AscendTensor.h"
 #include "CpuFallback.h"
 #include "Dispatcher.h"
+#include "Utils.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
 namespace tensorplay {
@@ -651,6 +652,21 @@ std::tuple<Tensor, Tensor> topk_kernel(const Tensor& self, int64_t k, int64_t di
     return {values, indices};
 }
 
+// In place, the result must land in the operand's own shape: the second
+// operand broadcasts against it rather than the other way round.
+Tensor& gcd__kernel(Tensor& self, const Tensor& other) {
+    const bool native = on_device(self) && on_device(other) && self.dtype() == other.dtype() &&
+                        (self.dtype() == DType::Int32 || self.dtype() == DType::Int16) &&
+                        broadcast_shapes(self.sizes().vec(), other.sizes().vec()) ==
+                            self.sizes().vec();
+    if (!native) {
+        return cpu_fallback::Kernel<"gcd_", sig::gcd_>::call(self, other);
+    }
+    if (self.numel() == 0) return self;
+    strided_copy(self, gcd_kernel(self, other));
+    return self;
+}
+
 // -- argsort ----------------------------------------------------------------
 
 // The positions that would sort each row, without producing the sorted values
@@ -1153,6 +1169,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
     m.impl("scatter_reduce_.two",
            static_cast<sig::scatter_reduce___two*>(&scatter_reduce_two__kernel));
     m.impl("gcd", static_cast<sig::gcd*>(&gcd_kernel));
+    m.impl("gcd_", static_cast<sig::gcd_*>(&gcd__kernel));
     m.impl("argsort", static_cast<sig::argsort*>(&argsort_kernel));
     m.impl("concat", static_cast<sig::concat*>(&concat_kernel));
     m.impl("concatenate", static_cast<sig::concatenate*>(&concatenate_kernel));
