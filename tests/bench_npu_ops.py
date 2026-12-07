@@ -404,6 +404,18 @@ def main():
     cpu_ms, _ = bench(tp.linalg.norm, ln_cpu)
     report("linalg.norm(4096,4096)", npu_ms, cpu_ms)
 
+    params = [tp.randn(1024, 1024, device="npu") for _ in range(64)]
+    grads = [tp.randn(1024, 1024, device="npu") for _ in range(64)]
+    params_cpu = [p.cpu() for p in params]
+    grads_cpu = [g.cpu() for g in grads]
+    npu_ms, _ = bench(tp._foreach_add, params, grads, alpha=0.01)
+    cpu_ms, _ = bench(tp._foreach_add, params_cpu, grads_cpu, alpha=0.01)
+    report("foreach_add 64 x (1024,1024)", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(tp._foreach_addcmul, params, grads, grads, 0.001)
+    cpu_ms, _ = bench(tp._foreach_addcmul, params_cpu, grads_cpu, grads_cpu, 0.001)
+    report("foreach_addcmul 64 x (1024,1024)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

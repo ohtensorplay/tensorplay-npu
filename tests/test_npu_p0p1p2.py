@@ -1816,3 +1816,67 @@ def test_scatter_writing():
     hn = base + 1.0
     hn.scatter_reduce_(0, tp.tensor([[0, 1, 2, 0]], dtype=tp.int64), ones, "prod")
     close(dn, hn, 1e-5, "scatter_reduce_.two prod")
+
+
+# -- P27: the foreach operator family -----------------------------------------
+
+def _foreach_equal(dev, host, name):
+    assert len(dev) == len(host), name
+    for d, h in zip(dev, host):
+        close(d, h, 1e-5, name)
+
+
+def test_foreach_arithmetic():
+    a = [rand(4, 6, seed=i, dtype=tp.float32) for i in range(3)]
+    b = [rand(4, 6, seed=10 + i, dtype=tp.float32) for i in range(3)]
+    an, bn = [x.to("npu") for x in a], [x.to("npu") for x in b]
+    _foreach_equal(tp._foreach_add(an, 2.0), tp._foreach_add(a, 2.0), "foreach add scalar")
+    _foreach_equal(tp._foreach_add(an, bn, alpha=0.5), tp._foreach_add(a, b, alpha=0.5),
+                   "foreach add list")
+    _foreach_equal(tp._foreach_sub(an, bn), tp._foreach_sub(a, b), "foreach sub list")
+    _foreach_equal(tp._foreach_mul(an, 1.5), tp._foreach_mul(a, 1.5), "foreach mul scalar")
+    _foreach_equal(tp._foreach_mul(an, bn), tp._foreach_mul(a, b), "foreach mul list")
+    _foreach_equal(tp._foreach_div(an, bn), tp._foreach_div(a, b), "foreach div list")
+    _foreach_equal(tp._foreach_addcmul(an, bn, an, 2.0),
+                   tp._foreach_addcmul(a, b, a, 2.0), "foreach addcmul")
+    _foreach_equal(tp._foreach_addcdiv(an, bn, an, 2.0),
+                   tp._foreach_addcdiv(a, b, a, 2.0), "foreach addcdiv")
+
+    dn, hn = [x.clone().to("npu") for x in a], [x.clone() for x in a]
+    tp._foreach_add_(dn, bn, alpha=0.5)
+    tp._foreach_add_(hn, b, alpha=0.5)
+    _foreach_equal(dn, hn, "foreach add_ list")
+    dn, hn = [x.clone().to("npu") for x in a], [x.clone() for x in a]
+    tp._foreach_mul_(dn, 3.0)
+    tp._foreach_mul_(hn, 3.0)
+    _foreach_equal(dn, hn, "foreach mul_ scalar")
+    dn, hn = [x.clone().to("npu") for x in a], [x.clone() for x in a]
+    tp._foreach_zero_(dn)
+    tp._foreach_zero_(hn)
+    _foreach_equal(dn, hn, "foreach zero_")
+
+
+def test_foreach_unary_and_extremes():
+    a = [rand(4, 6, seed=i, dtype=tp.float32) for i in range(3)]
+    b = [rand(4, 6, seed=10 + i, dtype=tp.float32) for i in range(3)]
+    an, bn = [x.to("npu") for x in a], [x.to("npu") for x in b]
+    _foreach_equal(tp._foreach_sqrt([x * x for x in an]),
+                   tp._foreach_sqrt([x * x for x in a]), "foreach sqrt")
+    _foreach_equal(tp._foreach_neg(an), tp._foreach_neg(a), "foreach neg")
+    _foreach_equal(tp._foreach_maximum(an, 0.0), tp._foreach_maximum(a, 0.0),
+                   "foreach maximum scalar")
+    _foreach_equal(tp._foreach_maximum(an, bn), tp._foreach_maximum(a, b),
+                   "foreach maximum list")
+    _foreach_equal(tp._foreach_minimum(an, bn), tp._foreach_minimum(a, b),
+                   "foreach minimum list")
+    _foreach_equal(tp._foreach_pow(an, 2.0), tp._foreach_pow(a, 2.0), "foreach pow scalar")
+    dn = [(x * x).to("npu") for x in a]
+    hn = [x * x for x in a]
+    tp._foreach_sqrt_(dn)
+    tp._foreach_sqrt_(hn)
+    _foreach_equal(dn, hn, "foreach sqrt_")
+    dn = [x.clone().to("npu") for x in a]
+    hn = [x.clone() for x in a]
+    tp._foreach_neg_(dn)
+    tp._foreach_neg_(hn)
+    _foreach_equal(dn, hn, "foreach neg_")
