@@ -278,6 +278,46 @@ Tensor silu_backward_kernel(const Tensor& grad_output, const Tensor& self) {
     return backward1(grad_output, self, api);
 }
 
+// -- logit -------------------------------------------------------------------
+
+// ``log(p / (1 - p))`` clamped by ``eps``; a negative eps clamps the closed
+// unit interval, which the operator reads as its default.
+Tensor logit_kernel(const Tensor& self, const std::optional<Scalar>& eps) {
+    static const OpApi api("aclnnLogit");
+    if (!native_operand(self) || !api.valid()) {
+        return cpu_fallback::Kernel<"logit", sig::logit>::call(self, eps);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out);
+    const double eps_value = eps.has_value() ? eps->toDouble() : -1.0;
+    api.run(index, xr, eps_value, outr);
+    return out;
+}
+
+Tensor logit_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                             const std::optional<Scalar>& eps) {
+    static const OpApi api("aclnnLogitGrad");
+    if (!native_operand(grad_output) || !native_operand(self) ||
+        grad_output.dtype() != self.dtype() || !api.valid()) {
+        return cpu_fallback::Kernel<"logit_backward", sig::logit_backward>::call(
+            grad_output, self, eps);
+    }
+    const int index = index_of(self.device());
+    Tensor dx = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef dyr = args.tensor(grad_output);
+    const AclTensorRef dxr = args.tensor(dx);
+    const double eps_value = eps.has_value() ? eps->toDouble() : -1.0;
+    api.run(index, xr, dyr, eps_value, dxr);
+    return dx;
+}
+
 // -- nan and infinity rewriting ---------------------------------------------
 
 namespace {
@@ -434,6 +474,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
     m.impl("tanh_backward", static_cast<sig::tanh_backward*>(&tanh_backward_kernel));
     m.impl("gelu_backward", static_cast<sig::gelu_backward*>(&gelu_backward_kernel));
     m.impl("silu_backward", static_cast<sig::silu_backward*>(&silu_backward_kernel));
+    m.impl("logit", static_cast<sig::logit*>(&logit_kernel));
+    m.impl("logit_backward", static_cast<sig::logit_backward*>(&logit_backward_kernel));
     m.impl("nan_to_num", static_cast<sig::nan_to_num*>(&nan_to_num_kernel));
     m.impl("nan_to_num_", static_cast<sig::nan_to_num_*>(&nan_to_num_kernel_));
 }

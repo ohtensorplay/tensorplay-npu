@@ -31,6 +31,11 @@ const OpApi& mean_api() {
     return api;
 }
 
+const OpApi& nansum_api() {
+    static const OpApi api("aclnnReduceNansum");
+    return api;
+}
+
 const OpApi& softmax_api() {
     static const OpApi api("aclnnSoftmax");
     return api;
@@ -106,7 +111,9 @@ bool native_reduce(const Tensor& self, DType out_dtype, const OpApi& api) {
            self.numel() > 0 && !has_negative_stride(self) && api.valid();
 }
 
-enum class ReduceMode { Sum, Mean };
+// ``Nansum`` skips the not-a-number elements instead of carrying them
+// through the fold.
+enum class ReduceMode { Sum, Mean, Nansum };
 
 // Reduce ``self`` over ``dims`` (all when empty) into ``out_dtype``; ``Mean``
 // divides by the number of reduced elements.  The operator reads the
@@ -156,7 +163,9 @@ Tensor reduced(const Tensor& self, DType out_dtype, std::vector<int64_t> dims, b
     const AclTensorRef xr = args.tensor(x);
     const AclIntArrayRef dimsr = args.ints(axes);
     const AclTensorRef outr = args.tensor(out);
-    const OpApi& api = mode == ReduceMode::Mean ? mean_api() : sum_api();
+    const OpApi& api = mode == ReduceMode::Mean
+                            ? mean_api()
+                            : (mode == ReduceMode::Nansum ? nansum_api() : sum_api());
     api.run(index, xr, dimsr, true, acl_out, outr);
     return keepdim ? out : out.view(final_shape);
 }
@@ -196,6 +205,14 @@ Tensor mean_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool
         return cpu_fallback::Kernel<"mean.dim", sig::mean__dim>::call(self, dim, keepdim, dtype);
     }
     return reduced(self, out, dim, keepdim, mode);
+}
+
+Tensor nansum_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim) {
+    const DType out = reduce_out_dtype(self, DType::Undefined);
+    if (!native_reduce(self, out, nansum_api())) {
+        return cpu_fallback::Kernel<"nansum", sig::nansum>::call(self, dim, keepdim);
+    }
+    return reduced(self, out, dim, keepdim, ReduceMode::Nansum);
 }
 
 int64_t softmax_axis(const Tensor& self, int64_t dim) {
@@ -797,6 +814,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
     m.impl("sum.dim_IntList", static_cast<sig::sum__dim_IntList*>(&sum_dim_kernel));
     m.impl("mean", static_cast<sig::mean*>(&mean_kernel));
     m.impl("mean.dim", static_cast<sig::mean__dim*>(&mean_dim_kernel));
+    m.impl("nansum", static_cast<sig::nansum*>(&nansum_kernel));
     m.impl("softmax", static_cast<sig::softmax*>(&softmax_dtype_kernel));
     m.impl("log_softmax", static_cast<sig::log_softmax*>(&log_softmax_dtype_kernel));
     m.impl("_softmax", static_cast<sig::_softmax*>(&softmax_kernel));
