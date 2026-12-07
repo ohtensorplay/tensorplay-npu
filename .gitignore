@@ -6,3 +6,5 @@ build/
 dist/
 *.egg-info/
 .pytest_cache/
+# Reference copies of external repositories (not tracked)
+refs/
