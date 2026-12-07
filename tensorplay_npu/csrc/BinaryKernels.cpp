@@ -1741,12 +1741,124 @@ Tensor fmin_kernel(const Tensor& self, const Tensor& other) {
     if (auto r = nan_aware_extreme(self, other, false)) return *r;
     return cpu_fallback::Kernel<"fmin", sig::fmin>::call(self, other);
 }
+// -- legacy spellings of the arithmetic operators ----------------------------
+
+// ``multiply`` and ``subtract`` name the same arithmetic as ``mul`` and ``sub``,
+// including the scale factor ``subtract`` carries.
+Tensor multiply_tensor_kernel(const Tensor& self, const Tensor& other) {
+    return mul_kernel(self, other);
+}
+
+Tensor multiply_scalar_kernel(const Tensor& self, const Scalar& other) {
+    return mul_scalar_kernel(self, other);
+}
+
+Tensor& multiply__tensor_kernel(Tensor& self, const Tensor& other) {
+    return mul__kernel(self, other);
+}
+
+Tensor& multiply__scalar_kernel(Tensor& self, const Scalar& other) {
+    return mul__scalar_kernel(self, other);
+}
+
+Tensor subtract_tensor_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) {
+    return sub_kernel(self, other, alpha);
+}
+
+Tensor subtract_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& alpha) {
+    return sub_scalar_kernel(self, other, alpha);
+}
+
+Tensor& subtract__tensor_kernel(Tensor& self, const Tensor& other, const Scalar& alpha) {
+    return sub__kernel(self, other, alpha);
+}
+
+Tensor& subtract__scalar_kernel(Tensor& self, const Scalar& other, const Scalar& alpha) {
+    return sub__scalar_kernel(self, other, alpha);
+}
+
+// ``divide`` and ``true_divide`` always produce a fractional result, which is
+// what div does for floating operands; an integral operand keeps the host
+// behaviour, where the promotion to a floating type happens.
+bool true_division_operands(const Tensor& self, const Tensor& other) {
+    return self.device().is_privateuse1() && other.device().is_privateuse1() &&
+           is_native_float(self.dtype()) && is_native_float(other.dtype());
+}
+
+Tensor divide_tensor_kernel(const Tensor& self, const Tensor& other) {
+    if (true_division_operands(self, other)) return div_kernel(self, other);
+    return cpu_fallback::Kernel<"divide.Tensor", sig::divide__Tensor>::call(self, other);
+}
+
+Tensor divide_scalar_kernel(const Tensor& self, const Scalar& other) {
+    if (self.device().is_privateuse1() && is_native_float(self.dtype())) {
+        return div_scalar_kernel(self, other);
+    }
+    return cpu_fallback::Kernel<"divide.Scalar", sig::divide__Scalar>::call(self, other);
+}
+
+Tensor& divide__tensor_kernel(Tensor& self, const Tensor& other) {
+    if (true_division_operands(self, other)) return div__kernel(self, other);
+    return cpu_fallback::Kernel<"divide_.Tensor", sig::divide___Tensor>::call(self, other);
+}
+
+Tensor& divide__scalar_kernel(Tensor& self, const Scalar& other) {
+    if (self.device().is_privateuse1() && is_native_float(self.dtype())) {
+        return div__scalar_kernel(self, other);
+    }
+    return cpu_fallback::Kernel<"divide_.Scalar", sig::divide___Scalar>::call(self, other);
+}
+
+Tensor true_divide_tensor_kernel(const Tensor& self, const Tensor& other) {
+    if (true_division_operands(self, other)) return div_kernel(self, other);
+    return cpu_fallback::Kernel<"true_divide.Tensor", sig::true_divide__Tensor>::call(self, other);
+}
+
+Tensor true_divide_scalar_kernel(const Tensor& self, const Scalar& other) {
+    if (self.device().is_privateuse1() && is_native_float(self.dtype())) {
+        return div_scalar_kernel(self, other);
+    }
+    return cpu_fallback::Kernel<"true_divide.Scalar", sig::true_divide__Scalar>::call(self, other);
+}
+
+Tensor& true_divide__tensor_kernel(Tensor& self, const Tensor& other) {
+    if (true_division_operands(self, other)) return div__kernel(self, other);
+    return cpu_fallback::Kernel<"true_divide_.Tensor", sig::true_divide___Tensor>::call(self,
+                                                                                      other);
+}
+
+Tensor& true_divide__scalar_kernel(Tensor& self, const Scalar& other) {
+    if (self.device().is_privateuse1() && is_native_float(self.dtype())) {
+        return div__scalar_kernel(self, other);
+    }
+    return cpu_fallback::Kernel<"true_divide_.Scalar", sig::true_divide___Scalar>::call(self,
+                                                                                      other);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("add.Tensor", static_cast<sig::add__Tensor*>(&add_kernel));
     m.impl("sub.Tensor", static_cast<sig::sub__Tensor*>(&sub_kernel));
+    m.impl("subtract.Tensor", static_cast<sig::subtract__Tensor*>(&subtract_tensor_kernel));
+    m.impl("subtract.Scalar", static_cast<sig::subtract__Scalar*>(&subtract_scalar_kernel));
+    m.impl("subtract_.Tensor", static_cast<sig::subtract___Tensor*>(&subtract__tensor_kernel));
+    m.impl("subtract_.Scalar", static_cast<sig::subtract___Scalar*>(&subtract__scalar_kernel));
     m.impl("mul.Tensor", static_cast<sig::mul__Tensor*>(&mul_kernel));
+    m.impl("multiply.Tensor", static_cast<sig::multiply__Tensor*>(&multiply_tensor_kernel));
+    m.impl("multiply.Scalar", static_cast<sig::multiply__Scalar*>(&multiply_scalar_kernel));
+    m.impl("multiply_.Tensor", static_cast<sig::multiply___Tensor*>(&multiply__tensor_kernel));
+    m.impl("multiply_.Scalar", static_cast<sig::multiply___Scalar*>(&multiply__scalar_kernel));
+    m.impl("divide.Tensor", static_cast<sig::divide__Tensor*>(&divide_tensor_kernel));
+    m.impl("divide.Scalar", static_cast<sig::divide__Scalar*>(&divide_scalar_kernel));
+    m.impl("divide_.Tensor", static_cast<sig::divide___Tensor*>(&divide__tensor_kernel));
+    m.impl("divide_.Scalar", static_cast<sig::divide___Scalar*>(&divide__scalar_kernel));
+    m.impl("true_divide.Tensor", static_cast<sig::true_divide__Tensor*>(&true_divide_tensor_kernel));
+    m.impl("true_divide.Scalar", static_cast<sig::true_divide__Scalar*>(&true_divide_scalar_kernel));
+    m.impl("true_divide_.Tensor",
+           static_cast<sig::true_divide___Tensor*>(&true_divide__tensor_kernel));
+    m.impl("true_divide_.Scalar",
+           static_cast<sig::true_divide___Scalar*>(&true_divide__scalar_kernel));
     m.impl("div.Tensor", static_cast<sig::div__Tensor*>(&div_kernel));
     m.impl("add_.Tensor", static_cast<sig::add___Tensor*>(&add__kernel));
     m.impl("sub_.Tensor", static_cast<sig::sub___Tensor*>(&sub__kernel));

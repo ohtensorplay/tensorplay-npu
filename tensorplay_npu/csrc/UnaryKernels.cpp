@@ -429,6 +429,65 @@ Tensor& nan_to_num_kernel_(Tensor& self, const Scalar& nan,
     return self;
 }
 
+// -- legacy spellings of the elementwise operators ---------------------------
+
+// ``negative`` and ``absolute`` are the negating and the absolute value; the
+// inverse circular and hyperbolic names are the arc functions.
+Tensor negative_kernel(const Tensor& self) { return neg_kernel(self); }
+Tensor& negative__kernel(Tensor& self) { return neg__kernel(self); }
+Tensor absolute_kernel(const Tensor& self) { return abs_kernel(self); }
+Tensor& absolute__kernel(Tensor& self) { return abs__kernel(self); }
+
+Tensor arccos_kernel(const Tensor& self) { return acos_kernel(self); }
+Tensor& arccos__kernel(Tensor& self) { return acos__kernel(self); }
+Tensor arcsin_kernel(const Tensor& self) { return asin_kernel(self); }
+Tensor& arcsin__kernel(Tensor& self) { return asin__kernel(self); }
+Tensor arctan_kernel(const Tensor& self) { return atan_kernel(self); }
+Tensor& arctan__kernel(Tensor& self) { return atan__kernel(self); }
+Tensor arccosh_kernel(const Tensor& self) { return acosh_kernel(self); }
+Tensor& arccosh__kernel(Tensor& self) { return acosh__kernel(self); }
+Tensor arcsinh_kernel(const Tensor& self) { return asinh_kernel(self); }
+Tensor& arcsinh__kernel(Tensor& self) { return asinh__kernel(self); }
+Tensor arctanh_kernel(const Tensor& self) { return atanh_kernel(self); }
+Tensor& arctanh__kernel(Tensor& self) { return atanh__kernel(self); }
+
+// -- degree and radian -------------------------------------------------------
+
+// A change of unit is one scaled pass; the factor is the exact ratio the
+// conversion defines, and the writing form lands the scaled copy back.
+constexpr double kRadiansPerDegree = 0.017453292519943295769236907684886127134428718885417;
+constexpr double kDegreesPerRadian = 57.295779513082320876798154814105170332405472466564;
+
+Tensor deg2rad_kernel(const Tensor& self) {
+    if (!native_operand(self)) {
+        return cpu_fallback::Kernel<"deg2rad", sig::deg2rad>::call(self);
+    }
+    return self.mul(Scalar(kRadiansPerDegree));
+}
+
+Tensor& deg2rad__kernel(Tensor& self) {
+    if (!native_operand(self)) {
+        return cpu_fallback::Kernel<"deg2rad_", sig::deg2rad_>::call(self);
+    }
+    strided_copy(self, self.mul(Scalar(kRadiansPerDegree)));
+    return self;
+}
+
+Tensor rad2deg_kernel(const Tensor& self) {
+    if (!native_operand(self)) {
+        return cpu_fallback::Kernel<"rad2deg", sig::rad2deg>::call(self);
+    }
+    return self.mul(Scalar(kDegreesPerRadian));
+}
+
+Tensor& rad2deg__kernel(Tensor& self) {
+    if (!native_operand(self)) {
+        return cpu_fallback::Kernel<"rad2deg_", sig::rad2deg_>::call(self);
+    }
+    strided_copy(self, self.mul(Scalar(kDegreesPerRadian)));
+    return self;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
@@ -438,6 +497,26 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
     m.impl("rsqrt", static_cast<sig::rsqrt*>(&rsqrt_kernel));
     m.impl("neg", static_cast<sig::neg*>(&neg_kernel));
     m.impl("abs", static_cast<sig::abs*>(&abs_kernel));
+    m.impl("negative", static_cast<sig::negative*>(&negative_kernel));
+    m.impl("negative_", static_cast<sig::negative_*>(&negative__kernel));
+    m.impl("absolute", static_cast<sig::absolute*>(&absolute_kernel));
+    m.impl("absolute_", static_cast<sig::absolute_*>(&absolute__kernel));
+    m.impl("arccos", static_cast<sig::arccos*>(&arccos_kernel));
+    m.impl("arccos_", static_cast<sig::arccos_*>(&arccos__kernel));
+    m.impl("arcsin", static_cast<sig::arcsin*>(&arcsin_kernel));
+    m.impl("arcsin_", static_cast<sig::arcsin_*>(&arcsin__kernel));
+    m.impl("arctan", static_cast<sig::arctan*>(&arctan_kernel));
+    m.impl("arctan_", static_cast<sig::arctan_*>(&arctan__kernel));
+    m.impl("arccosh", static_cast<sig::arccosh*>(&arccosh_kernel));
+    m.impl("arccosh_", static_cast<sig::arccosh_*>(&arccosh__kernel));
+    m.impl("arcsinh", static_cast<sig::arcsinh*>(&arcsinh_kernel));
+    m.impl("arcsinh_", static_cast<sig::arcsinh_*>(&arcsinh__kernel));
+    m.impl("arctanh", static_cast<sig::arctanh*>(&arctanh_kernel));
+    m.impl("arctanh_", static_cast<sig::arctanh_*>(&arctanh__kernel));
+    m.impl("deg2rad", static_cast<sig::deg2rad*>(&deg2rad_kernel));
+    m.impl("deg2rad_", static_cast<sig::deg2rad_*>(&deg2rad__kernel));
+    m.impl("rad2deg", static_cast<sig::rad2deg*>(&rad2deg_kernel));
+    m.impl("rad2deg_", static_cast<sig::rad2deg_*>(&rad2deg__kernel));
     m.impl("relu", static_cast<sig::relu*>(&relu_kernel));
     m.impl("relu_", static_cast<sig::relu_*>(&relu__kernel));
     m.impl("sigmoid", static_cast<sig::sigmoid*>(&sigmoid_kernel));
