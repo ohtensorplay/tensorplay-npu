@@ -517,6 +517,88 @@ void foreach_pow_scalar_list_(TensorList self, const std::vector<Scalar>& expone
     for (size_t i = 0; i < self.size(); ++i) self[i].pow_(exponents[i]);
 }
 
+// -- lerp ---------------------------------------------------------------------
+
+TensorList foreach_lerp_scalar(const TensorList& self, const TensorList& tensors1,
+                               const Scalar& weight) {
+    check_pair(self, tensors1);
+    TensorList out;
+    out.reserve(self.size());
+    for (size_t i = 0; i < self.size(); ++i) out.push_back(self[i].lerp(tensors1[i], weight));
+    return out;
+}
+
+void foreach_lerp_scalar_(TensorList self, const TensorList& tensors1, const Scalar& weight) {
+    check_pair(self, tensors1);
+    for (size_t i = 0; i < self.size(); ++i) self[i].lerp_(tensors1[i], weight);
+}
+
+TensorList foreach_lerp_list(const TensorList& self, const TensorList& tensors1,
+                             const TensorList& weights) {
+    check_pair(self, tensors1);
+    check_pair(self, weights);
+    TensorList out;
+    out.reserve(self.size());
+    for (size_t i = 0; i < self.size(); ++i)
+        out.push_back(self[i].lerp(tensors1[i], weights[i]));
+    return out;
+}
+
+void foreach_lerp_list_(TensorList self, const TensorList& tensors1, const TensorList& weights) {
+    check_pair(self, tensors1);
+    check_pair(self, weights);
+    for (size_t i = 0; i < self.size(); ++i) self[i].lerp_(tensors1[i], weights[i]);
+}
+
+TensorList foreach_lerp_scalar_list(const TensorList& self, const TensorList& tensors1,
+                                    const std::vector<Scalar>& weights) {
+    check_pair(self, tensors1);
+    TP_CHECK(self.size() == weights.size(), "foreach: the list and the constants must match");
+    TensorList out;
+    out.reserve(self.size());
+    for (size_t i = 0; i < self.size(); ++i) out.push_back(self[i].lerp(tensors1[i], weights[i]));
+    return out;
+}
+
+void foreach_lerp_scalar_list_(TensorList self, const TensorList& tensors1,
+                               const std::vector<Scalar>& weights) {
+    check_pair(self, tensors1);
+    TP_CHECK(self.size() == weights.size(), "foreach: the list and the constants must match");
+    for (size_t i = 0; i < self.size(); ++i) self[i].lerp_(tensors1[i], weights[i]);
+}
+
+// -- norm / powsum ------------------------------------------------------------
+
+// Both reductions collapse every axis to one value per tensor: the norm is
+// ``(sum |x|^ord)^(1/ord)``, its plain power sum drops the root.
+TensorList foreach_norm_scalar(const TensorList& self, const Scalar& ord,
+                               std::optional<DType> dtype) {
+    TensorList out;
+    out.reserve(self.size());
+    for (const Tensor& t : self)
+        out.push_back(Tensor::linalg_vector_norm(t, ord, std::nullopt, false, dtype));
+    return out;
+}
+
+TensorList foreach_powsum_scalar(const TensorList& self, const Scalar& ord,
+                                 std::optional<DType> dtype) {
+    const DType accumulate = dtype.value_or(DType::Undefined);
+    TensorList out;
+    out.reserve(self.size());
+    for (const Tensor& t : self) out.push_back(t.abs().pow(ord).sum(accumulate));
+    return out;
+}
+
+// -- mm -----------------------------------------------------------------------
+
+TensorList foreach_mm(const TensorList& self, const TensorList& mat2) {
+    check_pair(self, mat2);
+    TensorList out;
+    out.reserve(self.size());
+    for (size_t i = 0; i < self.size(); ++i) out.push_back(self[i].mm(mat2[i]));
+    return out;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUForeachKernels) {
@@ -692,6 +774,23 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUForeachKernels) {
            static_cast<sig::_foreach_pow__ScalarList*>(&foreach_pow_scalar_list));
     m.impl("_foreach_pow_.ScalarList",
            static_cast<sig::_foreach_pow___ScalarList*>(&foreach_pow_scalar_list_));
+
+    m.impl("_foreach_lerp.Scalar", static_cast<sig::_foreach_lerp__Scalar*>(&foreach_lerp_scalar));
+    m.impl("_foreach_lerp_.Scalar",
+           static_cast<sig::_foreach_lerp___Scalar*>(&foreach_lerp_scalar_));
+    m.impl("_foreach_lerp.List", static_cast<sig::_foreach_lerp__List*>(&foreach_lerp_list));
+    m.impl("_foreach_lerp_.List",
+           static_cast<sig::_foreach_lerp___List*>(&foreach_lerp_list_));
+    m.impl("_foreach_lerp.ScalarList",
+           static_cast<sig::_foreach_lerp__ScalarList*>(&foreach_lerp_scalar_list));
+    m.impl("_foreach_lerp_.ScalarList",
+           static_cast<sig::_foreach_lerp___ScalarList*>(&foreach_lerp_scalar_list_));
+
+    m.impl("_foreach_norm.Scalar",
+           static_cast<sig::_foreach_norm__Scalar*>(&foreach_norm_scalar));
+    m.impl("_foreach_powsum.Scalar",
+           static_cast<sig::_foreach_powsum__Scalar*>(&foreach_powsum_scalar));
+    m.impl("_foreach_mm", static_cast<sig::_foreach_mm*>(&foreach_mm));
 }
 
 } // namespace npu
