@@ -739,3 +739,95 @@ def test_clamp_inplace_tensor(dtype, tol):
     close(d, h, tol, "clamp_min_.Tensor")
     d, h = _inplace(x, "clamp_max_", hi)
     close(d, h, tol, "clamp_max_.Tensor")
+
+
+# -- P6: losses --------------------------------------------------------------
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_l1_loss(dtype, tol, reduction):
+    x = rand(4, 8, dtype=dtype)
+    t = rand(4, 8, seed=1, dtype=dtype)
+    close(F.l1_loss(x.to("npu"), t.to("npu"), reduction=reduction),
+          F.l1_loss(x, t, reduction=reduction), tol, f"l1_loss {reduction}")
+
+
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_soft_margin_loss(reduction):
+    x = rand(4, 8, dtype=tp.float32)
+    t = rand(4, 8, seed=1, dtype=tp.float32).ge(0).to(tp.float32).mul(2).sub(1)
+    close(F.soft_margin_loss(x.to("npu"), t.to("npu"), reduction=reduction),
+          F.soft_margin_loss(x, t, reduction=reduction), 1e-5,
+          f"soft_margin_loss {reduction}")
+
+
+@pytest.mark.parametrize("log_target", [False, True])
+def test_kl_div(log_target):
+    x = rand(4, 8, dtype=tp.float32)
+    if log_target:
+        t = tp.log(tp.rand(4, 8, seed=1, dtype=tp.float32).add(0.1))
+    else:
+        t = tp.rand(4, 8, seed=1, dtype=tp.float32).add(0.1)
+    for reduction in ("none", "mean", "sum"):
+        close(F.kl_div(x.to("npu"), t.to("npu"), reduction=reduction,
+                       log_target=log_target),
+              F.kl_div(x, t, reduction=reduction, log_target=log_target), 1e-5,
+              f"kl_div {reduction} log_target={log_target}")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_binary_cross_entropy(dtype, tol, reduction):
+    x = rand(4, 8, dtype=dtype).sigmoid()
+    t = rand(4, 8, seed=1, dtype=dtype).ge(0).to(dtype)
+    close(F.binary_cross_entropy(x.to("npu"), t.to("npu"), reduction=reduction),
+          F.binary_cross_entropy(x, t, reduction=reduction), tol,
+          f"binary_cross_entropy {reduction}")
+
+
+def test_binary_cross_entropy_weight():
+    x = rand(4, 8, dtype=tp.float32).sigmoid()
+    t = rand(4, 8, seed=1, dtype=tp.float32).ge(0).to(tp.float32)
+    w = rand(4, 8, seed=2, dtype=tp.float32).abs().add(0.1)
+    close(F.binary_cross_entropy(x.to("npu"), t.to("npu"), w.to("npu"),
+                                 reduction="mean"),
+          F.binary_cross_entropy(x, t, w, reduction="mean"), 1e-5,
+          "binary_cross_entropy weight")
+
+
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_binary_cross_entropy_with_logits(reduction):
+    x = rand(4, 8, dtype=tp.float32).mul(2)
+    t = rand(4, 8, seed=1, dtype=tp.float32).ge(0).to(tp.float32)
+    close(F.binary_cross_entropy_with_logits(x.to("npu"), t.to("npu"),
+                                             reduction=reduction),
+          F.binary_cross_entropy_with_logits(x, t, reduction=reduction), 1e-5,
+          f"bce_with_logits {reduction}")
+    pw = tp.tensor([1.0, 2.0, 0.5, 1.5, 1.0, 0.75, 2.0, 0.5], dtype=tp.float32)
+    close(F.binary_cross_entropy_with_logits(x.to("npu"), t.to("npu"),
+                                             pos_weight=pw.to("npu"),
+                                             reduction=reduction),
+          F.binary_cross_entropy_with_logits(x, t, pos_weight=pw,
+                                             reduction=reduction), 1e-5,
+          f"bce_with_logits pos_weight {reduction}")
+
+
+def test_binary_cross_entropy_backward():
+    x = rand(4, 8, dtype=tp.float32).sigmoid()
+    t = rand(4, 8, seed=1, dtype=tp.float32).ge(0).to(tp.float32)
+    dn = x.to("npu").requires_grad_(True)
+    F.binary_cross_entropy(dn, t.to("npu")).backward()
+    hn = x.clone().requires_grad_(True)
+    F.binary_cross_entropy(hn, t).backward()
+    close(dn.grad, hn.grad, 1e-5, "binary_cross_entropy grad")
+
+
+def test_mse_loss_backward():
+    x = rand(4, 8, dtype=tp.float32)
+    t = rand(4, 8, seed=1, dtype=tp.float32)
+    for reduction in ("none", "mean", "sum"):
+        dn = x.to("npu").requires_grad_(True)
+        F.mse_loss(dn, t.to("npu"), reduction=reduction).sum().backward()
+        hn = x.clone().requires_grad_(True)
+        F.mse_loss(hn, t, reduction=reduction).sum().backward()
+        close(dn.grad, hn.grad, 1e-5, f"mse_loss grad {reduction}")
