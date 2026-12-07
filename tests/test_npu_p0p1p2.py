@@ -1880,3 +1880,51 @@ def test_foreach_unary_and_extremes():
     tp._foreach_neg_(dn)
     tp._foreach_neg_(hn)
     _foreach_equal(dn, hn, "foreach neg_")
+
+
+# -- P28: the unary foreach group and the clamp spellings ----------------------
+
+FOREACH_POSITIVE = [
+    "abs", "ceil", "cos", "cosh", "erf", "erfc", "exp", "expm1", "floor", "frac",
+    "lgamma", "log", "log1p", "log10", "log2", "reciprocal", "round", "rsqrt",
+    "sigmoid", "sign", "sin", "sinh", "tan", "tanh", "trunc",
+]
+
+
+def test_foreach_unary_positive():
+    base = [(rand(4, 6, seed=i, dtype=tp.float32).abs() + 0.5) for i in range(3)]
+    dev = [x.to("npu") for x in base]
+    for name in FOREACH_POSITIVE:
+        dop = getattr(tp, "_foreach_" + name)
+        _foreach_equal(dop(dev), [getattr(x, name)() for x in base], "foreach " + name)
+        dn, hn = [x.clone() for x in dev], [x.clone() for x in base]
+        getattr(tp, "_foreach_" + name + "_")(dn)
+        getattr(tp, "_foreach_" + name + "_")(hn)
+        _foreach_equal(dn, hn, "foreach " + name + "_")
+
+
+def test_foreach_unary_bounded():
+    tp.manual_seed(0)
+    base = [(tp.rand(4, 6, dtype=tp.float32).mul(2).sub(1)) for _ in range(3)]
+    dev = [x.to("npu") for x in base]
+    for name in ["asin", "acos"]:
+        _foreach_equal(getattr(tp, "_foreach_" + name)(dev),
+                       [getattr(x, name)() for x in base], "foreach " + name)
+
+
+def test_foreach_clamp():
+    base = [rand(4, 6, seed=i, dtype=tp.float32) for i in range(3)]
+    other = [rand(4, 6, seed=10 + i, dtype=tp.float32) for i in range(3)]
+    dev, dev_other = [x.to("npu") for x in base], [x.to("npu") for x in other]
+    _foreach_equal(tp._foreach_clamp_min(dev, 0.0), tp._foreach_clamp_min(base, 0.0),
+                   "foreach clamp_min scalar")
+    _foreach_equal(tp._foreach_clamp_max(dev, 0.0), tp._foreach_clamp_max(base, 0.0),
+                   "foreach clamp_max scalar")
+    _foreach_equal(tp._foreach_clamp_min(dev, dev_other),
+                   tp._foreach_clamp_min(base, other), "foreach clamp_min list")
+    _foreach_equal(tp._foreach_clamp_max(dev, dev_other),
+                   tp._foreach_clamp_max(base, other), "foreach clamp_max list")
+    dn, hn = [x.clone() for x in dev], [x.clone() for x in base]
+    tp._foreach_clamp_min_(dn, 0.0)
+    tp._foreach_clamp_min_(hn, 0.0)
+    _foreach_equal(dn, hn, "foreach clamp_min_ scalar")

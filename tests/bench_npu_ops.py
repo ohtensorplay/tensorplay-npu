@@ -416,6 +416,14 @@ def main():
     cpu_ms, _ = bench(tp._foreach_addcmul, params_cpu, grads_cpu, grads_cpu, 0.001)
     report("foreach_addcmul 64 x (1024,1024)", npu_ms, cpu_ms)
 
+    npu_ms, _ = bench(tp._foreach_abs, params)
+    cpu_ms, _ = bench(tp._foreach_abs, params_cpu)
+    report("foreach_abs 64 x (1024,1024)", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(tp._foreach_clamp_min, params, 0.0)
+    cpu_ms, _ = bench(tp._foreach_clamp_min, params_cpu, 0.0)
+    report("foreach_clamp_min 64 x (1024,1024)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
