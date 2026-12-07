@@ -127,7 +127,7 @@ print(z.cpu().shape, float(loss.cpu()))
 | 损失 | `smooth_l1_loss`、`l1_loss`、`soft_margin_loss`、`kl_div`、`binary_cross_entropy`（普通、带权、logit 融合）、均方误差反向及交叉熵 / `nll_loss` 族 |
 | 归一化 | `rms_norm`（含 `_fused_rms_norm` 及其反向）、`layer_norm`、`native_layer_norm` 及反向、`batch_norm` / `native_batch_norm`、`group_norm` / `native_group_norm` 及反向、`nll_loss` / `nll_loss_forward` / `nll_loss_backward`（channel-first 1–5 维） |
 | 索引 | `argmax`/`argmin`、`gather`、`index_select`、`scatter.src`/`.value`（含原地）、`scatter_add`、`scatter_reduce`（含原地）（`sum`/`prod` 在设备，`amin`/`amax` 在主机）、`cumsum`/`cumprod`、`cummax`/`cummin`、`sort`/`topk`、`searchsorted`（张量形式与标量形式）、`bucketize`（张量形式与标量形式）、`take`、`index_copy`、`gcd`、`median`/`nanmedian`、`kthvalue` |
-| 形状 | `expand`、`diagonal`、`diag`/`diag_embed`、`trace`、`tril`/`triu`（含原地）、`roll`、`repeat`、`constant_pad_nd`、复制、反射与循环填充及反向、`flip`、`channel_shuffle`、`stack`、`fill_diagonal_` |
+| 形状 | `expand`、`diagonal`、`diag`/`diag_embed`、`trace`、`tril`/`triu`（含原地）、`roll`、`repeat`、`constant_pad_nd`、复制、反射与循环填充及反向、`flip`、`channel_shuffle`、`pixel_shuffle`/`pixel_unshuffle`、`stack`、`fill_diagonal_` |
 | 归约 | `sum`、`mean`、`softmax`/`log_softmax` 及反向，`max`/`min`/`prod`/`var`/`std`/`amax`/`amin`/`aminmax`、`norm` / `linalg_vector_norm` / `linalg_norm` / `dist`、`pdist`、`nansum` |
 | 性能剖析 | 逐算子设备时间、设备内存事件 |
 
