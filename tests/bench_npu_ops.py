@@ -431,6 +431,22 @@ def main():
     cpu_ms, _ = bench(tp.searchsorted, bnd, vals)
     report("searchsorted 1e6 in 1e6", npu_ms, cpu_ms)
 
+    npu_ms, _ = bench(tp._foreach_lerp, params, grads, 0.01)
+    cpu_ms, _ = bench(tp._foreach_lerp, params_cpu, grads_cpu, 0.01)
+    report("foreach_lerp 64 x (1024,1024)", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(tp._foreach_norm, params, 2.0)
+    cpu_ms, _ = bench(tp._foreach_norm, params_cpu, 2.0)
+    report("foreach_norm 64 x (1024,1024)", npu_ms, cpu_ms)
+
+    mats_a = [tp.randn(128, 256, device="npu") for _ in range(16)]
+    mats_b = [tp.randn(256, 128, device="npu") for _ in range(16)]
+    mats_a_cpu = [m.cpu() for m in mats_a]
+    mats_b_cpu = [m.cpu() for m in mats_b]
+    npu_ms, _ = bench(tp._foreach_mm, mats_a, mats_b)
+    cpu_ms, _ = bench(tp._foreach_mm, mats_a_cpu, mats_b_cpu)
+    report("foreach_mm 16 x (128,256)x(256,128)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

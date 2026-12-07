@@ -1974,3 +1974,46 @@ def test_searchsorted_sorter():
                           sorter=sorter.to("npu")),
           tp.searchsorted(boundaries, values, sorter=sorter), 0,
           "searchsorted sorter")
+
+
+# -- P30: the remaining foreach entries ----------------------------------------
+
+def test_foreach_lerp():
+    a = [rand(4, 6, seed=i, dtype=tp.float32) for i in range(3)]
+    b = [rand(4, 6, seed=10 + i, dtype=tp.float32) for i in range(3)]
+    w = [rand(4, 6, seed=20 + i, dtype=tp.float32) for i in range(3)]
+    an, bn, wn = ([x.to("npu") for x in a], [x.to("npu") for x in b],
+                  [x.to("npu") for x in w])
+    _foreach_equal(tp._foreach_lerp(an, bn, 0.25), tp._foreach_lerp(a, b, 0.25),
+                   "foreach lerp scalar")
+    _foreach_equal(tp._foreach_lerp(an, bn, wn), tp._foreach_lerp(a, b, w),
+                   "foreach lerp list")
+    _foreach_equal(tp._foreach_lerp(an, bn, [0.25, 0.5, 0.75]),
+                   tp._foreach_lerp(a, b, [0.25, 0.5, 0.75]),
+                   "foreach lerp scalar list")
+    dn, hn = [x.clone() for x in an], [x.clone() for x in a]
+    tp._foreach_lerp_(dn, bn, 0.25)
+    tp._foreach_lerp_(hn, b, 0.25)
+    _foreach_equal(dn, hn, "foreach lerp_ scalar")
+    dn, hn = [x.clone() for x in an], [x.clone() for x in a]
+    tp._foreach_lerp_(dn, bn, wn)
+    tp._foreach_lerp_(hn, b, w)
+    _foreach_equal(dn, hn, "foreach lerp_ list")
+
+
+def test_foreach_norm_and_powsum():
+    a = [rand(4, 6, seed=i, dtype=tp.float32) for i in range(3)]
+    an = [x.to("npu") for x in a]
+    for order in (1.0, 2.0, 3.0):
+        _foreach_equal(tp._foreach_norm(an, order), tp._foreach_norm(a, order),
+                       "foreach norm")
+        _foreach_equal(tp._foreach_powsum(an, order), tp._foreach_powsum(a, order),
+                       "foreach powsum")
+    assert tp._foreach_norm(an, 2.0, dtype=tp.float32)[0].dtype == tp.float32
+
+
+def test_foreach_mm():
+    a = [rand(3, 5, seed=i, dtype=tp.float32) for i in range(3)]
+    b = [rand(5, 4, seed=10 + i, dtype=tp.float32) for i in range(3)]
+    an, bn = [x.to("npu") for x in a], [x.to("npu") for x in b]
+    _foreach_equal(tp._foreach_mm(an, bn), tp._foreach_mm(a, b), "foreach mm")
