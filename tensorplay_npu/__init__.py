@@ -39,6 +39,9 @@ __all__ = [
     "library",
     "load",
     "load_custom_ops",
+    "set_host_call_counting",
+    "reset_host_call_counts",
+    "host_call_counts",
     "resolve_symbol",
     "utils",
 ]
@@ -128,6 +131,13 @@ def load(verbose: bool = False) -> None:
         lib.tp_npu_event_elapsed_ms.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
         lib.tp_npu_event_elapsed_ms.restype = ctypes.c_double
         lib.tp_npu_event_destroy.argtypes = [ctypes.c_uint64]
+        lib.tp_npu_set_host_call_counting.argtypes = [ctypes.c_int]
+        lib.tp_npu_reset_host_call_counts.argtypes = []
+        lib.tp_npu_host_call_count_count.restype = ctypes.c_int
+        lib.tp_npu_host_call_counts.argtypes = [
+            ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int64), ctypes.c_int
+        ]
+        lib.tp_npu_host_call_counts.restype = ctypes.c_int
         _LIB = lib
 
         tp.utils.rename_privateuse1_backend("npu")
@@ -150,6 +160,45 @@ def load(verbose: bool = False) -> None:
         from . import _stax_npu
 
         _stax_npu.register_stax_npu_backend()
+
+
+def set_host_call_counting(enabled: bool = True) -> None:
+    """Turns per-operator counting of host-fallback calls on or off.
+
+    The counts persist across calls until :func:`reset_host_call_counts` is
+    called, so a whole model run can be measured first and read afterwards.
+    """
+    _library().tp_npu_set_host_call_counting(1 if enabled else 0)
+
+
+def reset_host_call_counts() -> None:
+    """Clears the per-operator host-fallback counts."""
+    _library().tp_npu_reset_host_call_counts()
+
+
+def host_call_counts() -> list[tuple[str, int]]:
+    """Operators that ran on the host through the fallback, most used first.
+
+    Each entry is ``(operator name, count)``.  An operator that appears here
+    has no native kernel yet, so its device execution pays two transfers per
+    tensor argument.
+    """
+    lib = _library()
+    total = int(lib.tp_npu_host_call_count_count())
+    if total <= 0:
+        return []
+    stride = 96
+    names = ctypes.create_string_buffer(stride * total)
+    counts = (ctypes.c_int64 * total)()
+    written = int(
+        lib.tp_npu_host_call_counts(ctypes.cast(names, ctypes.c_char_p), stride, counts, total)
+    )
+    entries = []
+    for i in range(written):
+        raw = names.raw[i * stride : (i + 1) * stride].split(b"\0", 1)[0]
+        entries.append((raw.decode("utf-8", "replace"), int(counts[i])))
+    entries.sort(key=lambda entry: -entry[1])
+    return entries
 
 
 def _autoload() -> None:

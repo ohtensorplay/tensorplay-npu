@@ -1,6 +1,7 @@
 // C entry points the Python package calls through ctypes.
 
 #include <cstdint>
+#include <cstring>
 
 #include "AscendAllocator.h"
 #include "AscendOpApi.h"
@@ -122,5 +123,34 @@ double tp_npu_event_elapsed_ms(uint64_t start, uint64_t end) {
     return npu::event_elapsed_ms(start, end);
 }
 void tp_npu_event_destroy(uint64_t event) { npu::event_destroy(event); }
+
+// Per-operator host-fallback counts: operators the backend still lacks.
+void tp_npu_set_host_call_counting(int enabled) {
+    cpu_fallback::set_host_call_counting(enabled != 0);
+}
+
+void tp_npu_reset_host_call_counts() { cpu_fallback::reset_host_call_counts(); }
+
+int tp_npu_host_call_count_count() {
+    return static_cast<int>(cpu_fallback::host_call_counts().size());
+}
+
+// Writes up to ``max_entries`` (name, count) pairs, one name per
+// ``name_stride`` bytes; returns how many were written.
+int tp_npu_host_call_counts(char* names, int name_stride, int64_t* counts, int max_entries) {
+    const auto entries = cpu_fallback::host_call_counts();
+    int written = 0;
+    for (const auto& entry : entries) {
+        if (written >= max_entries) break;
+        char* slot = names + static_cast<ptrdiff_t>(written) * name_stride;
+        const size_t limit = name_stride > 0 ? static_cast<size_t>(name_stride - 1) : 0;
+        const size_t length = entry.first.size() < limit ? entry.first.size() : limit;
+        std::memcpy(slot, entry.first.data(), length);
+        slot[length] = '\0';
+        counts[written] = entry.second;
+        ++written;
+    }
+    return written;
+}
 
 } // extern "C"
