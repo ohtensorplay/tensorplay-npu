@@ -927,3 +927,81 @@ def test_vdot(dtype, tol):
     a = rand(32, dtype=dtype)
     b = rand(32, seed=1, dtype=dtype)
     close(tp.vdot(a.to("npu"), b.to("npu")), tp.vdot(a, b), tol, "vdot")
+
+
+# -- P7: pooled training paths -----------------------------------------------
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+def test_adaptive_avg_pool3d(dtype, tol):
+    x = rand(2, 3, 6, 6, 6, dtype=dtype)
+    close(F.adaptive_avg_pool3d(x.to("npu"), (3, 3, 3)),
+          F.adaptive_avg_pool3d(x, (3, 3, 3)), tol, "adaptive_avg_pool3d")
+    dn = x.to("npu").requires_grad_(True)
+    F.adaptive_avg_pool3d(dn, (3, 3, 3)).sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.adaptive_avg_pool3d(hn, (3, 3, 3)).sum().backward()
+    close(dn.grad, hn.grad, tol, "adaptive_avg_pool3d grad")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+def test_embedding_backward(dtype, tol):
+    w = rand(6, 4, dtype=dtype)
+    indices = tp.tensor([[0, 2], [5, 2]], dtype=tp.int64)
+    dw = w.to("npu").requires_grad_(True)
+    F.embedding(indices.to("npu"), dw).sum().backward()
+    hw = w.clone().requires_grad_(True)
+    F.embedding(indices, hw).sum().backward()
+    close(dw.grad, hw.grad, tol, "embedding_dense_backward")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+def test_prelu(dtype, tol):
+    x = rand(2, 4, 5, dtype=dtype)
+    w = rand(4, seed=1, dtype=dtype)
+    close(F.prelu(x.to("npu"), w.to("npu")), F.prelu(x, w), tol, "prelu")
+    dn = x.to("npu").requires_grad_(True)
+    wn = w.to("npu").requires_grad_(True)
+    F.prelu(dn, wn).sum().backward()
+    hx = x.clone().requires_grad_(True)
+    hw = w.clone().requires_grad_(True)
+    F.prelu(hx, hw).sum().backward()
+    close(dn.grad, hx.grad, tol, "prelu input grad")
+    close(wn.grad, hw.grad, tol, "prelu weight grad")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+def test_glu_backward(dtype, tol):
+    x = rand(3, 8, 5, dtype=dtype)
+    dn = x.to("npu").requires_grad_(True)
+    F.glu(dn, 1).sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.glu(hn, 1).sum().backward()
+    close(dn.grad, hn.grad, tol, "glu_backward")
+    dn = x.to("npu").requires_grad_(True)
+    F.glu(dn, -1).sum().backward()
+    close(dn.grad, hn.grad, tol, "glu_backward last axis")
+
+
+@pytest.mark.parametrize("mode,padding_mode,align", [
+    ("bilinear", "zeros", False), ("bilinear", "border", True),
+    ("nearest", "zeros", False), ("nearest", "border", True)])
+def test_grid_sample(mode, padding_mode, align):
+    x = rand(2, 3, 8, 8, dtype=tp.float32)
+    grid = rand(2, 4, 5, 2, seed=1, dtype=tp.float32).mul(1.6).sub(0.8)
+    close(F.grid_sample(x.to("npu"), grid.to("npu"), mode=mode,
+                        padding_mode=padding_mode, align_corners=align),
+          F.grid_sample(x, grid, mode=mode, padding_mode=padding_mode,
+                        align_corners=align), 1e-5,
+          f"grid_sample {mode} {padding_mode} align={align}")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+def test_col2im(dtype, tol):
+    patches = rand(2, 3 * 3 * 3, 4, dtype=dtype)
+    args = ((4, 4), (3, 3), (1, 1), (0, 0), (1, 1))
+    close(tp.col2im(patches.to("npu"), *args), tp.col2im(patches, *args), tol, "col2im")
+    x = rand(2, 3, 4, 4, dtype=dtype)
+    close(tp.col2im(tp.im2col(x.to("npu"), (3, 3), (1, 1), (0, 0), (1, 1)),
+                    (4, 4), (3, 3), (1, 1), (0, 0), (1, 1)),
+          tp.col2im(tp.im2col(x, (3, 3), (1, 1), (0, 0), (1, 1)),
+                    (4, 4), (3, 3), (1, 1), (0, 0), (1, 1)), tol, "col2im round trip")
