@@ -1101,3 +1101,89 @@ def test_grid_sample_backward():
     F.grid_sample(hx, hg).sum().backward()
     close(dn.grad, hx.grad, 1e-5, "grid_sample grad_input")
     close(gn.grad, hg.grad, 1e-5, "grid_sample grad_grid")
+
+
+# -- P10: writing forms and the remaining scalar arithmetic overloads --------
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-6), (tp.float16, 1e-3)])
+def test_modulo(dtype, tol):
+    a = rand(3, 4, dtype=dtype).mul(3).sub(1.5)
+    b = rand(3, 4, seed=1, dtype=dtype).mul(2).add(0.5)
+    close(tp.fmod(a.to("npu"), b.to("npu")), tp.fmod(a, b), tol, "fmod tensor")
+    close(tp.fmod(a.to("npu"), 2.0), tp.fmod(a, 2.0), tol, "fmod scalar")
+    close(tp.remainder(a.to("npu"), b.to("npu")), tp.remainder(a, b), tol, "remainder tensor")
+    close(tp.remainder(a.to("npu"), 2.0), tp.remainder(a, 2.0), tol, "remainder scalar")
+    close(tp.remainder(2.0, a.to("npu")), tp.remainder(2.0, a), tol, "remainder scalar tensor")
+    y = a.to("npu").clone()
+    y.fmod_(2.0)
+    z = a.clone()
+    z.fmod_(2.0)
+    close(y, z, tol, "fmod_ scalar")
+    y = a.to("npu").clone()
+    y.remainder_(2.0)
+    z = a.clone()
+    z.remainder_(2.0)
+    close(y, z, tol, "remainder_ scalar")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-5), (tp.float16, 4e-3)])
+def test_power_overloads(dtype, tol):
+    a = rand(3, 4, dtype=dtype).mul(0.5).add(0.5)
+    b = rand(3, 4, seed=1, dtype=dtype).mul(2).sub(1)
+    close(tp.pow(a.to("npu"), b.to("npu")), tp.pow(a, b), tol, "pow tensor tensor")
+    close(tp.pow(2.0, a.to("npu")), tp.pow(2.0, a), tol, "pow scalar tensor")
+    y = a.to("npu").clone()
+    y.pow_(1.5)
+    z = a.clone()
+    z.pow_(1.5)
+    close(y, z, tol, "pow_ scalar")
+    y = a.to("npu").clone()
+    y.pow_(b.to("npu"))
+    z = a.clone()
+    z.pow_(b)
+    close(y, z, tol, "pow_ tensor")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-6), (tp.float16, 1e-3)])
+def test_inplace_scalar_sub(dtype, tol):
+    a = rand(3, 4, dtype=dtype)
+    y = a.to("npu").clone()
+    y.sub_(1.25)
+    z = a.clone()
+    z.sub_(1.25)
+    close(y, z, tol, "sub_ scalar")
+
+
+def test_comparison_aliases():
+    a = rand(3, 4, dtype=tp.float32).mul(2)
+    b = rand(3, 4, seed=1, dtype=tp.float32).mul(2)
+    for name, call in (
+        ("greater", tp.greater), ("less", tp.less),
+        ("greater_equal", tp.greater_equal), ("less_equal", tp.less_equal),
+        ("not_equal", tp.not_equal),
+    ):
+        dn = call(a.to("npu"), b.to("npu"))
+        hn = call(a, b)
+        assert dn.dtype == hn.dtype, (name, dn.dtype, hn.dtype)
+        same(dn, hn, name)
+
+
+def test_boolean_writing_form():
+    mask = tp.tensor([True, False, True, False])
+    dn = mask.to("npu").clone()
+    dn.bitwise_not_()
+    hn = mask.clone()
+    hn.bitwise_not_()
+    same(dn, hn, "bitwise_not_")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-6), (tp.float16, 1e-3)])
+def test_scatter_add_writing_form(dtype, tol):
+    index = tp.tensor([[0, 1], [2, 0]])
+    src = rand(2, 2, dtype=dtype)
+    base = rand(3, 3, dtype=dtype)
+    dn = base.to("npu").clone()
+    dn.scatter_add_(1, index.to("npu"), src.to("npu"))
+    hn = base.clone()
+    hn.scatter_add_(1, index, src)
+    close(dn, hn, tol, "scatter_add_")
