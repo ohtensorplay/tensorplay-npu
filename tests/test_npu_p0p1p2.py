@@ -2758,3 +2758,32 @@ def test_index_fill_spellings():
     want_filled = x.clone()
     want_filled.index_fill_(1, idx, -1.0)
     close(filled, want_filled, 1e-5, "index_fill_ int scalar")
+
+
+# -- P43: Bernoulli draws ------------------------------------------------------
+
+def test_bernoulli_probability_tensor():
+    probs = tp.tensor([0.0, 1.0, 0.0, 1.0, 1.0])
+    got = tp.bernoulli(probs.to("npu"))
+    assert got.device.type == "npu"
+    same(got, tp.bernoulli(probs), "bernoulli probability tensor")
+
+
+def test_bernoulli_scalar_probability():
+    x = rand(16)
+    for p in (0.0, 1.0):
+        got = tp.bernoulli(x.to("npu"), p)
+        assert got.device.type == "npu"
+        same(got, tp.bernoulli(x, p), f"bernoulli p={p}")
+
+
+def test_bernoulli_inplace():
+    for p in (0.0, 1.0):
+        got = rand(4, 5).to("npu")
+        got.bernoulli_(p)
+        assert got.device.type == "npu"
+        same(got, tp.full((4, 5), p), f"bernoulli_ p={p}")
+    probs = tp.tensor([0.0, 1.0, 0.0, 1.0])
+    got = rand(4).to("npu")
+    got.bernoulli_(probs.to("npu"))
+    same(got, tp.bernoulli(probs), "bernoulli_ probability tensor")
