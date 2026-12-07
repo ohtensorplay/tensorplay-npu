@@ -1,8 +1,13 @@
 // Fused elementwise + normalization operators through the Ascend operator
 // library: add_relu, add_rms_norm, add_layer_norm.  These combine a binary
 // op with a normalization or activation in a single kernel, saving a
-// device round-trip on the inference hot path.
+// device round-trip on the inference hot path.  Attention joins them as a
+// composition of ordinary operators rather than a fused kernel: the products,
+// the mask and the row-wise softmax are already on the device, and writing
+// them out keeps the arithmetic in one readable place.
 
+#include <cmath>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -129,10 +134,128 @@ Tensor add_layer_norm_kernel(const Tensor& self, const Tensor& other, const Tens
     return y;
 }
 
+// -- scaled dot product attention --------------------------------------------
+
+// The attention itself is a handful of ordinary device operators: the two
+// products bracket a row-wise softmax, and the two scale factors multiply the
+// query and the key so their product carries the requested scale.  A causal
+// order or a boolean mask turns into the additive form the softmax reads: a
+// lower triangle of ones taken to the logarithm is zero on the kept side and
+// negative infinity on the masked side.
+bool sdpa_native(const Tensor& query, const Tensor& key, const Tensor& value,
+                 const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
+                 bool enable_gqa) {
+    auto on = [](const Tensor& t) {
+        return t.device().is_privateuse1() && is_native_float(t.dtype()) &&
+               t.dim() == 4 && !has_negative_stride(t) && t.numel() > 0;
+    };
+    if (!on(query) || !on(key) || !on(value)) return false;
+    if (query.dtype() != key.dtype() || query.dtype() != value.dtype()) return false;
+    // A dropout draws from a generator whose state advances with every call;
+    // repeating one mask would make every step drop the same entries, so those
+    // cases keep the host implementation.
+    if (dropout_p != 0.0) return false;
+    const std::vector<int64_t> q = query.sizes().vec();
+    const std::vector<int64_t> k = key.sizes().vec();
+    const std::vector<int64_t> v = value.sizes().vec();
+    // Shapes the host rejects are left to it, so that the two agree on what is
+    // an error rather than on the wording of the check.
+    if (k != v || q[0] != k[0] || q[3] != k[3] || q[3] == 0) return false;
+    if (enable_gqa ? (k[1] <= 0 || q[1] % k[1] != 0) : (q[1] != k[1])) return false;
+    if (attn_mask.has_value() && !attn_mask->defined()) return false;
+    // A causal order together with an explicit mask is refused; the host path
+    // raises that refusal, so the pair stays with it.
+    if (is_causal && attn_mask.has_value()) return false;
+    if (attn_mask.has_value()) {
+        const Tensor& mask = *attn_mask;
+        if (!mask.device().is_privateuse1() || mask.dim() > kMaxAclDims ||
+            has_negative_stride(mask)) {
+            return false;
+        }
+        if (mask.dtype() != DType::Bool) {
+            aclDataType probe = ACL_DT_UNDEFINED;
+            if (!acl_dtype_of(mask.dtype(), &probe)) return false;
+        }
+    }
+    return true;
+}
+
+// A row whose entries are all masked out has no softmax: it is reported as
+// zeros instead of a not-a-number, and the row maximum is replaced by a finite
+// pivot so the exponentiation stays defined.
+Tensor sdpa_safe_softmax(const Tensor& scores) {
+    const double neg_inf = -std::numeric_limits<double>::infinity();
+    const Tensor row_max = Tensor::amax(scores, {-1}, true);
+    const Tensor pivot = Tensor::where(row_max.eq(Scalar(neg_inf)), Scalar(0.0), row_max);
+    const Tensor shifted = scores.sub(pivot).exp();
+    const Tensor total = shifted.sum({-1}, true, DType::Undefined);
+    return Tensor::where(total.eq(Scalar(0.0)), Scalar(0.0), shifted.div(total));
+}
+
+Tensor sdpa_kernel(const Tensor& query, const Tensor& key, const Tensor& value,
+                   const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
+                   std::optional<double> scale, bool enable_gqa) {
+    if (!sdpa_native(query, key, value, attn_mask, dropout_p, is_causal, enable_gqa)) {
+        return cpu_fallback::Kernel<"scaled_dot_product_attention",
+                                    sig::scaled_dot_product_attention>::call(
+            query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa);
+    }
+    const DType origin = query.dtype();
+    const bool reduce = origin == DType::Float16 || origin == DType::BFloat16;
+    const DType compute = reduce ? DType::Float32 : origin;
+    const Tensor q = reduce ? cast_on_device(query, compute) : query;
+    const Tensor key_compute = reduce ? cast_on_device(key, compute) : key;
+    const Tensor value_compute = reduce ? cast_on_device(value, compute) : value;
+    const int64_t heads = q.sizes()[1];
+    auto repeat_heads = [&](const Tensor& t) {
+        if (!enable_gqa || t.sizes()[1] == heads) return t;
+        const int64_t groups = t.sizes()[1];
+        const int64_t repeat = heads / groups;
+        const int64_t batch = t.sizes()[0];
+        const int64_t length = t.sizes()[2];
+        const int64_t width = t.sizes()[3];
+        return t.unsqueeze(-3)
+            .expand({batch, groups, repeat, length, width})
+            .reshape({batch, heads, length, width});
+    };
+    const Tensor k = repeat_heads(key_compute);
+    const Tensor v = repeat_heads(value_compute);
+    const int64_t head_dim = query.sizes()[3];
+    const double weight = scale.has_value() ? *scale : 1.0 / std::sqrt(static_cast<double>(head_dim));
+    const double root = std::sqrt(std::abs(weight));
+    Tensor attn = q.mul(Scalar(weight < 0.0 ? -root : root))
+                      .matmul(k.transpose(-2, -1).mul(Scalar(root)));
+    const double neg_inf = -std::numeric_limits<double>::infinity();
+    if (is_causal) {
+        const int64_t rows = query.sizes()[2];
+        const int64_t cols = key.sizes()[2];
+        Tensor lower = empty_on({rows, cols}, compute, index_of(query.device()));
+        lower.fill_(Scalar(1.0));
+        // A kept entry is one and its logarithm zero; a masked entry is zero
+        // and its logarithm negative infinity.
+        attn = attn.add(lower.tril(0).log());
+    }
+    const bool has_mask = attn_mask.has_value();
+    if (has_mask) {
+        const Tensor& mask = *attn_mask;
+        if (mask.dtype() == DType::Bool) {
+            attn = Tensor::where(mask, attn, Scalar(neg_inf));
+        } else {
+            attn = attn.add(mask.dtype() == compute ? mask : cast_on_device(mask, compute));
+        }
+    }
+    Tensor probs = is_causal || has_mask ? sdpa_safe_softmax(attn)
+                                        : Tensor::_softmax(attn, -1, false);
+    const Tensor out = probs.matmul(v);
+    return reduce ? cast_on_device(out, origin) : out;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUFusionKernels) {
     m.impl("add_relu", static_cast<sig::add_relu*>(&add_relu_kernel));
+    m.impl("scaled_dot_product_attention",
+           static_cast<sig::scaled_dot_product_attention*>(&sdpa_kernel));
 }
 
 } // namespace npu
