@@ -2017,3 +2017,43 @@ def test_foreach_mm():
     b = [rand(5, 4, seed=10 + i, dtype=tp.float32) for i in range(3)]
     an, bn = [x.to("npu") for x in a], [x.to("npu") for x in b]
     _foreach_equal(tp._foreach_mm(an, bn), tp._foreach_mm(a, b), "foreach mm")
+
+
+# -- P31: bucketize, the infinities and the per-tensor maximum ----------------
+
+def test_bucketize():
+    boundaries = tp.tensor([1.0, 3.0, 5.0, 7.0, 9.0], dtype=tp.float32)
+    bn = boundaries.to("npu")
+    values = tp.tensor([0.0, 2.5, 4.0, 5.0, 10.0], dtype=tp.float32)
+    vn = values.to("npu")
+    close(tp.bucketize(vn, bn), tp.bucketize(values, boundaries), 0, "bucketize tensor")
+    close(tp.bucketize(vn, bn, right=True), tp.bucketize(values, boundaries, right=True),
+          0, "bucketize right")
+    close(tp.bucketize(vn, bn, out_int32=True), tp.bucketize(values, boundaries,
+                                                              out_int32=True), 0,
+          "bucketize int32")
+    grid = tp.tensor([[0.0, 4.0], [9.0, 2.0]], dtype=tp.float32)
+    close(tp.bucketize(grid.to("npu"), bn), tp.bucketize(grid, boundaries), 0,
+          "bucketize two dimensional")
+    for value in (0.0, 3.0, 6.5, 12.0):
+        got = tp.bucketize(value, bn)
+        assert got.shape == (), got.shape
+        close(got, tp.bucketize(value, boundaries), 0, "bucketize scalar")
+
+
+def test_isposinf_isneginf():
+    x = tp.tensor([float("inf"), 1.0, -2.5, float("-inf"), float("nan")],
+                  dtype=tp.float32)
+    xn = x.to("npu")
+    close(tp.isposinf(xn), tp.isposinf(x), 0, "isposinf")
+    close(tp.isneginf(xn), tp.isneginf(x), 0, "isneginf")
+    assert tp.isposinf(xn).dtype == tp.bool
+
+
+def test_foreach_max():
+    a = [rand(4, 6, seed=i, dtype=tp.float32) - 0.25 for i in range(3)]
+    an = [x.to("npu") for x in a]
+    got = tp._foreach_max(an)
+    want = tp._foreach_max(a)
+    for g, w in zip(got, want):
+        close(g, w, 1e-5, "foreach max")
