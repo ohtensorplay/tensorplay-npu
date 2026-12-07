@@ -1,0 +1,649 @@
+// Activation functions through the Ascend operator library, forward and the
+// backward kernels autograd calls for them.  Every operator here reads a
+// dense floating-point operand and writes a fresh result; operands that are
+// integer, on the host, or unfavourably laid out take the host kernel.
+
+#include <optional>
+#include <vector>
+
+#include "AscendOpApi.h"
+#include "AscendTensor.h"
+#include "CpuFallback.h"
+#include "Dispatcher.h"
+#include "Utils.h"
+#include "tensorplay/ops/KernelSignatures.h"
+
+namespace tensorplay {
+namespace npu {
+
+namespace {
+
+namespace sig = kernel_signatures;
+
+bool native_operand(const Tensor& t) {
+    return t.device().is_privateuse1() && is_native_float(t.dtype()) &&
+           t.dim() <= kMaxAclDims && !has_negative_stride(t);
+}
+
+// A dense, contiguous copy of ``self`` in its own type.
+Tensor dense(const Tensor& self) { return compute_operand(self, self.dtype()); }
+
+// One dense pass from ``self`` into a fresh result with no extra arguments.
+Tensor unary_out(const Tensor& self, const OpApi& api) {
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    Tensor out = empty_on(x.sizes().vec(), x.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, outr);
+    return out;
+}
+
+// ``grad_output`` through an operator that also reads the forward operand,
+// for the kernels whose derivative is a function of the input only.  The two
+// operands must agree in shape and type, as autograd guarantees.
+Tensor backward_pair(const Tensor& grad_output, const Tensor& self, const OpApi& api) {
+    const int index = index_of(grad_output.device());
+    const DType dtype = grad_output.dtype();
+    const Tensor dy = compute_operand(grad_output, dtype);
+    const Tensor x = compute_operand(self, dtype);
+    Tensor dx = empty_on(dy.sizes().vec(), dtype, index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor(dy);
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef dxr = args.tensor(dx);
+    api.run(index, dyr, xr, dxr);
+    return dx;
+}
+
+#define TP_NPU_ACT(NAME, API, SYM)                                               \
+    Tensor NAME##_kernel(const Tensor& self) {                                   \
+        static const OpApi api(API);                                             \
+        if (!native_operand(self) || !api.valid()) {                             \
+            return cpu_fallback::Kernel<#SYM, sig::SYM>::call(self);             \
+        }                                                                        \
+        return unary_out(self, api);                                             \
+    }
+
+TP_NPU_ACT(selu, "aclnnSelu", selu)
+TP_NPU_ACT(log_sigmoid, "aclnnLogSigmoid", log_sigmoid)
+TP_NPU_ACT(hardsigmoid, "aclnnHardsigmoid", hardsigmoid)
+TP_NPU_ACT(mish, "aclnnMish", mish)
+#undef TP_NPU_ACT
+
+// -- elu --------------------------------------------------------------------
+
+Tensor elu_kernel(const Tensor& self, const Scalar& alpha, const Scalar& scale,
+                  const Scalar& input_scale) {
+    static const OpApi api("aclnnElu");
+    if (!native_operand(self) || !api.valid()) {
+        return cpu_fallback::Kernel<"elu", sig::elu>::call(self, alpha, scale, input_scale);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const DType dtype = x.dtype();
+    Tensor out = empty_on(x.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, args.scalar(alpha, dtype), args.scalar(scale, dtype),
+            args.scalar(input_scale, dtype), outr);
+    return out;
+}
+
+Tensor elu_backward_kernel(const Tensor& grad_output, const Scalar& alpha, const Scalar& scale,
+                           const Scalar& input_scale, bool is_result, const Tensor& self_or_result) {
+    static const OpApi api("aclnnEluBackward");
+    if (!native_operand(grad_output) || !native_operand(self_or_result) || !api.valid() ||
+        grad_output.dtype() != self_or_result.dtype() ||
+        grad_output.sizes().vec() != self_or_result.sizes().vec()) {
+        return cpu_fallback::Kernel<"elu_backward", sig::elu_backward>::call(
+            grad_output, alpha, scale, input_scale, is_result, self_or_result);
+    }
+    const int index = index_of(grad_output.device());
+    const DType dtype = grad_output.dtype();
+    const Tensor dy = compute_operand(grad_output, dtype);
+    const Tensor x = compute_operand(self_or_result, dtype);
+    Tensor dx = empty_on(dy.sizes().vec(), dtype, index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor(dy);
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef dxr = args.tensor(dx);
+    api.run(index, dyr, args.scalar(alpha, dtype), args.scalar(scale, dtype),
+            args.scalar(input_scale, dtype), is_result, xr, dxr);
+    return dx;
+}
+
+// -- leaky_relu -------------------------------------------------------------
+
+Tensor leaky_relu_kernel(const Tensor& self, const Scalar& negative_slope) {
+    static const OpApi api("aclnnLeakyRelu");
+    if (!native_operand(self) || !api.valid()) {
+        return cpu_fallback::Kernel<"leaky_relu", sig::leaky_relu>::call(self, negative_slope);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const DType dtype = x.dtype();
+    Tensor out = empty_on(x.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, args.scalar(negative_slope, dtype), outr);
+    return out;
+}
+
+Tensor leaky_relu_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                  const Scalar& negative_slope, bool self_is_result) {
+    static const OpApi api("aclnnLeakyReluBackward");
+    if (!native_operand(grad_output) || !native_operand(self) || !api.valid() ||
+        grad_output.dtype() != self.dtype() ||
+        grad_output.sizes().vec() != self.sizes().vec()) {
+        return cpu_fallback::Kernel<"leaky_relu_backward", sig::leaky_relu_backward>::call(
+            grad_output, self, negative_slope, self_is_result);
+    }
+    const int index = index_of(grad_output.device());
+    const DType dtype = grad_output.dtype();
+    const Tensor dy = compute_operand(grad_output, dtype);
+    const Tensor x = compute_operand(self, dtype);
+    Tensor dx = empty_on(dy.sizes().vec(), dtype, index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor(dy);
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef dxr = args.tensor(dx);
+    api.run(index, dyr, xr, args.scalar(negative_slope, dtype), self_is_result, dxr);
+    return dx;
+}
+
+// -- softplus ---------------------------------------------------------------
+
+Tensor softplus_kernel(const Tensor& self, const Scalar& beta, const Scalar& threshold) {
+    static const OpApi api("aclnnSoftplus");
+    if (!native_operand(self) || !api.valid()) {
+        return cpu_fallback::Kernel<"softplus", sig::softplus>::call(self, beta, threshold);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const DType dtype = x.dtype();
+    Tensor out = empty_on(x.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, args.scalar(beta, dtype), args.scalar(threshold, dtype), outr);
+    return out;
+}
+
+Tensor softplus_backward_kernel(const Tensor& grad_output, const Tensor& self, const Scalar& beta,
+                                const Scalar& threshold) {
+    static const OpApi api("aclnnSoftplusBackward");
+    if (!native_operand(grad_output) || !native_operand(self) || !api.valid() ||
+        grad_output.dtype() != self.dtype() ||
+        grad_output.sizes().vec() != self.sizes().vec()) {
+        return cpu_fallback::Kernel<"softplus_backward", sig::softplus_backward>::call(
+            grad_output, self, beta, threshold);
+    }
+    const int index = index_of(grad_output.device());
+    const DType dtype = grad_output.dtype();
+    const Tensor dy = compute_operand(grad_output, dtype);
+    const Tensor x = compute_operand(self, dtype);
+    Tensor dx = empty_on(dy.sizes().vec(), dtype, index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor(dy);
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef dxr = args.tensor(dx);
+    api.run(index, dyr, xr, args.scalar(beta, dtype), args.scalar(threshold, dtype), dxr);
+    return dx;
+}
+
+// -- mish -------------------------------------------------------------------
+
+Tensor mish_backward_kernel(const Tensor& grad_output, const Tensor& self) {
+    static const OpApi api("aclnnMishBackward");
+    if (!native_operand(grad_output) || !native_operand(self) || !api.valid() ||
+        grad_output.dtype() != self.dtype() ||
+        grad_output.sizes().vec() != self.sizes().vec()) {
+        return cpu_fallback::Kernel<"mish_backward", sig::mish_backward>::call(grad_output, self);
+    }
+    return backward_pair(grad_output, self, api);
+}
+
+// -- hardsigmoid ------------------------------------------------------------
+
+Tensor hardsigmoid_backward_kernel(const Tensor& grad_output, const Tensor& self) {
+    static const OpApi api("aclnnHardsigmoidBackward");
+    if (!native_operand(grad_output) || !native_operand(self) || !api.valid() ||
+        grad_output.dtype() != self.dtype() ||
+        grad_output.sizes().vec() != self.sizes().vec()) {
+        return cpu_fallback::Kernel<"hardsigmoid_backward", sig::hardsigmoid_backward>::call(
+            grad_output, self);
+    }
+    return backward_pair(grad_output, self, api);
+}
+
+// -- hardswish --------------------------------------------------------------
+
+// ``aclnn`` has no fused hard-swish forward on every release, so the same
+// formula the host kernel evaluates is built from adds, clamp and mul:
+// x * clamp(x + 3, 0, 6) / 6.
+Tensor hardswish_kernel(const Tensor& self) {
+    static const OpApi adds_api("aclnnAdds");
+    static const OpApi clamp_api("aclnnClamp");
+    static const OpApi mul_api("aclnnMul");
+    static const OpApi muls_api("aclnnMuls");
+    if (!native_operand(self) || !adds_api.valid() || !clamp_api.valid() || !mul_api.valid() ||
+        !muls_api.valid()) {
+        return cpu_fallback::Kernel<"hardswish", sig::hardswish>::call(self);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const DType dtype = x.dtype();
+    const Scalar one(1), zero(0), three(3), six(6);
+    const Scalar sixth(1.0 / 6.0);
+    Tensor shifted = empty_on(x.sizes().vec(), dtype, index);
+    Tensor clamped = empty_on(x.sizes().vec(), dtype, index);
+    Tensor product = empty_on(x.sizes().vec(), dtype, index);
+    Tensor out = empty_on(x.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(x);
+        const AclTensorRef sr = args.tensor(shifted);
+        adds_api.run(index, xr, args.scalar(three, dtype), args.scalar(one, dtype), sr);
+    }
+    {
+        AclArgs args;
+        const AclTensorRef sr = args.tensor(shifted);
+        const AclTensorRef cr = args.tensor(clamped);
+        clamp_api.run(index, sr, args.scalar(zero, dtype), args.scalar(six, dtype), cr);
+    }
+    {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(x);
+        const AclTensorRef cr = args.tensor(clamped);
+        const AclTensorRef pr = args.tensor(product);
+        mul_api.run(index, xr, cr, pr);
+    }
+    {
+        AclArgs args;
+        const AclTensorRef pr = args.tensor(product);
+        const AclTensorRef orr = args.tensor(out);
+        muls_api.run(index, pr, args.scalar(sixth, dtype), orr);
+    }
+    return out;
+}
+
+Tensor hardswish_backward_kernel(const Tensor& grad_output, const Tensor& self) {
+    static const OpApi api("aclnnHardswishBackward");
+    if (!native_operand(grad_output) || !native_operand(self) || !api.valid() ||
+        grad_output.dtype() != self.dtype() ||
+        grad_output.sizes().vec() != self.sizes().vec()) {
+        return cpu_fallback::Kernel<"hardswish_backward", sig::hardswish_backward>::call(
+            grad_output, self);
+    }
+    return backward_pair(grad_output, self, api);
+}
+
+// -- prelu ------------------------------------------------------------------
+
+Tensor prelu_kernel(const Tensor& self, const Tensor& weight) {
+    static const OpApi api("aclnnPrelu");
+    const bool channel_weight =
+        weight.dim() == 1 && (self.dim() < 2 ? weight.numel() == 1
+                                            : self.sizes()[1] == weight.sizes()[0]);
+    if (!native_operand(self) || !native_operand(weight) || !api.valid() || !channel_weight ||
+        weight.dtype() != self.dtype()) {
+        return cpu_fallback::Kernel<"prelu", sig::prelu>::call(self, weight);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const Tensor w = compute_operand(weight, x.dtype());
+    Tensor out = empty_on(x.sizes().vec(), x.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef wr = args.tensor(w);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, wr, outr);
+    return out;
+}
+
+// -- log_sigmoid backward ---------------------------------------------------
+
+Tensor log_sigmoid_backward_kernel(const Tensor& grad_output, const Tensor& self) {
+    static const OpApi api("aclnnLogSigmoidBackward");
+    if (!native_operand(grad_output) || !native_operand(self) || !api.valid() ||
+        grad_output.dtype() != self.dtype() ||
+        grad_output.sizes().vec() != self.sizes().vec()) {
+        return cpu_fallback::Kernel<"log_sigmoid_backward", sig::log_sigmoid_backward>::call(
+            grad_output, self);
+    }
+    // The third operand is the forward buffer; this operator does not read
+    // it, and the forward kernel here does not keep one.
+    const int index = index_of(grad_output.device());
+    const DType dtype = grad_output.dtype();
+    const Tensor dy = compute_operand(grad_output, dtype);
+    const Tensor x = compute_operand(self, dtype);
+    Tensor dx = empty_on(dy.sizes().vec(), dtype, index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor(dy);
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef dxr = args.tensor(dx);
+    api.run(index, dyr, xr, xr, dxr);
+    return dx;
+}
+
+// -- shrink family ----------------------------------------------------------
+
+Tensor softshrink_kernel(const Tensor& self, const Scalar& lambd) {
+    static const OpApi api("aclnnSoftshrink");
+    if (!native_operand(self) || !api.valid()) {
+        return cpu_fallback::Kernel<"softshrink", sig::softshrink>::call(self, lambd);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const DType dtype = x.dtype();
+    Tensor out = empty_on(x.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, args.scalar(lambd, dtype), outr);
+    return out;
+}
+
+Tensor softshrink_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                  const Scalar& lambd) {
+    static const OpApi api("aclnnSoftshrinkBackward");
+    if (!native_operand(grad_output) || !native_operand(self) || !api.valid() ||
+        grad_output.dtype() != self.dtype() ||
+        grad_output.sizes().vec() != self.sizes().vec()) {
+        return cpu_fallback::Kernel<"softshrink_backward", sig::softshrink_backward>::call(
+            grad_output, self, lambd);
+    }
+    const int index = index_of(grad_output.device());
+    const DType dtype = grad_output.dtype();
+    const Tensor dy = compute_operand(grad_output, dtype);
+    const Tensor x = compute_operand(self, dtype);
+    Tensor dx = empty_on(dy.sizes().vec(), dtype, index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor(dy);
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef dxr = args.tensor(dx);
+    api.run(index, dyr, xr, args.scalar(lambd, dtype), dxr);
+    return dx;
+}
+
+Tensor hardshrink_kernel(const Tensor& self, const Scalar& lambd) {
+    static const OpApi api("aclnnHardshrink");
+    if (!native_operand(self) || !api.valid()) {
+        return cpu_fallback::Kernel<"hardshrink", sig::hardshrink>::call(self, lambd);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const DType dtype = x.dtype();
+    Tensor out = empty_on(x.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, args.scalar(lambd, dtype), outr);
+    return out;
+}
+
+Tensor hardshrink_backward_kernel(const Tensor& grad_out, const Tensor& self, const Scalar& lambd) {
+    static const OpApi api("aclnnHardshrinkBackward");
+    if (!native_operand(grad_out) || !native_operand(self) || !api.valid() ||
+        grad_out.dtype() != self.dtype() ||
+        grad_out.sizes().vec() != self.sizes().vec()) {
+        return cpu_fallback::Kernel<"hardshrink_backward", sig::hardshrink_backward>::call(
+            grad_out, self, lambd);
+    }
+    const int index = index_of(grad_out.device());
+    const DType dtype = grad_out.dtype();
+    const Tensor dy = compute_operand(grad_out, dtype);
+    const Tensor x = compute_operand(self, dtype);
+    Tensor dx = empty_on(dy.sizes().vec(), dtype, index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor(dy);
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef dxr = args.tensor(dx);
+    api.run(index, dyr, xr, args.scalar(lambd, dtype), dxr);
+    return dx;
+}
+
+// -- threshold / hardtanh ---------------------------------------------------
+
+Tensor threshold_kernel(const Tensor& self, const Scalar& threshold, const Scalar& value) {
+    static const OpApi api("aclnnThreshold");
+    if (!native_operand(self) || !api.valid()) {
+        return cpu_fallback::Kernel<"threshold", sig::threshold>::call(self, threshold, value);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const DType dtype = x.dtype();
+    Tensor out = empty_on(x.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, args.scalar(threshold, dtype), args.scalar(value, dtype), outr);
+    return out;
+}
+
+Tensor hardtanh_kernel(const Tensor& self, const Scalar& min_val, const Scalar& max_val) {
+    static const OpApi api("aclnnHardtanh");
+    if (!native_operand(self) || !api.valid()) {
+        return cpu_fallback::Kernel<"hardtanh", sig::hardtanh>::call(self, min_val, max_val);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const DType dtype = x.dtype();
+    Tensor out = empty_on(x.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, args.scalar(min_val, dtype), args.scalar(max_val, dtype), outr);
+    return out;
+}
+
+Tensor hardtanh_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                const Scalar& min_val, const Scalar& max_val) {
+    static const OpApi api("aclnnHardtanhBackward");
+    if (!native_operand(grad_output) || !native_operand(self) || !api.valid() ||
+        grad_output.dtype() != self.dtype() ||
+        grad_output.sizes().vec() != self.sizes().vec()) {
+        return cpu_fallback::Kernel<"hardtanh_backward", sig::hardtanh_backward>::call(
+            grad_output, self, min_val, max_val);
+    }
+    const int index = index_of(grad_output.device());
+    const DType dtype = grad_output.dtype();
+    const Tensor dy = compute_operand(grad_output, dtype);
+    const Tensor x = compute_operand(self, dtype);
+    Tensor dx = empty_on(dy.sizes().vec(), dtype, index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor(dy);
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef dxr = args.tensor(dx);
+    api.run(index, dyr, xr, args.scalar(min_val, dtype), args.scalar(max_val, dtype), dxr);
+    return dx;
+}
+
+// -- relu6 ------------------------------------------------------------------
+
+Tensor relu6_kernel(const Tensor& self) {
+    static const OpApi api("aclnnClamp");
+    if (!native_operand(self) || !api.valid()) {
+        return cpu_fallback::Kernel<"relu6", sig::relu6>::call(self);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const DType dtype = x.dtype();
+    Tensor out = empty_on(x.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, args.scalar(Scalar(0), dtype), args.scalar(Scalar(6), dtype), outr);
+    return out;
+}
+
+// -- celu -------------------------------------------------------------------
+
+Tensor celu_kernel(const Tensor& self, const Scalar& alpha) {
+    static const OpApi api("aclnnCelu");
+    if (!native_operand(self) || !api.valid()) {
+        return cpu_fallback::Kernel<"celu", sig::celu>::call(self, alpha);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const DType dtype = x.dtype();
+    Tensor out = empty_on(x.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, args.scalar(alpha, dtype), outr);
+    return out;
+}
+
+// -- tanhshrink -------------------------------------------------------------
+
+// x - tanh(x)
+Tensor tanhshrink_kernel(const Tensor& self) {
+    static const OpApi tanh_api("aclnnTanh");
+    static const OpApi sub_api("aclnnSub");
+    if (!native_operand(self) || !tanh_api.valid() || !sub_api.valid()) {
+        return cpu_fallback::Kernel<"tanhshrink", sig::tanhshrink>::call(self);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const DType dtype = x.dtype();
+    Tensor squashed = empty_on(x.sizes().vec(), dtype, index);
+    Tensor out = empty_on(x.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(x);
+        const AclTensorRef sr = args.tensor(squashed);
+        tanh_api.run(index, xr, sr);
+    }
+    {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(x);
+        const AclTensorRef sr = args.tensor(squashed);
+        const AclTensorRef outr = args.tensor(out);
+        sub_api.run(index, xr, sr, args.scalar(Scalar(1), dtype), outr);
+    }
+    return out;
+}
+
+// -- glu --------------------------------------------------------------------
+
+// Split ``self`` in half along ``dim``; the result is a * sigmoid(b).
+Tensor glu_kernel(const Tensor& self, int64_t dim) {
+    static const OpApi slice_api("aclnnSlice");
+    static const OpApi sigmoid_api("aclnnSigmoid");
+    static const OpApi mul_api("aclnnMul");
+    if (!native_operand(self) || self.dim() == 0 || !slice_api.valid() || !sigmoid_api.valid() ||
+        !mul_api.valid()) {
+        return cpu_fallback::Kernel<"glu", sig::glu>::call(self, dim);
+    }
+    const int64_t nd = self.dim();
+    int64_t axis = dim < 0 ? dim + nd : dim;
+    if (axis < 0 || axis >= nd) {
+        return cpu_fallback::Kernel<"glu", sig::glu>::call(self, dim);
+    }
+    const int64_t width = self.sizes()[static_cast<size_t>(axis)];
+    if (width % 2 != 0) {
+        return cpu_fallback::Kernel<"glu", sig::glu>::call(self, dim);
+    }
+    const int64_t half = width / 2;
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const DType dtype = x.dtype();
+    std::vector<int64_t> out_shape = x.sizes().vec();
+    out_shape[static_cast<size_t>(axis)] = half;
+    Tensor lhs = empty_on(out_shape, dtype, index);
+    Tensor rhs = empty_on(out_shape, dtype, index);
+    Tensor gate = empty_on(out_shape, dtype, index);
+    Tensor out = empty_on(out_shape, dtype, index);
+    if (out.numel() == 0) return out;
+    {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(x);
+        const AclTensorRef lr = args.tensor(lhs);
+        slice_api.run(index, xr, axis, int64_t(0), half, int64_t(1), lr);
+    }
+    {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(x);
+        const AclTensorRef rr = args.tensor(rhs);
+        slice_api.run(index, xr, axis, half, width, int64_t(1), rr);
+    }
+    {
+        AclArgs args;
+        const AclTensorRef rr = args.tensor(rhs);
+        const AclTensorRef gr = args.tensor(gate);
+        sigmoid_api.run(index, rr, gr);
+    }
+    {
+        AclArgs args;
+        const AclTensorRef lr = args.tensor(lhs);
+        const AclTensorRef gr = args.tensor(gate);
+        const AclTensorRef outr = args.tensor(out);
+        mul_api.run(index, lr, gr, outr);
+    }
+    return out;
+}
+
+} // namespace
+
+TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUActivationKernels) {
+    m.impl("elu", static_cast<sig::elu*>(&elu_kernel));
+    m.impl("elu_backward", static_cast<sig::elu_backward*>(&elu_backward_kernel));
+    m.impl("leaky_relu", static_cast<sig::leaky_relu*>(&leaky_relu_kernel));
+    m.impl("leaky_relu_backward",
+           static_cast<sig::leaky_relu_backward*>(&leaky_relu_backward_kernel));
+    m.impl("softplus", static_cast<sig::softplus*>(&softplus_kernel));
+    m.impl("softplus_backward", static_cast<sig::softplus_backward*>(&softplus_backward_kernel));
+    m.impl("mish", static_cast<sig::mish*>(&mish_kernel));
+    m.impl("mish_backward", static_cast<sig::mish_backward*>(&mish_backward_kernel));
+    m.impl("hardswish", static_cast<sig::hardswish*>(&hardswish_kernel));
+    m.impl("hardswish_backward", static_cast<sig::hardswish_backward*>(&hardswish_backward_kernel));
+    m.impl("hardsigmoid", static_cast<sig::hardsigmoid*>(&hardsigmoid_kernel));
+    m.impl("hardsigmoid_backward",
+           static_cast<sig::hardsigmoid_backward*>(&hardsigmoid_backward_kernel));
+    m.impl("prelu", static_cast<sig::prelu*>(&prelu_kernel));
+    m.impl("log_sigmoid", static_cast<sig::log_sigmoid*>(&log_sigmoid_kernel));
+    m.impl("log_sigmoid_backward",
+           static_cast<sig::log_sigmoid_backward*>(&log_sigmoid_backward_kernel));
+    m.impl("softshrink", static_cast<sig::softshrink*>(&softshrink_kernel));
+    m.impl("softshrink_backward",
+           static_cast<sig::softshrink_backward*>(&softshrink_backward_kernel));
+    m.impl("hardshrink", static_cast<sig::hardshrink*>(&hardshrink_kernel));
+    m.impl("hardshrink_backward",
+           static_cast<sig::hardshrink_backward*>(&hardshrink_backward_kernel));
+    m.impl("threshold", static_cast<sig::threshold*>(&threshold_kernel));
+    m.impl("hardtanh", static_cast<sig::hardtanh*>(&hardtanh_kernel));
+    m.impl("hardtanh_backward", static_cast<sig::hardtanh_backward*>(&hardtanh_backward_kernel));
+    m.impl("relu6", static_cast<sig::relu6*>(&relu6_kernel));
+    m.impl("celu", static_cast<sig::celu*>(&celu_kernel));
+    m.impl("tanhshrink", static_cast<sig::tanhshrink*>(&tanhshrink_kernel));
+    m.impl("glu", static_cast<sig::glu*>(&glu_kernel));
+}
+
+} // namespace npu
+} // namespace tensorplay

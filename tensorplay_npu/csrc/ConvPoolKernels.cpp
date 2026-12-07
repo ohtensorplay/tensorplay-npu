@@ -1,0 +1,651 @@
+// Convolution, pooling and embedding through the Ascend operator library.
+
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "AscendOpApi.h"
+#include "AscendTensor.h"
+#include "CpuFallback.h"
+#include "Dispatcher.h"
+#include "Utils.h"
+#include "tensorplay/ops/KernelSignatures.h"
+
+namespace tensorplay {
+namespace npu {
+
+namespace {
+
+namespace sig = kernel_signatures;
+
+// -- conv2d -----------------------------------------------------------------
+
+const OpApi& convolution_api() {
+    static const OpApi api("aclnnConvolution");
+    return api;
+}
+
+Tensor conv2d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bias,
+                     const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+                     const std::vector<int64_t>& dilation, int64_t groups) {
+    if (!input.device().is_privateuse1() || !weight.device().is_privateuse1() ||
+        !is_native_float(input.dtype()) || input.dtype() != weight.dtype() ||
+        (bias.defined() && !bias.device().is_privateuse1()) ||
+        input.dim() != 4 || weight.dim() != 4 ||
+        has_negative_stride(input) || has_negative_stride(weight) ||
+        !convolution_api().valid()) {
+        return cpu_fallback::Kernel<"conv2d", sig::conv2d>::call(input, weight, bias, stride,
+                                                                  padding, dilation, groups);
+    }
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    const int64_t N = input.sizes()[0];
+    const int64_t C_in = input.sizes()[1];
+    const int64_t H_in = input.sizes()[2];
+    const int64_t W_in = input.sizes()[3];
+    const int64_t C_out = weight.sizes()[0];
+    const int64_t kW = weight.sizes()[2];
+    const int64_t kH = weight.sizes()[3];
+    const int64_t sH = stride.empty() ? 1 : stride[0];
+    const int64_t sW = stride.size() > 1 ? stride[1] : sH;
+    const int64_t pH = padding.empty() ? 0 : padding[0];
+    const int64_t pW = padding.size() > 1 ? padding[1] : pH;
+    const int64_t dH = dilation.empty() ? 1 : dilation[0];
+    const int64_t dW = dilation.size() > 1 ? dilation[1] : dH;
+    const int64_t H_out = (H_in + 2 * pH - dH * (kH - 1) - 1) / sH + 1;
+    const int64_t W_out = (W_in + 2 * pW - dW * (kW - 1) - 1) / sW + 1;
+    const std::vector<int64_t> out_shape = {N, C_out, H_out, W_out};
+    Tensor out = empty_on(out_shape, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCHW);
+    const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCHW);
+    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclIntArrayRef strr = args.ints(stride.empty() ? std::vector<int64_t>{1, 1} : stride);
+    const AclIntArrayRef padr = args.ints(padding.empty() ? std::vector<int64_t>{0, 0} : padding);
+    const AclIntArrayRef dilr = args.ints(dilation.empty() ? std::vector<int64_t>{1, 1} : dilation);
+    const AclIntArrayRef outpr = args.ints({0, 0});
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
+    convolution_api().run(index, ir, wr, br, strr, padr, dilr, false, outpr, groups, outr, 0);
+    return out;
+}
+
+// -- max_pool2d -------------------------------------------------------------
+
+const OpApi& max_pool2d_api() {
+    static const OpApi api("aclnnMaxPool2dWithIndices");
+    return api;
+}
+
+// The geometry of a 2-d pooling window: the output size the input, kernel,
+// stride, padding and dilation imply, and those parameters with their
+// defaults filled in.
+struct PoolGeometry {
+    int64_t N = 0, C = 0, H_in = 0, W_in = 0;
+    int64_t kH = 0, kW = 0, sH = 0, sW = 0, pH = 0, pW = 0, dH = 0, dW = 0;
+    int64_t H_out = 0, W_out = 0;
+};
+
+bool pool_geometry(const Tensor& input, const std::vector<int64_t>& kernel_size,
+                   const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+                   const std::vector<int64_t>& dilation, bool ceil_mode, PoolGeometry* g) {
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) ||
+        input.dim() != 4 || has_negative_stride(input)) {
+        return false;
+    }
+    g->N = input.sizes()[0];
+    g->C = input.sizes()[1];
+    g->H_in = input.sizes()[2];
+    g->W_in = input.sizes()[3];
+    g->kH = kernel_size.empty() ? g->H_in : kernel_size[0];
+    g->kW = kernel_size.size() > 1 ? kernel_size[1] : g->kH;
+    g->sH = stride.empty() ? g->kH : stride[0];
+    g->sW = stride.size() > 1 ? stride[1] : g->sH;
+    g->pH = padding.empty() ? 0 : padding[0];
+    g->pW = padding.size() > 1 ? padding[1] : g->pH;
+    g->dH = dilation.empty() ? 1 : dilation[0];
+    g->dW = dilation.size() > 1 ? dilation[1] : g->dH;
+    if (ceil_mode) {
+        g->H_out =
+            static_cast<int64_t>(std::ceil(static_cast<double>(g->H_in + 2 * g->pH -
+                                                               g->dH * (g->kH - 1)) /
+                                           g->sH)) +
+            1;
+        g->W_out =
+            static_cast<int64_t>(std::ceil(static_cast<double>(g->W_in + 2 * g->pW -
+                                                               g->dW * (g->kW - 1)) /
+                                           g->sW)) +
+            1;
+    } else {
+        g->H_out = (g->H_in + 2 * g->pH - g->dH * (g->kH - 1) - 1) / g->sH + 1;
+        g->W_out = (g->W_in + 2 * g->pW - g->dW * (g->kW - 1) - 1) / g->sW + 1;
+    }
+    if (g->H_out < 1) g->H_out = 1;
+    if (g->W_out < 1) g->W_out = 1;
+    return true;
+}
+
+// Both max-pool forms go through ``aclnnMaxPool2dWithIndices``: the fused
+// ``max_pool2d`` simply drops the window indices the operator also produces.
+std::tuple<Tensor, Tensor> max_pool2d_indices_kernel(
+    const Tensor& input, const std::vector<int64_t>& kernel_size,
+    const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation, bool ceil_mode) {
+    PoolGeometry g;
+    if (!pool_geometry(input, kernel_size, stride, padding, dilation, ceil_mode, &g) ||
+        !max_pool2d_api().valid()) {
+        return cpu_fallback::Kernel<"max_pool2d_with_indices",
+                                    sig::max_pool2d_with_indices>::call(
+            input, kernel_size, stride, padding, dilation, ceil_mode);
+    }
+    const int index = index_of(input.device());
+    const std::vector<int64_t> out_shape = {g.N, g.C, g.H_out, g.W_out};
+    Tensor out = empty_on(out_shape, input.dtype(), index);
+    // aclnnMaxPool2dWithIndices: indices are int32, same shape as the output.
+    Tensor idx = empty_on(out_shape, DType::Int32, index);
+    if (out.numel() == 0) return {out, cast_on_device(idx, DType::Int64)};
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_ND);
+    const AclIntArrayRef kr = args.ints({g.kH, g.kW});
+    const AclIntArrayRef strr = args.ints({g.sH, g.sW});
+    const AclIntArrayRef padr = args.ints({g.pH, g.pW});
+    const AclIntArrayRef dilr = args.ints({g.dH, g.dW});
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_ND);
+    const AclTensorRef idxr = args.tensor_format(idx, ACL_FORMAT_ND);
+    max_pool2d_api().run(index, ir, kr, strr, padr, dilr, ceil_mode, outr, idxr);
+    return {out, cast_on_device(idx, DType::Int64)};
+}
+
+Tensor max_pool2d_kernel(const Tensor& input, const std::vector<int64_t>& kernel_size,
+                         const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+                         const std::vector<int64_t>& dilation, bool ceil_mode) {
+    PoolGeometry g;
+    if (!pool_geometry(input, kernel_size, stride, padding, dilation, ceil_mode, &g) ||
+        !max_pool2d_api().valid()) {
+        return cpu_fallback::Kernel<"max_pool2d", sig::max_pool2d>::call(
+            input, kernel_size, stride, padding, dilation, ceil_mode);
+    }
+    const int index = index_of(input.device());
+    const std::vector<int64_t> out_shape = {g.N, g.C, g.H_out, g.W_out};
+    Tensor out = empty_on(out_shape, input.dtype(), index);
+    Tensor idx = empty_on(out_shape, DType::Int32, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_ND);
+    const AclIntArrayRef kr = args.ints({g.kH, g.kW});
+    const AclIntArrayRef strr = args.ints({g.sH, g.sW});
+    const AclIntArrayRef padr = args.ints({g.pH, g.pW});
+    const AclIntArrayRef dilr = args.ints({g.dH, g.dW});
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_ND);
+    const AclTensorRef idxr = args.tensor_format(idx, ACL_FORMAT_ND);
+    max_pool2d_api().run(index, ir, kr, strr, padr, dilr, ceil_mode, outr, idxr);
+    return out;
+}
+
+Tensor max_pool2d_with_indices_backward_kernel(
+    const Tensor& grad_output, const Tensor& input, const std::vector<int64_t>& kernel_size,
+    const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation, bool ceil_mode,
+    const std::optional<Tensor>& indices);
+
+Tensor max_pool2d_backward_kernel(const Tensor& grad_output, const Tensor& input,
+                                  const std::vector<int64_t>& kernel_size,
+                                  const std::vector<int64_t>& stride,
+                                  const std::vector<int64_t>& padding,
+                                  const std::vector<int64_t>& dilation, bool ceil_mode) {
+    static const OpApi api("aclnnMaxPool2dWithIndicesBackward");
+    PoolGeometry g;
+    if (!pool_geometry(input, kernel_size, stride, padding, dilation, ceil_mode, &g) ||
+        !api.valid() || grad_output.dtype() != input.dtype() ||
+        grad_output.sizes().vec() != std::vector<int64_t>({g.N, g.C, g.H_out, g.W_out})) {
+        return cpu_fallback::Kernel<"max_pool2d_backward", sig::max_pool2d_backward>::call(
+            grad_output, input, kernel_size, stride, padding, dilation, ceil_mode);
+    }
+    // The fused backward has no indices to hand it, so they are recomputed
+    // from the same window the forward used.
+    const auto [values, indices] = max_pool2d_indices_kernel(input, kernel_size, stride, padding,
+                                                             dilation, ceil_mode);
+    (void)values;
+    return max_pool2d_with_indices_backward_kernel(
+        grad_output, input, kernel_size, stride, padding, dilation, ceil_mode,
+        std::make_optional(indices));
+}
+
+Tensor max_pool2d_with_indices_backward_kernel(
+    const Tensor& grad_output, const Tensor& input, const std::vector<int64_t>& kernel_size,
+    const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation, bool ceil_mode,
+    const std::optional<Tensor>& indices) {
+    static const OpApi api("aclnnMaxPool2dWithIndicesBackward");
+    PoolGeometry g;
+    const bool have_indices = indices.has_value() && indices->device().is_privateuse1();
+    if (!pool_geometry(input, kernel_size, stride, padding, dilation, ceil_mode, &g) ||
+        !api.valid() || !have_indices || grad_output.dtype() != input.dtype() ||
+        grad_output.sizes().vec() != std::vector<int64_t>({g.N, g.C, g.H_out, g.W_out}) ||
+        indices->sizes().vec() != grad_output.sizes().vec()) {
+        return cpu_fallback::Kernel<"max_pool2d_with_indices_backward",
+                                    sig::max_pool2d_with_indices_backward>::call(
+            grad_output, input, kernel_size, stride, padding, dilation, ceil_mode, indices);
+    }
+    const int index = index_of(input.device());
+    const Tensor dy = compute_operand(grad_output, input.dtype());
+    const Tensor x = compute_operand(input, input.dtype());
+    // The forward published int64 indices; the operator wants int32.
+    const Tensor idx = indices->dtype() == DType::Int32
+                           ? *indices
+                           : cast_on_device(*indices, DType::Int32);
+    Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor_format(dy, ACL_FORMAT_ND);
+    const AclTensorRef xr = args.tensor_format(x, ACL_FORMAT_ND);
+    const AclTensorRef idxr = args.tensor_format(idx, ACL_FORMAT_ND);
+    const AclIntArrayRef kr = args.ints({g.kH, g.kW});
+    const AclIntArrayRef strr = args.ints({g.sH, g.sW});
+    const AclIntArrayRef padr = args.ints({g.pH, g.pW});
+    const AclIntArrayRef dilr = args.ints({g.dH, g.dW});
+    const AclTensorRef dxr = args.tensor_format(dx, ACL_FORMAT_ND);
+    api.run(index, dyr, xr, idxr, kr, strr, padr, dilr, ceil_mode, dxr);
+    return dx;
+}
+
+// -- avg_pool2d -------------------------------------------------------------
+
+const OpApi& avg_pool2d_api() {
+    static const OpApi api("aclnnAvgPool2d");
+    return api;
+}
+
+Tensor avg_pool2d_kernel(const Tensor& input, const std::vector<int64_t>& kernel_size,
+                         const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+                         bool ceil_mode, bool count_include_pad,
+                         ::std::optional<int64_t> divisor_override) {
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) ||
+        input.dim() != 4 || has_negative_stride(input) ||
+        !avg_pool2d_api().valid()) {
+        return cpu_fallback::Kernel<"avg_pool2d", sig::avg_pool2d>::call(
+            input, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override);
+    }
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    const int64_t N = input.sizes()[0];
+    const int64_t C = input.sizes()[1];
+    const int64_t H_in = input.sizes()[2];
+    const int64_t W_in = input.sizes()[3];
+    const int64_t kH = kernel_size.empty() ? H_in : kernel_size[0];
+    const int64_t kW = kernel_size.size() > 1 ? kernel_size[1] : kH;
+    const int64_t sH = stride.empty() ? kH : stride[0];
+    const int64_t sW = stride.size() > 1 ? stride[1] : sH;
+    const int64_t pH = padding.empty() ? 0 : padding[0];
+    const int64_t pW = padding.size() > 1 ? padding[1] : pH;
+    int64_t H_out, W_out;
+    if (ceil_mode) {
+        H_out = static_cast<int64_t>(std::ceil(static_cast<double>(H_in + 2 * pH - (kH - 1)) / sH)) + 1;
+        W_out = static_cast<int64_t>(std::ceil(static_cast<double>(W_in + 2 * pW - (kW - 1)) / sW)) + 1;
+    } else {
+        H_out = (H_in + 2 * pH - (kH - 1) - 1) / sH + 1;
+        W_out = (W_in + 2 * pW - (kW - 1) - 1) / sW + 1;
+    }
+    if (H_out < 1) H_out = 1;
+    if (W_out < 1) W_out = 1;
+    const std::vector<int64_t> out_shape = {N, C, H_out, W_out};
+    Tensor out = empty_on(out_shape, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCHW);
+    const AclIntArrayRef kr = args.ints({kH, kW});
+    const AclIntArrayRef strr = args.ints({sH, sW});
+    const AclIntArrayRef padr = args.ints({pH, pW});
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
+    avg_pool2d_api().run(index, ir, kr, strr, padr, ceil_mode, count_include_pad,
+                         divisor_override.value_or(0), 0, outr);
+    return out;
+}
+
+Tensor avg_pool2d_backward_kernel(const Tensor& grad_output, const Tensor& input,
+                                  const std::vector<int64_t>& kernel_size,
+                                  const std::vector<int64_t>& stride,
+                                  const std::vector<int64_t>& padding, bool ceil_mode,
+                                  bool count_include_pad,
+                                  ::std::optional<int64_t> divisor_override) {
+    static const OpApi api("aclnnAvgPool2dBackward");
+    PoolGeometry g;
+    if (!pool_geometry(input, kernel_size, stride, padding, {}, ceil_mode, &g) || !api.valid() ||
+        grad_output.dtype() != input.dtype() ||
+        grad_output.sizes().vec() != std::vector<int64_t>({g.N, g.C, g.H_out, g.W_out})) {
+        return cpu_fallback::Kernel<"avg_pool2d_backward", sig::avg_pool2d_backward>::call(
+            grad_output, input, kernel_size, stride, padding, ceil_mode, count_include_pad,
+            divisor_override);
+    }
+    const int index = index_of(input.device());
+    const Tensor dy = compute_operand(grad_output, input.dtype());
+    const Tensor x = compute_operand(input, input.dtype());
+    Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor_format(dy, ACL_FORMAT_NCHW);
+    const AclTensorRef xr = args.tensor_format(x, ACL_FORMAT_NCHW);
+    const AclIntArrayRef kr = args.ints({g.kH, g.kW});
+    const AclIntArrayRef strr = args.ints({g.sH, g.sW});
+    const AclIntArrayRef padr = args.ints({g.pH, g.pW});
+    const AclTensorRef dxr = args.tensor_format(dx, ACL_FORMAT_NCHW);
+    api.run(index, dyr, xr, kr, strr, padr, ceil_mode, count_include_pad,
+            divisor_override.value_or(0), 0, dxr);
+    return dx;
+}
+
+// -- adaptive pooling -------------------------------------------------------
+
+// ``output_size`` names the spatial size of the result; a zero stands for the
+// corresponding input size.
+std::vector<int64_t> adaptive_output_size(const Tensor& input,
+                                          const std::vector<int64_t>& output_size) {
+    std::vector<int64_t> out = output_size;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (out[i] == 0) out[i] = input.sizes()[2 + static_cast<int64_t>(i)];
+    }
+    return out;
+}
+
+Tensor adaptive_avg_pool2d_kernel(const Tensor& input,
+                                  const std::vector<int64_t>& output_size) {
+    static const OpApi api("aclnnAdaptiveAvgPool2d");
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 4 ||
+        has_negative_stride(input) || output_size.size() != 2 || !api.valid()) {
+        return cpu_fallback::Kernel<"adaptive_avg_pool2d", sig::adaptive_avg_pool2d>::call(
+            input, output_size);
+    }
+    const int index = index_of(input.device());
+    const std::vector<int64_t> sizes = adaptive_output_size(input, output_size);
+    Tensor out = empty_on({input.sizes()[0], input.sizes()[1], sizes[0], sizes[1]},
+                          input.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCHW);
+    const AclIntArrayRef sr = args.ints(sizes);
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
+    api.run(index, ir, sr, outr);
+    return out;
+}
+
+Tensor adaptive_avg_pool2d_backward_kernel(const Tensor& grad_output, const Tensor& input) {
+    static const OpApi api("aclnnAdaptiveAvgPool2dBackward");
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 4 ||
+        has_negative_stride(input) || has_negative_stride(grad_output) ||
+        grad_output.dtype() != input.dtype() || !api.valid()) {
+        return cpu_fallback::Kernel<"adaptive_avg_pool2d_backward",
+                                    sig::adaptive_avg_pool2d_backward>::call(grad_output, input);
+    }
+    const int index = index_of(input.device());
+    const Tensor dy = compute_operand(grad_output, input.dtype());
+    const Tensor x = compute_operand(input, input.dtype());
+    Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor_format(dy, ACL_FORMAT_NCHW);
+    const AclTensorRef xr = args.tensor_format(x, ACL_FORMAT_NCHW);
+    const AclTensorRef dxr = args.tensor_format(dx, ACL_FORMAT_NCHW);
+    api.run(index, dyr, xr, dxr);
+    return dx;
+}
+
+Tensor adaptive_max_pool2d_kernel(const Tensor& input, const std::vector<int64_t>& output_size) {
+    static const OpApi api("aclnnAdaptiveMaxPool2d");
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 4 ||
+        has_negative_stride(input) || output_size.size() != 2 || !api.valid()) {
+        return cpu_fallback::Kernel<"adaptive_max_pool2d", sig::adaptive_max_pool2d>::call(
+            input, output_size);
+    }
+    const int index = index_of(input.device());
+    const std::vector<int64_t> sizes = adaptive_output_size(input, output_size);
+    const std::vector<int64_t> shape = {input.sizes()[0], input.sizes()[1], sizes[0], sizes[1]};
+    Tensor out = empty_on(shape, input.dtype(), index);
+    Tensor idx = empty_on(shape, DType::Int32, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCHW);
+    const AclIntArrayRef sr = args.ints(sizes);
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
+    const AclTensorRef idxr = args.tensor_format(idx, ACL_FORMAT_NCHW);
+    api.run(index, ir, sr, outr, idxr);
+    return out;
+}
+
+// -- upsampling -------------------------------------------------------------
+
+// The two size components an upsampling operator reads.
+std::vector<int64_t> upsample_output_size(const Tensor& self,
+                                          const std::vector<int64_t>& output_size) {
+    if (output_size.size() == 2) return output_size;
+    return {self.sizes()[2], self.sizes()[3]};
+}
+
+Tensor upsample_nearest2d_kernel(const Tensor& self, const std::vector<int64_t>& output_size,
+                                 std::optional<double> scales_h, std::optional<double> scales_w) {
+    static const OpApi v2_api("aclnnUpsampleNearest2dV2");
+    static const OpApi api("aclnnUpsampleNearest2d");
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) || self.dim() != 4 ||
+        has_negative_stride(self) || output_size.size() != 2) {
+        return cpu_fallback::Kernel<"upsample_nearest2d", sig::upsample_nearest2d>::call(
+            self, output_size, scales_h, scales_w);
+    }
+    const int index = index_of(self.device());
+    const std::vector<int64_t> sizes = upsample_output_size(self, output_size);
+    Tensor out = empty_on({self.sizes()[0], self.sizes()[1], sizes[0], sizes[1]}, self.dtype(),
+                          index);
+    if (out.numel() == 0) return out;
+    if (v2_api.valid()) {
+        AclArgs args;
+        const AclTensorRef ir = args.tensor_format(self, ACL_FORMAT_NCHW);
+        const AclIntArrayRef sr = args.ints(sizes);
+        const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
+        v2_api.run(index, ir, sr, scales_h.value_or(0.0), scales_w.value_or(0.0), outr);
+        return out;
+    }
+    if (!api.valid()) {
+        return cpu_fallback::Kernel<"upsample_nearest2d", sig::upsample_nearest2d>::call(
+            self, output_size, scales_h, scales_w);
+    }
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(self, ACL_FORMAT_NCHW);
+    const AclIntArrayRef sr = args.ints(sizes);
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
+    api.run(index, ir, sr, outr);
+    return out;
+}
+
+Tensor upsample_nearest2d_backward_kernel(const Tensor& grad_output,
+                                          const std::vector<int64_t>& output_size,
+                                          const std::vector<int64_t>& input_size,
+                                          std::optional<double> scales_h,
+                                          std::optional<double> scales_w) {
+    static const OpApi api("aclnnUpsampleNearest2dBackward");
+    if (!grad_output.device().is_privateuse1() || !is_native_float(grad_output.dtype()) ||
+        grad_output.dim() != 4 || has_negative_stride(grad_output) || input_size.size() != 4 ||
+        output_size.size() != 2 || !api.valid()) {
+        return cpu_fallback::Kernel<"upsample_nearest2d_backward",
+                                    sig::upsample_nearest2d_backward>::call(
+            grad_output, output_size, input_size, scales_h, scales_w);
+    }
+    const int index = index_of(grad_output.device());
+    const Tensor dy = compute_operand(grad_output, grad_output.dtype());
+    Tensor dx = empty_on(input_size, grad_output.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor_format(dy, ACL_FORMAT_NCHW);
+    const AclIntArrayRef osr = args.ints(output_size);
+    const AclIntArrayRef isr = args.ints(input_size);
+    const AclTensorRef dxr = args.tensor_format(dx, ACL_FORMAT_NCHW);
+    api.run(index, dyr, osr, isr, scales_h.value_or(0.0), scales_w.value_or(0.0), dxr);
+    return dx;
+}
+
+Tensor upsample_bilinear2d_kernel(const Tensor& self, const std::vector<int64_t>& output_size,
+                                  bool align_corners, std::optional<double> scales_h,
+                                  std::optional<double> scales_w) {
+    static const OpApi api("aclnnUpsampleBilinear2d");
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) || self.dim() != 4 ||
+        has_negative_stride(self) || output_size.size() != 2 || !api.valid()) {
+        return cpu_fallback::Kernel<"upsample_bilinear2d", sig::upsample_bilinear2d>::call(
+            self, output_size, align_corners, scales_h, scales_w);
+    }
+    const int index = index_of(self.device());
+    const std::vector<int64_t> sizes = upsample_output_size(self, output_size);
+    Tensor out = empty_on({self.sizes()[0], self.sizes()[1], sizes[0], sizes[1]}, self.dtype(),
+                          index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(self, ACL_FORMAT_NCHW);
+    const AclIntArrayRef sr = args.ints(sizes);
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
+    api.run(index, ir, sr, align_corners, scales_h.value_or(0.0), scales_w.value_or(0.0), outr);
+    return out;
+}
+
+Tensor upsample_bilinear2d_backward_kernel(const Tensor& grad_output,
+                                           const std::vector<int64_t>& output_size,
+                                           const std::vector<int64_t>& input_size,
+                                           bool align_corners, std::optional<double> scales_h,
+                                           std::optional<double> scales_w) {
+    static const OpApi api("aclnnUpsampleBilinear2dBackward");
+    if (!grad_output.device().is_privateuse1() || !is_native_float(grad_output.dtype()) ||
+        grad_output.dim() != 4 || has_negative_stride(grad_output) || input_size.size() != 4 ||
+        output_size.size() != 2 || !api.valid()) {
+        return cpu_fallback::Kernel<"upsample_bilinear2d_backward",
+                                    sig::upsample_bilinear2d_backward>::call(
+            grad_output, output_size, input_size, align_corners, scales_h, scales_w);
+    }
+    const int index = index_of(grad_output.device());
+    const Tensor dy = compute_operand(grad_output, grad_output.dtype());
+    Tensor dx = empty_on(input_size, grad_output.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor_format(dy, ACL_FORMAT_NCHW);
+    const AclIntArrayRef osr = args.ints(output_size);
+    const AclIntArrayRef isr = args.ints(input_size);
+    const AclTensorRef dxr = args.tensor_format(dx, ACL_FORMAT_NCHW);
+    api.run(index, dyr, osr, isr, align_corners, scales_h.value_or(0.0), scales_w.value_or(0.0),
+            dxr);
+    return dx;
+}
+
+// -- embedding ---------------------------------------------------------------
+
+const OpApi& embedding_api() {
+    static const OpApi api("aclnnEmbedding");
+    return api;
+}
+
+Tensor embedding_kernel(const Tensor& weight, const Tensor& indices, int64_t padding_idx,
+                        bool scale_grad_by_freq, bool sparse) {
+    if (!weight.device().is_privateuse1() || !indices.device().is_privateuse1() ||
+        !is_native_float(weight.dtype()) || indices.dim() > 2 ||
+        has_negative_stride(weight) || has_negative_stride(indices) ||
+        !embedding_api().valid()) {
+        return cpu_fallback::Kernel<"embedding", sig::embedding>::call(
+            weight, indices, padding_idx, scale_grad_by_freq, sparse);
+    }
+    const int index = index_of(weight.device());
+    const DType dtype = weight.dtype();
+    std::vector<int64_t> out_shape = indices.sizes().vec();
+    for (int64_t i = 1; i < weight.dim(); ++i) out_shape.push_back(weight.sizes()[i]);
+    Tensor out = empty_on(out_shape, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef wr = args.tensor(weight);
+    const AclTensorRef ir = args.tensor(indices);
+    const AclTensorRef outr = args.tensor(out);
+    embedding_api().run(index, wr, ir, outr);
+    return out;
+}
+
+// -- exact nearest upsampling -----------------------------------------------
+
+Tensor upsample_nearest_exact2d_kernel(const Tensor& self,
+                                       const std::vector<int64_t>& output_size,
+                                       std::optional<double> scales_h,
+                                       std::optional<double> scales_w) {
+    static const OpApi api("aclnnUpsampleNearestExact2d");
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) || self.dim() != 4 ||
+        has_negative_stride(self) || output_size.size() != 2 || !api.valid()) {
+        return cpu_fallback::Kernel<"_upsample_nearest_exact2d",
+                                    sig::_upsample_nearest_exact2d>::call(
+            self, output_size, scales_h, scales_w);
+    }
+    const int index = index_of(self.device());
+    const std::vector<int64_t> sizes = upsample_output_size(self, output_size);
+    Tensor out = empty_on({self.sizes()[0], self.sizes()[1], sizes[0], sizes[1]}, self.dtype(),
+                          index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(self, ACL_FORMAT_NCHW);
+    const AclIntArrayRef sr = args.ints(sizes);
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
+    api.run(index, ir, sr, scales_h.value_or(0.0), scales_w.value_or(0.0), outr);
+    return out;
+}
+
+Tensor upsample_nearest_exact2d_backward_kernel(const Tensor& grad_output,
+                                                const std::vector<int64_t>& output_size,
+                                                const std::vector<int64_t>& input_size,
+                                                std::optional<double> scales_h,
+                                                std::optional<double> scales_w) {
+    static const OpApi api("aclnnUpsampleNearestExact2dBackward");
+    if (!grad_output.device().is_privateuse1() || !is_native_float(grad_output.dtype()) ||
+        grad_output.dim() != 4 || has_negative_stride(grad_output) || input_size.size() != 4 ||
+        output_size.size() != 2 || !api.valid()) {
+        return cpu_fallback::Kernel<"_upsample_nearest_exact2d_backward",
+                                    sig::_upsample_nearest_exact2d_backward>::call(
+            grad_output, output_size, input_size, scales_h, scales_w);
+    }
+    const int index = index_of(grad_output.device());
+    const Tensor dy = compute_operand(grad_output, grad_output.dtype());
+    Tensor dx = empty_on(input_size, grad_output.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor_format(dy, ACL_FORMAT_NCHW);
+    const AclIntArrayRef osr = args.ints(output_size);
+    const AclIntArrayRef isr = args.ints(input_size);
+    const AclTensorRef dxr = args.tensor_format(dx, ACL_FORMAT_NCHW);
+    api.run(index, dyr, osr, isr, scales_h.value_or(0.0), scales_w.value_or(0.0), dxr);
+    return dx;
+}
+
+} // namespace
+
+TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
+    m.impl("conv2d", static_cast<sig::conv2d*>(&conv2d_kernel));
+    m.impl("max_pool2d", static_cast<sig::max_pool2d*>(&max_pool2d_kernel));
+    m.impl("max_pool2d_with_indices",
+           static_cast<sig::max_pool2d_with_indices*>(&max_pool2d_indices_kernel));
+    m.impl("max_pool2d_backward", static_cast<sig::max_pool2d_backward*>(&max_pool2d_backward_kernel));
+    m.impl("max_pool2d_with_indices_backward",
+           static_cast<sig::max_pool2d_with_indices_backward*>(
+               &max_pool2d_with_indices_backward_kernel));
+    m.impl("avg_pool2d", static_cast<sig::avg_pool2d*>(&avg_pool2d_kernel));
+    m.impl("avg_pool2d_backward",
+           static_cast<sig::avg_pool2d_backward*>(&avg_pool2d_backward_kernel));
+    m.impl("adaptive_avg_pool2d",
+           static_cast<sig::adaptive_avg_pool2d*>(&adaptive_avg_pool2d_kernel));
+    m.impl("adaptive_avg_pool2d_backward",
+           static_cast<sig::adaptive_avg_pool2d_backward*>(&adaptive_avg_pool2d_backward_kernel));
+    m.impl("adaptive_max_pool2d",
+           static_cast<sig::adaptive_max_pool2d*>(&adaptive_max_pool2d_kernel));
+    m.impl("upsample_nearest2d",
+           static_cast<sig::upsample_nearest2d*>(&upsample_nearest2d_kernel));
+    m.impl("upsample_nearest2d_backward",
+           static_cast<sig::upsample_nearest2d_backward*>(&upsample_nearest2d_backward_kernel));
+    m.impl("upsample_bilinear2d",
+           static_cast<sig::upsample_bilinear2d*>(&upsample_bilinear2d_kernel));
+    m.impl("upsample_bilinear2d_backward",
+           static_cast<sig::upsample_bilinear2d_backward*>(&upsample_bilinear2d_backward_kernel));
+    m.impl("_upsample_nearest_exact2d",
+           static_cast<sig::_upsample_nearest_exact2d*>(&upsample_nearest_exact2d_kernel));
+    m.impl("_upsample_nearest_exact2d_backward",
+           static_cast<sig::_upsample_nearest_exact2d_backward*>(
+               &upsample_nearest_exact2d_backward_kernel));
+    m.impl("embedding", static_cast<sig::embedding*>(&embedding_kernel));
+}
+
+} // namespace npu
+} // namespace tensorplay

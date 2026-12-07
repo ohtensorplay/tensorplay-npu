@@ -72,6 +72,31 @@ TP_NPU_UNARY(relu, "aclnnRelu", relu)
 TP_NPU_UNARY(sigmoid, "aclnnSigmoid", sigmoid)
 TP_NPU_UNARY(tanh, "aclnnTanh", tanh)
 TP_NPU_UNARY(silu, "aclnnSilu", silu)
+// Trigonometric and hyperbolic extensions.
+TP_NPU_UNARY(sin, "aclnnSin", sin)
+TP_NPU_UNARY(cos, "aclnnCos", cos)
+TP_NPU_UNARY(tan, "aclnnTan", tan)
+TP_NPU_UNARY(asin, "aclnnAsin", asin)
+TP_NPU_UNARY(acos, "aclnnAcos", acos)
+TP_NPU_UNARY(atan, "aclnnAtan", atan)
+TP_NPU_UNARY(sinh, "aclnnSinh", sinh)
+TP_NPU_UNARY(cosh, "aclnnCosh", cosh)
+TP_NPU_UNARY(asinh, "aclnnAsinh", asinh)
+TP_NPU_UNARY(acosh, "aclnnAcosh", acosh)
+TP_NPU_UNARY(atanh, "aclnnAtanh", atanh)
+// Rounding and remaining math.
+TP_NPU_UNARY(ceil, "aclnnCeil", ceil)
+TP_NPU_UNARY(floor, "aclnnFloor", floor)
+TP_NPU_UNARY(round, "aclnnRound", round)
+TP_NPU_UNARY(trunc, "aclnnTrunc", trunc)
+TP_NPU_UNARY(log1p, "aclnnLog1p", log1p)
+TP_NPU_UNARY(log2, "aclnnLog2", log2)
+TP_NPU_UNARY(log10, "aclnnLog10", log10)
+TP_NPU_UNARY(expm1, "aclnnExpm1", expm1)
+TP_NPU_UNARY(sign, "aclnnSign", sign)
+TP_NPU_UNARY(erf, "aclnnErf", erf)
+TP_NPU_UNARY(erfc, "aclnnErfc", erfc)
+TP_NPU_UNARY(sinc, "aclnnSinc", sinc)
 #undef TP_NPU_UNARY
 
 Tensor& relu__kernel(Tensor& self) {
@@ -198,6 +223,31 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
     m.impl("tanh", static_cast<sig::tanh*>(&tanh_kernel));
     m.impl("silu", static_cast<sig::silu*>(&silu_kernel));
     m.impl("gelu", static_cast<sig::gelu*>(&gelu_kernel));
+    // Trigonometric and hyperbolic.
+    m.impl("sin", static_cast<sig::sin*>(&sin_kernel));
+    m.impl("cos", static_cast<sig::cos*>(&cos_kernel));
+    m.impl("tan", static_cast<sig::tan*>(&tan_kernel));
+    m.impl("asin", static_cast<sig::asin*>(&asin_kernel));
+    m.impl("acos", static_cast<sig::acos*>(&acos_kernel));
+    m.impl("atan", static_cast<sig::atan*>(&atan_kernel));
+    m.impl("sinh", static_cast<sig::sinh*>(&sinh_kernel));
+    m.impl("cosh", static_cast<sig::cosh*>(&cosh_kernel));
+    m.impl("asinh", static_cast<sig::asinh*>(&asinh_kernel));
+    m.impl("acosh", static_cast<sig::acosh*>(&acosh_kernel));
+    m.impl("atanh", static_cast<sig::atanh*>(&atanh_kernel));
+    // Rounding and remaining math.
+    m.impl("ceil", static_cast<sig::ceil*>(&ceil_kernel));
+    m.impl("floor", static_cast<sig::floor*>(&floor_kernel));
+    m.impl("round", static_cast<sig::round*>(&round_kernel));
+    m.impl("trunc", static_cast<sig::trunc*>(&trunc_kernel));
+    m.impl("log1p", static_cast<sig::log1p*>(&log1p_kernel));
+    m.impl("log2", static_cast<sig::log2*>(&log2_kernel));
+    m.impl("log10", static_cast<sig::log10*>(&log10_kernel));
+    m.impl("expm1", static_cast<sig::expm1*>(&expm1_kernel));
+    m.impl("sign", static_cast<sig::sign*>(&sign_kernel));
+    m.impl("erf", static_cast<sig::erf*>(&erf_kernel));
+    m.impl("erfc", static_cast<sig::erfc*>(&erfc_kernel));
+    m.impl("sinc", static_cast<sig::sinc*>(&sinc_kernel));
     m.impl("threshold_backward", static_cast<sig::threshold_backward*>(&threshold_backward_kernel));
     m.impl("sigmoid_backward", static_cast<sig::sigmoid_backward*>(&sigmoid_backward_kernel));
     m.impl("tanh_backward", static_cast<sig::tanh_backward*>(&tanh_backward_kernel));

@@ -1,0 +1,504 @@
+// Shape, layout and view operators: expand/broadcast_to, diagonal, diag,
+// diag_embed, trace, tril/triu, roll, repeat, constant padding and im2col.
+//
+// The view operators (expand, diagonal) only rearrange sizes and strides on
+// host metadata and run no device work, exactly as their host counterparts
+// do; the materialising ones launch an Ascend operator.
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <optional>
+#include <vector>
+
+#include "AscendOpApi.h"
+#include "AscendTensor.h"
+#include "CpuFallback.h"
+#include "Dispatcher.h"
+#include "tensorplay/ops/KernelSignatures.h"
+
+namespace tensorplay {
+namespace npu {
+
+namespace {
+
+namespace sig = kernel_signatures;
+
+bool on_device(const Tensor& t) { return t.device().is_privateuse1(); }
+
+Tensor dense(const Tensor& t) { return t.is_contiguous() ? t : contiguous_on_device(t); }
+
+std::string fmt_dims(const std::vector<int64_t>& dims) {
+    std::string text = "[";
+    for (size_t i = 0; i < dims.size(); ++i) {
+        if (i) text += ", ";
+        text += std::to_string(dims[i]);
+    }
+    text += "]";
+    return text;
+}
+
+int64_t wrap_dim(int64_t dim, int64_t ndim) {
+    const int64_t min = -ndim;
+    const int64_t max = ndim - 1;
+    TP_CHECK(dim >= min && dim <= max, "Dimension out of range (expected to be in range of [", min,
+             ", ", max, "], but got ", dim, ")");
+    return dim < 0 ? dim + ndim : dim;
+}
+
+// -- expand / broadcast_to --------------------------------------------------
+
+// The expand geometry the host implementation computes: align the source to
+// the right, stretch singleton (and newly added) dimensions with a zero
+// stride, and reject sizes the source cannot reach.  A ``-1`` keeps an
+// existing extent.  The result is a view over the same storage.
+Tensor expand_impl(const Tensor& self, const std::vector<int64_t>& size) {
+    const int64_t ndim = self.dim();
+    const int64_t new_ndim = static_cast<int64_t>(size.size());
+    TP_CHECK(new_ndim >= ndim,
+             "expand(", fmt_dims(static_cast<std::vector<int64_t>>(self.shape())),
+             ", size=", fmt_dims(size), "): the number of sizes provided (", new_ndim,
+             ") must be greater or equal to the number of dimensions in the tensor (", ndim, ")");
+
+    std::vector<int64_t> new_sizes(size);
+    std::vector<int64_t> new_strides(static_cast<size_t>(new_ndim), 0);
+    if (ndim == 0) return self.as_strided(new_sizes, new_strides);
+
+    for (int64_t i = new_ndim - 1; i >= 0; --i) {
+        const int64_t offset = new_ndim - 1 - i;
+        const int64_t dim = ndim - 1 - offset;
+        int64_t sz = dim >= 0 ? self.size(dim) : 1;
+        int64_t stride = dim >= 0 ? self.stride(dim) : new_sizes[i + 1] * new_strides[i + 1];
+        int64_t target = new_sizes[i];
+        if (target == -1) {
+            TP_CHECK(dim >= 0, "The expanded size of the tensor (-1) isn't allowed in a leading, "
+                               "non-existing dimension ", i);
+            target = sz;
+        }
+        if (sz != target) {
+            TP_CHECK(sz == 1,
+                     "The expanded size of the tensor (", target,
+                     ") must match the existing size (", sz, ") at non-singleton dimension ", i,
+                     ".  Target sizes: ", fmt_dims(size),
+                     ".  Tensor sizes: ", fmt_dims(static_cast<std::vector<int64_t>>(self.shape())));
+            sz = target;
+            stride = 0;
+        }
+        new_sizes[i] = sz;
+        new_strides[i] = stride;
+    }
+    return self.as_strided(new_sizes, new_strides);
+}
+
+Tensor expand_kernel(const Tensor& self, const std::vector<int64_t>& size, bool implicit) {
+    (void)implicit;
+    return expand_impl(self, size);
+}
+
+Tensor broadcast_to_kernel(const Tensor& self, const std::vector<int64_t>& size) {
+    return expand_impl(self, size);
+}
+
+// -- diagonal ---------------------------------------------------------------
+
+// Sizes, strides and storage offset of the diagonal view, following the host
+// implementation.  The last dimension of the result walks the original two
+// diagonal axes together.
+void diagonal_view(const Tensor& self, int64_t offset, int64_t dim1, int64_t dim2,
+                   std::vector<int64_t>* sizes, std::vector<int64_t>* strides,
+                   int64_t* view_offset) {
+    const int64_t ndim = self.dim();
+    const int64_t dim1_raw = dim1, dim2_raw = dim2;
+    dim1 = wrap_dim(dim1, ndim);
+    dim2 = wrap_dim(dim2, ndim);
+    TP_CHECK(dim1 != dim2, "diagonal dimensions cannot be identical ", dim1_raw, ", ", dim2_raw);
+    const int64_t size1 = self.size(dim1);
+    const int64_t size2 = self.size(dim2);
+    const int64_t stride1 = self.stride(dim1);
+    const int64_t stride2 = self.stride(dim2);
+
+    sizes->clear();
+    strides->clear();
+    sizes->reserve(static_cast<size_t>(ndim - 1));
+    strides->reserve(static_cast<size_t>(ndim - 1));
+    for (int64_t i = 0; i < ndim; ++i) {
+        if (i != dim1 && i != dim2) {
+            sizes->push_back(self.size(i));
+            strides->push_back(self.stride(i));
+        }
+    }
+
+    int64_t diag_size;
+    int64_t new_offset = static_cast<int64_t>(self.impl()->storage_offset());
+    if (offset >= 0) {
+        diag_size = offset < size2 ? std::min(size1, size2 - offset) : 0;
+        if (diag_size != 0) new_offset += offset * stride2;
+    } else if (offset == std::numeric_limits<int64_t>::min()) {
+        diag_size = 0;
+    } else {
+        const int64_t offset_abs = -offset;
+        diag_size = offset_abs < size1 ? std::min(size1 - offset_abs, size2) : 0;
+        if (diag_size != 0) new_offset += offset_abs * stride1;
+    }
+    sizes->push_back(diag_size);
+    strides->push_back(stride1 + stride2);
+    *view_offset = new_offset;
+}
+
+Tensor diagonal_kernel(const Tensor& self, int64_t offset, int64_t dim1, int64_t dim2) {
+    std::vector<int64_t> sizes, strides;
+    int64_t view_offset = 0;
+    diagonal_view(self, offset, dim1, dim2, &sizes, &strides, &view_offset);
+    return self.as_strided(sizes, strides, view_offset);
+}
+
+// -- tril / triu ------------------------------------------------------------
+
+Tensor tril_kernel(const Tensor& self, int64_t diagonal) {
+    static const OpApi api("aclnnTril");
+    if (!on_device(self) || self.dim() < 2 || !api.valid()) {
+        return cpu_fallback::Kernel<"tril", sig::tril>::call(self, diagonal);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, diagonal, outr);
+    return out;
+}
+
+Tensor triu_kernel(const Tensor& self, int64_t diagonal) {
+    static const OpApi api("aclnnTriu");
+    if (!on_device(self) || self.dim() < 2 || !api.valid()) {
+        return cpu_fallback::Kernel<"triu", sig::triu>::call(self, diagonal);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, diagonal, outr);
+    return out;
+}
+
+// -- roll -------------------------------------------------------------------
+
+// A roll by a whole extent leaves the dimension in place; the remainder is
+// what the operator rotates.  Axes named twice cannot be folded into the one
+// rotation the operator understands, so that case keeps the host kernel.
+Tensor roll_kernel(const Tensor& self, const std::vector<int64_t>& shifts,
+                   const std::vector<int64_t>& dims) {
+    static const OpApi api("aclnnRoll");
+    if (!on_device(self) || !api.valid() || (!dims.empty() && dims.size() != shifts.size()) ||
+        self.dim() == 0) {
+        return cpu_fallback::Kernel<"roll", sig::roll>::call(self, shifts, dims);
+    }
+    const int64_t nd = self.dim();
+    std::vector<int64_t> axes;
+    axes.reserve(dims.size());
+    for (int64_t d : dims) {
+        const int64_t axis = wrap_dim(d, nd);
+        if (std::find(axes.begin(), axes.end(), axis) != axes.end()) {
+            return cpu_fallback::Kernel<"roll", sig::roll>::call(self, shifts, dims);
+        }
+        axes.push_back(axis);
+    }
+    std::vector<int64_t> amounts;
+    amounts.reserve(shifts.size());
+    for (size_t i = 0; i < shifts.size(); ++i) {
+        const int64_t extent = dims.empty() ? self.numel() : self.size(axes[i]);
+        int64_t amount = extent == 0 ? 0 : shifts[i] % extent;
+        if (amount < 0) amount += extent;
+        amounts.push_back(amount);
+    }
+
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    // A roll over the whole tensor is a roll of the flattened view.
+    const bool flatten = dims.empty();
+    std::vector<int64_t> out_shape = x.sizes().vec();
+    Tensor base = x;
+    if (flatten) {
+        base = x.view({x.numel()});
+        out_shape = self.sizes().vec();
+    }
+    Tensor flat = flatten ? base : x;
+    Tensor out = empty_on(flat.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return empty_on(out_shape, self.dtype(), index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(flat);
+    const AclIntArrayRef sr = args.ints(amounts);
+    const AclIntArrayRef dr = args.ints(flatten ? std::vector<int64_t>{0} : axes);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, sr, dr, outr);
+    return flatten ? out.view(out_shape) : out;
+}
+
+// -- repeat -----------------------------------------------------------------
+
+Tensor repeat_kernel(const Tensor& self, const std::vector<int64_t>& repeats) {
+    static const OpApi api("aclnnRepeat");
+    const int64_t nd = self.dim();
+    if (!on_device(self) || !api.valid() || static_cast<int64_t>(repeats.size()) < nd) {
+        return cpu_fallback::Kernel<"repeat", sig::repeat>::call(self, repeats);
+    }
+    const int64_t out_rank = static_cast<int64_t>(repeats.size());
+    const int64_t lead = out_rank - nd;
+    std::vector<int64_t> out_shape(static_cast<size_t>(out_rank), 0);
+    for (int64_t i = 0; i < out_rank; ++i) {
+        const int64_t extent = i < lead ? 1 : self.size(i - lead);
+        if (repeats[static_cast<size_t>(i)] < 0) {
+            return cpu_fallback::Kernel<"repeat", sig::repeat>::call(self, repeats);
+        }
+        out_shape[static_cast<size_t>(i)] = extent * repeats[static_cast<size_t>(i)];
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(out_shape, self.dtype(), index);
+    if (out.numel() == 0) return out;
+    const Tensor x = dense(self);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclIntArrayRef rr = args.ints(repeats);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, rr, outr);
+    return out;
+}
+
+// -- constant_pad_nd --------------------------------------------------------
+
+Tensor constant_pad_nd_kernel(const Tensor& self, const std::vector<int64_t>& pad,
+                              const Scalar& value) {
+    static const OpApi api("aclnnConstantPadNd");
+    if (!on_device(self) || !api.valid() || pad.size() % 2 != 0 ||
+        static_cast<int64_t>(pad.size()) / 2 > self.dim()) {
+        return cpu_fallback::Kernel<"constant_pad_nd", sig::constant_pad_nd>::call(self, pad,
+                                                                                    value);
+    }
+    std::vector<int64_t> out_shape = self.sizes().vec();
+    for (size_t i = 0; i < pad.size() / 2; ++i) {
+        const int64_t dim = self.dim() - 1 - static_cast<int64_t>(i);
+        out_shape[static_cast<size_t>(dim)] += pad[2 * i] + pad[2 * i + 1];
+        if (out_shape[static_cast<size_t>(dim)] < 0) {
+            return cpu_fallback::Kernel<"constant_pad_nd", sig::constant_pad_nd>::call(self, pad,
+                                                                                        value);
+        }
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(out_shape, self.dtype(), index);
+    if (out.numel() == 0) return out;
+    const Tensor x = dense(self);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclIntArrayRef pr = args.ints(pad);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, pr, args.scalar(value, self.dtype()), outr);
+    return out;
+}
+
+// -- im2col -----------------------------------------------------------------
+
+Tensor im2col_kernel(const Tensor& self, const std::vector<int64_t>& kernel_size,
+                     const std::vector<int64_t>& dilation, const std::vector<int64_t>& padding,
+                     const std::vector<int64_t>& stride) {
+    static const OpApi api("aclnnIm2col");
+    if (!on_device(self) || !api.valid() || self.dim() != 4 || kernel_size.size() != 2 ||
+        self.numel() == 0) {
+        return cpu_fallback::Kernel<"im2col", sig::im2col>::call(self, kernel_size, dilation,
+                                                                 padding, stride);
+    }
+    const int64_t N = self.size(0);
+    const int64_t C = self.size(1);
+    const int64_t H = self.size(2);
+    const int64_t W = self.size(3);
+    const int64_t kH = kernel_size[0], kW = kernel_size[1];
+    const int64_t dH = dilation.empty() ? 1 : dilation[0];
+    const int64_t dW = dilation.size() > 1 ? dilation[1] : dH;
+    const int64_t pH = padding.empty() ? 0 : padding[0];
+    const int64_t pW = padding.size() > 1 ? padding[1] : pH;
+    const int64_t sH = stride.empty() ? 1 : stride[0];
+    const int64_t sW = stride.size() > 1 ? stride[1] : sH;
+    const int64_t H_out = (H + 2 * pH - dH * (kH - 1) - 1) / sH + 1;
+    const int64_t W_out = (W + 2 * pW - dW * (kW - 1) - 1) / sW + 1;
+    if (H_out <= 0 || W_out <= 0) {
+        return cpu_fallback::Kernel<"im2col", sig::im2col>::call(self, kernel_size, dilation,
+                                                                 padding, stride);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on({N, C * kH * kW, H_out * W_out}, self.dtype(), index);
+    const Tensor x = dense(self);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor_format(x, ACL_FORMAT_NCHW);
+    const AclIntArrayRef kr = args.ints({kH, kW});
+    const AclIntArrayRef dr = args.ints({dH, dW});
+    const AclIntArrayRef pr = args.ints({pH, pW});
+    const AclIntArrayRef sr = args.ints({sH, sW});
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, kr, dr, pr, sr, outr);
+    return out;
+}
+
+// -- diag / trace -----------------------------------------------------------
+
+Tensor diag_kernel(const Tensor& self, int64_t diagonal) {
+    static const OpApi api("aclnnDiag");
+    if (!on_device(self) || !api.valid() || self.dim() < 1 || self.dim() > 2) {
+        return cpu_fallback::Kernel<"diag", sig::diag>::call(self, diagonal);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    std::vector<int64_t> out_shape;
+    if (self.dim() == 1) {
+        const int64_t side = self.size(0) + std::abs(diagonal);
+        out_shape = {side, side};
+    } else {
+        const int64_t rows = self.size(0);
+        const int64_t cols = self.size(1);
+        int64_t length = 0;
+        if (diagonal >= 0 && diagonal < cols) {
+            length = std::min(rows, cols - diagonal);
+        } else if (diagonal < 0 && diagonal > -rows) {
+            length = std::min(rows + diagonal, cols);
+        }
+        out_shape = {length};
+    }
+    Tensor out = empty_on(out_shape, self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, diagonal, outr);
+    return out;
+}
+
+Tensor trace_kernel(const Tensor& self) {
+    static const OpApi api("aclnnTrace");
+    if (!on_device(self) || !api.valid() || self.dim() != 2 || self.size(0) != self.size(1)) {
+        return cpu_fallback::Kernel<"trace", sig::trace>::call(self);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    Tensor out = empty_on({}, self.dtype(), index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor_0d(out);
+    api.run(index, xr, outr);
+    return out;
+}
+
+// -- diagonal backward ------------------------------------------------------
+
+Tensor diagonal_backward_kernel(const Tensor& grad, const std::vector<int64_t>& input_sizes,
+                                int64_t offset, int64_t dim1, int64_t dim2) {
+    static const OpApi zero_api("aclnnInplaceZero");
+    if (!on_device(grad) || !zero_api.valid()) {
+        return cpu_fallback::Kernel<"diagonal_backward", sig::diagonal_backward>::call(
+            grad, input_sizes, offset, dim1, dim2);
+    }
+    const int index = index_of(grad.device());
+    Tensor out = empty_on(input_sizes, grad.dtype(), index);
+    {
+        AclArgs args;
+        zero_api.run(index, args.tensor(out));
+    }
+    std::vector<int64_t> sizes, strides;
+    int64_t view_offset = 0;
+    diagonal_view(out, offset, dim1, dim2, &sizes, &strides, &view_offset);
+    Tensor view = out.as_strided(sizes, strides, view_offset);
+    if (view.numel() != grad.numel()) {
+        return cpu_fallback::Kernel<"diagonal_backward", sig::diagonal_backward>::call(
+            grad, input_sizes, offset, dim1, dim2);
+    }
+    strided_copy(view, grad.reshape(sizes));
+    return out;
+}
+
+Tensor trace_backward_kernel(const Tensor& grad, const std::vector<int64_t>& sizes) {
+    static const OpApi expand_api("aclnnExpand");
+    static const OpApi tril_api("aclnnTril");
+    if (!on_device(grad) || !expand_api.valid() || !tril_api.valid() || sizes.size() != 2) {
+        return cpu_fallback::Kernel<"trace_backward", sig::trace_backward>::call(grad, sizes);
+    }
+    const int index = index_of(grad.device());
+    Tensor expanded = empty_on(sizes, grad.dtype(), index);
+    if (expanded.numel() == 0) return expanded;
+    {
+        AclArgs args;
+        const AclTensorRef gr = args.tensor(grad);
+        const AclIntArrayRef sr = args.ints(sizes);
+        const AclTensorRef outr = args.tensor(expanded);
+        expand_api.run(index, gr, sr, outr);
+    }
+    Tensor out = empty_on(sizes, grad.dtype(), index);
+    {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(expanded);
+        const AclTensorRef outr = args.tensor(out);
+        tril_api.run(index, xr, int64_t(0), outr);
+    }
+    return out;
+}
+
+// -- diag_embed -------------------------------------------------------------
+
+// Sizes of the matrix ``diag_embed`` builds: the last axis of the input is
+// replaced by two square extents at the two named axes, exactly as the host
+// implementation lays them out.
+Tensor diag_embed_kernel(const Tensor& self, int64_t offset, int64_t dim1, int64_t dim2) {
+    static const OpApi zero_api("aclnnInplaceZero");
+    if (!on_device(self) || self.dim() < 1 || !zero_api.valid()) {
+        return cpu_fallback::Kernel<"diag_embed", sig::diag_embed>::call(self, offset, dim1, dim2);
+    }
+    const int64_t n_dims = self.dim() + 1;
+    dim1 = wrap_dim(dim1, n_dims);
+    dim2 = wrap_dim(dim2, n_dims);
+    TP_CHECK(dim1 != dim2, "diagonal dimensions cannot be identical ", dim1, ", ", dim2);
+    const int64_t new_dim_len = std::abs(offset) + self.size(-1);
+    std::vector<int64_t> sizes = self.sizes().vec();
+    sizes.pop_back();
+    sizes.insert(sizes.begin() + std::min(dim1, dim2), new_dim_len);
+    sizes.insert(sizes.begin() + std::max(dim1, dim2), new_dim_len);
+
+    const int index = index_of(self.device());
+    Tensor out = empty_on(sizes, self.dtype(), index);
+    {
+        AclArgs args;
+        zero_api.run(index, args.tensor(out));
+    }
+    std::vector<int64_t> view_sizes, view_strides;
+    int64_t view_offset = 0;
+    diagonal_view(out, offset, dim1, dim2, &view_sizes, &view_strides, &view_offset);
+    Tensor view = out.as_strided(view_sizes, view_strides, view_offset);
+    if (view.numel() != self.numel()) {
+        return cpu_fallback::Kernel<"diag_embed", sig::diag_embed>::call(self, offset, dim1, dim2);
+    }
+    strided_copy(view, dense(self));
+    return out;
+}
+
+} // namespace
+
+TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
+    m.impl("expand", static_cast<sig::expand*>(&expand_kernel));
+    m.impl("broadcast_to", static_cast<sig::broadcast_to*>(&broadcast_to_kernel));
+    m.impl("diagonal", static_cast<sig::diagonal*>(&diagonal_kernel));
+    m.impl("tril", static_cast<sig::tril*>(&tril_kernel));
+    m.impl("triu", static_cast<sig::triu*>(&triu_kernel));
+    m.impl("roll", static_cast<sig::roll*>(&roll_kernel));
+    m.impl("repeat", static_cast<sig::repeat*>(&repeat_kernel));
+    m.impl("constant_pad_nd", static_cast<sig::constant_pad_nd*>(&constant_pad_nd_kernel));
+    m.impl("im2col", static_cast<sig::im2col*>(&im2col_kernel));
+    m.impl("diag", static_cast<sig::diag*>(&diag_kernel));
+    m.impl("trace", static_cast<sig::trace*>(&trace_kernel));
+    m.impl("diagonal_backward",
+           static_cast<sig::diagonal_backward*>(&diagonal_backward_kernel));
+    m.impl("trace_backward", static_cast<sig::trace_backward*>(&trace_backward_kernel));
+    m.impl("diag_embed", static_cast<sig::diag_embed*>(&diag_embed_kernel));
+}
+
+} // namespace npu
+} // namespace tensorplay

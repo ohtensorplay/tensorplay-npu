@@ -517,14 +517,17 @@ std::tuple<Tensor, Tensor> nll_loss_forward_impl(const Tensor& self, const Tenso
     return {loss, total.view({})};
 }
 
-std::tuple<Tensor, Tensor> nll_loss_kernel(const Tensor& self, const Tensor& target,
-                                           const std::optional<Tensor>& weight, int64_t reduction,
-                                           int64_t ignore_index) {
+// ``nll_loss`` is the front end the autograd graph calls; it reports the loss
+// only.  The total weight the backward entry needs is produced by the
+// dedicated forward kernel, so the loss of that pair is returned here.
+Tensor nll_loss_kernel(const Tensor& self, const Tensor& target,
+                       const std::optional<Tensor>& weight, int64_t reduction,
+                       int64_t ignore_index) {
     if (!native_nll_loss(self, target, weight, nll_loss_api())) {
         return cpu_fallback::Kernel<"nll_loss", sig::nll_loss>::call(self, target, weight,
                                                                      reduction, ignore_index);
     }
-    return nll_loss_forward_impl(self, target, weight, reduction, ignore_index);
+    return std::get<0>(nll_loss_forward_impl(self, target, weight, reduction, ignore_index));
 }
 
 std::tuple<Tensor, Tensor> nll_loss_forward_kernel(const Tensor& self, const Tensor& target,
@@ -582,14 +585,14 @@ Tensor nll_loss_backward_kernel(const Tensor& grad_output, const Tensor& self,
 // ``nll_loss2d`` is the same reduction for the four-dimensional shape; the
 // front end routes 4-D input here instead of the generic operator.  Like the
 // generic operator it reports the loss together with the total weight.
-std::tuple<Tensor, Tensor> nll_loss2d_kernel(const Tensor& self, const Tensor& target,
-                                             const std::optional<Tensor>& weight,
-                                             int64_t reduction, int64_t ignore_index) {
+Tensor nll_loss2d_kernel(const Tensor& self, const Tensor& target,
+                         const std::optional<Tensor>& weight,
+                         int64_t reduction, int64_t ignore_index) {
     if (!native_nll_loss(self, target, weight, nll_loss_api())) {
         return cpu_fallback::Kernel<"nll_loss2d", sig::nll_loss2d>::call(
             self, target, weight, reduction, ignore_index);
     }
-    return nll_loss_forward_impl(self, target, weight, reduction, ignore_index);
+    return std::get<0>(nll_loss_forward_impl(self, target, weight, reduction, ignore_index));
 }
 
 std::tuple<Tensor, Tensor> nll_loss2d_forward_kernel(const Tensor& self, const Tensor& target,
@@ -618,6 +621,59 @@ Tensor nll_loss2d_backward_kernel(const Tensor& grad_output, const Tensor& self,
                                     total_weight);
 }
 
+
+// -- cross_entropy_loss -----------------------------------------------------
+
+const OpApi& cross_entropy_loss_api() {
+    static const OpApi api("aclnnCrossEntropyLoss");
+    return api;
+}
+
+Tensor cross_entropy_loss_kernel(const Tensor& self, const Tensor& target,
+                                  const std::optional<Tensor>& weight, int64_t reduction,
+                                  int64_t ignore_index, double label_smoothing) {
+    const bool native = self.device().is_privateuse1() && target.device().is_privateuse1() &&
+                        is_native_float(self.dtype()) && self.dim() <= kMaxAclDims &&
+                        !has_negative_stride(self) && !has_negative_stride(target) &&
+                        cross_entropy_loss_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"cross_entropy_loss", sig::cross_entropy_loss>::call(
+            self, target, weight, reduction, ignore_index, label_smoothing);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    // Reduction: 0=none, 1=mean, 2=sum.
+    const char* reduction_str = reduction == 0 ? "none" : reduction == 1 ? "mean" : "sum";
+    const bool has_weight = weight.has_value() && weight->device().is_privateuse1();
+    const int64_t nd = self.dim();
+    // Output shape: for "none", same as input without the class dim; for "mean"/"sum", scalar.
+    std::vector<int64_t> out_shape;
+    if (reduction == 0) {
+        // "none": shape is input shape with the class dimension removed.
+        // For 2D [N, C], output is [N]. For 4D [N, C, H, W], output is [N, H, W].
+        const int64_t class_dim = nd >= 2 ? 1 : 0;
+        for (int64_t i = 0; i < nd; ++i) {
+            if (i != class_dim) out_shape.push_back(self.sizes()[static_cast<size_t>(i)]);
+        }
+    }
+    // For "mean"/"sum", out_shape is empty (scalar).
+    Tensor loss = empty_on(out_shape, dtype, index);
+    if (loss.numel() == 0 && reduction != 0) {
+        // Scalar output for mean/sum.
+        loss = empty_on({}, dtype, index);
+    }
+    if (loss.numel() == 0) return loss;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef tr = args.tensor(target);
+    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
+    const AclTensorRef lossr = args.tensor(loss);
+    cross_entropy_loss_api().run(index, xr, tr, wr, const_cast<char*>(reduction_str),
+                                 ignore_index, label_smoothing, 0.0, false, lossr,
+                                 AclTensorRef(), AclTensorRef(), AclTensorRef());
+    return loss;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUNormalizationKernels) {
@@ -635,6 +691,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUNormalizationKernels) {
     m.impl("nll_loss2d_forward", static_cast<sig::nll_loss2d_forward*>(&nll_loss2d_forward_kernel));
     m.impl("nll_loss2d_backward",
            static_cast<sig::nll_loss2d_backward*>(&nll_loss2d_backward_kernel));
+    m.impl("cross_entropy_loss", static_cast<sig::cross_entropy_loss*>(&cross_entropy_loss_kernel));
 }
 
 } // namespace npu

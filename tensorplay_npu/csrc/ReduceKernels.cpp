@@ -1,6 +1,7 @@
 // Reductions (sum, mean) and softmax / log-softmax with their backward
 // kernels, through the Ascend operator library.
 
+#include <tuple>
 #include <vector>
 
 #include "AscendOpApi.h"
@@ -43,6 +44,47 @@ const OpApi& softmax_backward_api() {
 
 const OpApi& log_softmax_backward_api() {
     static const OpApi api("aclnnLogSoftmaxBackward");
+    return api;
+}
+
+const OpApi& max_api() {
+    static const OpApi api("aclnnMax");
+    return api;
+}
+const OpApi& min_api() {
+    static const OpApi api("aclnnMin");
+    return api;
+}
+const OpApi& max_dim_api() {
+    static const OpApi api("aclnnMaxDim");
+    return api;
+}
+const OpApi& min_dim_api() {
+    static const OpApi api("aclnnMinDim");
+    return api;
+}
+const OpApi& prod_api() {
+    static const OpApi api("aclnnProd");
+    return api;
+}
+const OpApi& prod_dim_api() {
+    static const OpApi api("aclnnProdDim");
+    return api;
+}
+const OpApi& var_api() {
+    static const OpApi api("aclnnVar");
+    return api;
+}
+const OpApi& std_api() {
+    static const OpApi api("aclnnStd");
+    return api;
+}
+const OpApi& aminmax_api() {
+    static const OpApi api("aclnnAminmax");
+    return api;
+}
+const OpApi& logsumexp_api() {
+    static const OpApi api("aclnnLogSumExp");
     return api;
 }
 
@@ -258,6 +300,366 @@ Tensor log_softmax_backward_kernel(const Tensor& grad_output, const Tensor& outp
     return softmax_backward(grad_output, output, dim, log_softmax_backward_api());
 }
 
+
+// -- global max / min -------------------------------------------------------
+
+Tensor max_kernel(const Tensor& self) {
+    const DType out = reduce_out_dtype(self, DType::Undefined);
+    if (!native_reduce(self, out, max_api())) {
+        return cpu_fallback::Kernel<"max", sig::max>::call(self);
+    }
+    const int index = index_of(self.device());
+    Tensor out_t = empty_on({}, out, index);
+    if (out_t.numel() == 0) return out_t;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out_t);
+    max_api().run(index, xr, outr);
+    return out_t;
+}
+
+Tensor min_kernel(const Tensor& self) {
+    const DType out = reduce_out_dtype(self, DType::Undefined);
+    if (!native_reduce(self, out, min_api())) {
+        return cpu_fallback::Kernel<"min", sig::min>::call(self);
+    }
+    const int index = index_of(self.device());
+    Tensor out_t = empty_on({}, out, index);
+    if (out_t.numel() == 0) return out_t;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out_t);
+    min_api().run(index, xr, outr);
+    return out_t;
+}
+
+// -- max_dim / min_dim (return values + indices) ----------------------------
+
+std::tuple<Tensor, Tensor> max_dim_kernel(const Tensor& self, int64_t dim, bool keepdim) {
+    const DType out = reduce_out_dtype(self, DType::Undefined);
+    if (!native_reduce(self, out, max_dim_api())) {
+        return cpu_fallback::Kernel<"max.dim", sig::max__dim>::call(self, dim, keepdim);
+    }
+    const int index = index_of(self.device());
+    const int64_t nd = self.dim();
+    const int64_t axis = dim < 0 ? dim + nd : dim;
+    TP_CHECK(axis >= 0 && axis < nd, "max: dimension ", dim, " out of range for rank ", nd);
+    std::vector<int64_t> keep_shape = self.sizes().vec();
+    keep_shape[static_cast<size_t>(axis)] = 1;
+    std::vector<int64_t> final_shape;
+    for (int64_t i = 0; i < nd; ++i) {
+        if (i != axis) final_shape.push_back(self.sizes()[static_cast<size_t>(i)]);
+    }
+    Tensor vals = empty_on(keep_shape, out, index);
+    Tensor idx = empty_on(keep_shape, DType::Int64, index);
+    if (vals.numel() == 0) return {vals, idx};
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef vr = args.tensor(vals);
+    const AclTensorRef ir = args.tensor(idx);
+    max_dim_api().run(index, xr, axis, true, vr, ir);
+    return {keepdim ? vals : vals.view(final_shape), keepdim ? idx : idx.view(final_shape)};
+}
+
+std::tuple<Tensor, Tensor> min_dim_kernel(const Tensor& self, int64_t dim, bool keepdim) {
+    const DType out = reduce_out_dtype(self, DType::Undefined);
+    if (!native_reduce(self, out, min_dim_api())) {
+        return cpu_fallback::Kernel<"min.dim", sig::min__dim>::call(self, dim, keepdim);
+    }
+    const int index = index_of(self.device());
+    const int64_t nd = self.dim();
+    const int64_t axis = dim < 0 ? dim + nd : dim;
+    TP_CHECK(axis >= 0 && axis < nd, "min: dimension ", dim, " out of range for rank ", nd);
+    std::vector<int64_t> keep_shape = self.sizes().vec();
+    keep_shape[static_cast<size_t>(axis)] = 1;
+    std::vector<int64_t> final_shape;
+    for (int64_t i = 0; i < nd; ++i) {
+        if (i != axis) final_shape.push_back(self.sizes()[static_cast<size_t>(i)]);
+    }
+    Tensor vals = empty_on(keep_shape, out, index);
+    Tensor idx = empty_on(keep_shape, DType::Int64, index);
+    if (vals.numel() == 0) return {vals, idx};
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef vr = args.tensor(vals);
+    const AclTensorRef ir = args.tensor(idx);
+    min_dim_api().run(index, xr, axis, true, vr, ir);
+    return {keepdim ? vals : vals.view(final_shape), keepdim ? idx : idx.view(final_shape)};
+}
+
+// -- prod -------------------------------------------------------------------
+
+Tensor prod_kernel(const Tensor& self, DType dtype) {
+    const DType out = reduce_out_dtype(self, dtype);
+    if (!native_reduce(self, out, prod_api())) {
+        return cpu_fallback::Kernel<"prod", sig::prod>::call(self, dtype);
+    }
+    const int index = index_of(self.device());
+    Tensor result = empty_on({}, out, index);
+    if (result.numel() == 0) return result;
+    aclDataType acl_out = ACL_DT_UNDEFINED;
+    TP_CHECK(acl_dtype_of(out, &acl_out), "prod: no device element type for the result");
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(result);
+    prod_api().run(index, xr, acl_out, outr);
+    return result;
+}
+
+Tensor prod_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim,
+                       DType dtype) {
+    const DType out = reduce_out_dtype(self, dtype);
+    if (!native_reduce(self, out, prod_dim_api())) {
+        return cpu_fallback::Kernel<"prod.dim_IntList", sig::prod__dim_IntList>::call(self, dim,
+                                                                                       keepdim, dtype);
+    }
+    const int index = index_of(self.device());
+    const int64_t nd = self.dim();
+    if (nd == 0) {
+        Tensor result = empty_on({}, out, index);
+        if (result.numel() > 0) strided_copy(result, self);
+        return keepdim ? result.view({1}) : result;
+    }
+    std::vector<bool> reduced_axis(static_cast<size_t>(nd), false);
+    std::vector<int64_t> axes;
+    for (int64_t d : dim) {
+        if (d < 0) d += nd;
+        TP_CHECK(d >= 0 && d < nd, "prod: dimension ", d, " out of range for rank ", nd);
+        reduced_axis[static_cast<size_t>(d)] = true;
+        axes.push_back(d);
+    }
+    if (axes.empty()) {
+        axes.resize(static_cast<size_t>(nd));
+        for (int64_t i = 0; i < nd; ++i) axes[static_cast<size_t>(i)] = i;
+    }
+    std::vector<int64_t> keep_shape = self.sizes().vec();
+    std::vector<int64_t> final_shape;
+    for (int64_t i = 0; i < nd; ++i) {
+        if (reduced_axis[static_cast<size_t>(i)]) {
+            keep_shape[static_cast<size_t>(i)] = 1;
+            if (keepdim) final_shape.push_back(1);
+        } else {
+            final_shape.push_back(self.sizes()[static_cast<size_t>(i)]);
+        }
+    }
+    Tensor result = empty_on(keep_shape, out, index);
+    aclDataType acl_out = ACL_DT_UNDEFINED;
+    TP_CHECK(acl_dtype_of(out, &acl_out), "prod: no device element type for the result");
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclIntArrayRef dimsr = args.ints(axes);
+    const AclTensorRef outr = args.tensor(result);
+    prod_dim_api().run(index, xr, axes.empty() ? 0 : axes[0], true, acl_out, outr);
+    return keepdim ? result : result.view(final_shape);
+}
+
+// -- var / std --------------------------------------------------------------
+
+// Shared body for var and std: ``correction`` is the divisor adjustment
+// (1 = unbiased, 0 = biased).  var passes ``unbiased = correction == 1``;
+// std passes ``correction`` directly.
+Tensor var_std_kernel(const Tensor& self, const std::vector<int64_t>& dim, int64_t correction,
+                      bool keepdim, bool is_std) {
+    const DType out = reduce_out_dtype(self, DType::Undefined);
+    if (!native_reduce(self, out, is_std ? std_api() : var_api())) {
+        if (is_std) {
+            return cpu_fallback::Kernel<"std", sig::std>::call(self, correction);
+        }
+        return cpu_fallback::Kernel<"var", sig::var>::call(self, correction);
+    }
+    const int index = index_of(self.device());
+    const int64_t nd = self.dim();
+    if (nd == 0) {
+        Tensor result = empty_on({}, out, index);
+        if (result.numel() > 0) strided_copy(result, self);
+        return keepdim ? result.view({1}) : result;
+    }
+    std::vector<bool> reduced_axis(static_cast<size_t>(nd), false);
+    std::vector<int64_t> axes;
+    for (int64_t d : dim) {
+        if (d < 0) d += nd;
+        TP_CHECK(d >= 0 && d < nd, "var/std: dimension ", d, " out of range for rank ", nd);
+        reduced_axis[static_cast<size_t>(d)] = true;
+        axes.push_back(d);
+    }
+    const bool global = axes.empty();
+    if (global) {
+        for (int64_t i = 0; i < nd; ++i) reduced_axis[static_cast<size_t>(i)] = true;
+    }
+    std::vector<int64_t> keep_shape = self.sizes().vec();
+    std::vector<int64_t> final_shape;
+    for (int64_t i = 0; i < nd; ++i) {
+        if (reduced_axis[static_cast<size_t>(i)]) {
+            keep_shape[static_cast<size_t>(i)] = 1;
+            if (keepdim) final_shape.push_back(1);
+        } else {
+            final_shape.push_back(self.sizes()[static_cast<size_t>(i)]);
+        }
+    }
+    Tensor result = empty_on(keep_shape, out, index);
+    if (result.numel() == 0) return keepdim ? result : result.view(final_shape);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclIntArrayRef dimsr = args.ints(axes);
+    const AclTensorRef outr = args.tensor(result);
+    if (is_std) {
+        std_api().run(index, xr, dimsr, correction, true, outr);
+    } else {
+        var_api().run(index, xr, dimsr, correction == 1, true, outr);
+    }
+    if (global) {
+        Tensor scalar = result.view({});
+        return keepdim ? scalar.view(std::vector<int64_t>(nd, 1)) : scalar;
+    }
+    return keepdim ? result : result.view(final_shape);
+}
+
+Tensor var_kernel(const Tensor& self, int64_t correction) {
+    return var_std_kernel(self, {}, correction, false, false);
+}
+
+Tensor var_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, int64_t correction,
+                      bool keepdim) {
+    return var_std_kernel(self, dim, correction, keepdim, false);
+}
+
+Tensor std_kernel(const Tensor& self, int64_t correction) {
+    return var_std_kernel(self, {}, correction, false, true);
+}
+
+Tensor std_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, int64_t correction,
+                      bool keepdim) {
+    return var_std_kernel(self, dim, correction, keepdim, true);
+}
+
+// -- amax / amin / aminmax / logsumexp --------------------------------------
+
+// Which axes a reduction folds: an empty ``dim`` folds every axis (the
+// global form of these operators).  ``keep_shape`` keeps the folded axes at
+// size one for the device operator, ``final_shape`` drops them.
+struct ReducePlan {
+    std::vector<int64_t> axes;
+    std::vector<int64_t> keep_shape;
+    std::vector<int64_t> final_shape;
+    bool global = false;
+};
+
+ReducePlan plan_reduction(const Tensor& self, const std::vector<int64_t>& dim, const char* what) {
+    const int64_t nd = self.dim();
+    ReducePlan plan;
+    std::vector<bool> reduced_axis(static_cast<size_t>(nd), false);
+    if (dim.empty()) {
+        plan.global = true;
+        for (int64_t i = 0; i < nd; ++i) reduced_axis[static_cast<size_t>(i)] = true;
+    } else {
+        for (int64_t d : dim) {
+            if (d < 0) d += nd;
+            TP_CHECK(d >= 0 && d < nd, what, ": dimension ", d, " out of range for rank ", nd);
+            reduced_axis[static_cast<size_t>(d)] = true;
+        }
+    }
+    plan.keep_shape = self.sizes().vec();
+    for (int64_t i = 0; i < nd; ++i) {
+        if (reduced_axis[static_cast<size_t>(i)]) {
+            plan.axes.push_back(i);
+            plan.keep_shape[static_cast<size_t>(i)] = 1;
+        } else {
+            plan.final_shape.push_back(self.sizes()[static_cast<size_t>(i)]);
+        }
+    }
+    return plan;
+}
+
+// The requested view of a result the operator produced keepdim-shaped.
+Tensor reduction_result(const Tensor& result, const ReducePlan& plan, bool keepdim) {
+    return keepdim ? result : result.view(plan.final_shape);
+}
+
+// ``amax`` and ``amin`` share this body: both fold the named axes and keep
+// the operand's type.
+Tensor minmax_reduce_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim,
+                            const OpApi& api, const char* what) {
+    if (self.dim() == 0) {
+        const int index = index_of(self.device());
+        Tensor scalar = empty_on({}, self.dtype(), index);
+        strided_copy(scalar, self);
+        return keepdim ? scalar.view({1}) : scalar;
+    }
+    const ReducePlan plan = plan_reduction(self, dim, what);
+    const int index = index_of(self.device());
+    Tensor result = empty_on(plan.keep_shape, self.dtype(), index);
+    if (result.numel() == 0) return reduction_result(result, plan, keepdim);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclIntArrayRef dimsr = args.ints(plan.axes);
+    const AclTensorRef outr = args.tensor(result);
+    api.run(index, xr, dimsr, true, outr);
+    return reduction_result(result, plan, keepdim);
+}
+
+Tensor amax_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim) {
+    static const OpApi api("aclnnAmax");
+    if (!native_reduce(self, self.dtype(), api)) {
+        return cpu_fallback::Kernel<"amax", sig::amax>::call(self, dim, keepdim);
+    }
+    return minmax_reduce_kernel(self, dim, keepdim, api, "amax");
+}
+
+Tensor amin_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim) {
+    static const OpApi api("aclnnAmin");
+    if (!native_reduce(self, self.dtype(), api)) {
+        return cpu_fallback::Kernel<"amin", sig::amin>::call(self, dim, keepdim);
+    }
+    return minmax_reduce_kernel(self, dim, keepdim, api, "amin");
+}
+
+std::tuple<Tensor, Tensor> aminmax_kernel(const Tensor& self, const std::vector<int64_t>& dim,
+                                          bool keepdim) {
+    static const OpApi api("aclnnAminmax");
+    if (!native_reduce(self, self.dtype(), api) || self.dim() == 0) {
+        return cpu_fallback::Kernel<"aminmax", sig::aminmax>::call(self, dim, keepdim);
+    }
+    const ReducePlan plan = plan_reduction(self, dim, "aminmax");
+    const int index = index_of(self.device());
+    Tensor low = empty_on(plan.keep_shape, self.dtype(), index);
+    Tensor high = empty_on(plan.keep_shape, self.dtype(), index);
+    if (low.numel() > 0) {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(self);
+        const AclIntArrayRef dimsr = args.ints(plan.axes);
+        const AclTensorRef lowr = args.tensor(low);
+        const AclTensorRef highr = args.tensor(high);
+        api.run(index, xr, dimsr, true, lowr, highr);
+    }
+    return std::make_tuple(reduction_result(low, plan, keepdim),
+                           reduction_result(high, plan, keepdim));
+}
+
+Tensor logsumexp_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim) {
+    static const OpApi api("aclnnLogSumExp");
+    const DType out = isIntegralType(self.dtype(), /*includeBool=*/true) ? DType::Float32
+                                                                        : self.dtype();
+    if (!native_reduce(self, out, api)) {
+        return cpu_fallback::Kernel<"logsumexp", sig::logsumexp>::call(self, dim, keepdim);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = compute_operand(self, out);
+    if (x.dim() == 0) {
+        Tensor scalar = empty_on({}, out, index);
+        strided_copy(scalar, x);
+        return keepdim ? scalar.view({1}) : scalar;
+    }
+    const ReducePlan plan = plan_reduction(x, dim, "logsumexp");
+    Tensor result = empty_on(plan.keep_shape, out, index);
+    if (result.numel() == 0) return reduction_result(result, plan, keepdim);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclIntArrayRef dimsr = args.ints(plan.axes);
+    const AclTensorRef outr = args.tensor(result);
+    api.run(index, xr, dimsr, true, outr);
+    return reduction_result(result, plan, keepdim);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
@@ -273,6 +675,20 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
            static_cast<sig::_softmax_backward_data*>(&softmax_backward_kernel));
     m.impl("_log_softmax_backward_data",
            static_cast<sig::_log_softmax_backward_data*>(&log_softmax_backward_kernel));
+    m.impl("max", static_cast<sig::max*>(&max_kernel));
+    m.impl("min", static_cast<sig::min*>(&min_kernel));
+    m.impl("max.dim", static_cast<sig::max__dim*>(&max_dim_kernel));
+    m.impl("min.dim", static_cast<sig::min__dim*>(&min_dim_kernel));
+    m.impl("prod", static_cast<sig::prod*>(&prod_kernel));
+    m.impl("prod.dim_IntList", static_cast<sig::prod__dim_IntList*>(&prod_dim_kernel));
+    m.impl("var", static_cast<sig::var*>(&var_kernel));
+    m.impl("var.dim", static_cast<sig::var__dim*>(&var_dim_kernel));
+    m.impl("std", static_cast<sig::std*>(&std_kernel));
+    m.impl("std.dim", static_cast<sig::std__dim*>(&std_dim_kernel));
+    m.impl("amax", static_cast<sig::amax*>(&amax_kernel));
+    m.impl("amin", static_cast<sig::amin*>(&amin_kernel));
+    m.impl("aminmax", static_cast<sig::aminmax*>(&aminmax_kernel));
+    m.impl("logsumexp", static_cast<sig::logsumexp*>(&logsumexp_kernel));
 }
 
 } // namespace npu

@@ -403,6 +403,197 @@ Tensor& div__scalar_kernel(Tensor& self, const Scalar& other) {
     return cpu_fallback::Kernel<"div_.Scalar", sig::div___Scalar>::call(self, other);
 }
 
+
+// -- comparison (eq, ne, lt, gt, ge, le) ------------------------------------
+
+enum class CmpOp { Eq, Ne, Lt, Gt, Ge, Le };
+
+const OpApi& cmp_tensor_api(CmpOp op) {
+    static const OpApi eq("aclnnEqTensor");
+    static const OpApi ne("aclnnNeTensor");
+    static const OpApi lt("aclnnLtTensor");
+    static const OpApi gt("aclnnGtTensor");
+    static const OpApi ge("aclnnGeTensor");
+    static const OpApi le("aclnnLeTensor");
+    switch (op) {
+        case CmpOp::Eq: return eq;
+        case CmpOp::Ne: return ne;
+        case CmpOp::Lt: return lt;
+        case CmpOp::Gt: return gt;
+        case CmpOp::Ge: return ge;
+        default: return le;
+    }
+}
+
+const OpApi& cmp_scalar_api(CmpOp op) {
+    static const OpApi eq("aclnnEqScalar");
+    static const OpApi ne("aclnnNeScalar");
+    static const OpApi lt("aclnnLtScalar");
+    static const OpApi gt("aclnnGtScalar");
+    static const OpApi ge("aclnnGeScalar");
+    static const OpApi le("aclnnLeScalar");
+    switch (op) {
+        case CmpOp::Eq: return eq;
+        case CmpOp::Ne: return ne;
+        case CmpOp::Lt: return lt;
+        case CmpOp::Gt: return gt;
+        case CmpOp::Ge: return ge;
+        default: return le;
+    }
+}
+
+bool native_compare(const Tensor& a, const Tensor& b) {
+    return a.device().is_privateuse1() && b.device().is_privateuse1() &&
+           a.dtype() == b.dtype() && is_native_float(a.dtype()) &&
+           a.dim() <= kMaxAclDims && b.dim() <= kMaxAclDims &&
+           !has_negative_stride(a) && !has_negative_stride(b);
+}
+
+Tensor compare_tensor(const Tensor& a, const Tensor& b, CmpOp op) {
+    if (!native_compare(a, b) || !cmp_tensor_api(op).valid()) {
+        switch (op) {
+            case CmpOp::Eq: return cpu_fallback::Kernel<"eq.Tensor", sig::eq__Tensor>::call(a, b);
+            case CmpOp::Ne: return cpu_fallback::Kernel<"ne.Tensor", sig::ne__Tensor>::call(a, b);
+            case CmpOp::Lt: return cpu_fallback::Kernel<"lt.Tensor", sig::lt__Tensor>::call(a, b);
+            case CmpOp::Gt: return cpu_fallback::Kernel<"gt.Tensor", sig::gt__Tensor>::call(a, b);
+            case CmpOp::Ge: return cpu_fallback::Kernel<"ge.Tensor", sig::ge__Tensor>::call(a, b);
+            default: return cpu_fallback::Kernel<"le.Tensor", sig::le__Tensor>::call(a, b);
+        }
+    }
+    const DType dtype = a.dtype();
+    const std::vector<int64_t> shape = broadcast_shapes(a.sizes(), b.sizes());
+    if (shape.empty() || shape.size() > kMaxAclDims) {
+        switch (op) {
+            case CmpOp::Eq: return cpu_fallback::Kernel<"eq.Tensor", sig::eq__Tensor>::call(a, b);
+            case CmpOp::Ne: return cpu_fallback::Kernel<"ne.Tensor", sig::ne__Tensor>::call(a, b);
+            case CmpOp::Lt: return cpu_fallback::Kernel<"lt.Tensor", sig::lt__Tensor>::call(a, b);
+            case CmpOp::Gt: return cpu_fallback::Kernel<"gt.Tensor", sig::gt__Tensor>::call(a, b);
+            case CmpOp::Ge: return cpu_fallback::Kernel<"ge.Tensor", sig::ge__Tensor>::call(a, b);
+            default: return cpu_fallback::Kernel<"le.Tensor", sig::le__Tensor>::call(a, b);
+        }
+    }
+    const int index = index_of(a.device());
+    Tensor out = empty_on(shape, DType::Bool, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ar = args.tensor(a);
+    const AclTensorRef br = args.tensor(b);
+    const AclTensorRef outr = args.tensor(out);
+    cmp_tensor_api(op).run(index, ar, br, outr);
+    return out;
+}
+
+Tensor compare_scalar(const Tensor& self, const Scalar& other, CmpOp op) {
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        self.dim() > kMaxAclDims || has_negative_stride(self) || !cmp_scalar_api(op).valid()) {
+        switch (op) {
+            case CmpOp::Eq: return cpu_fallback::Kernel<"eq.Scalar", sig::eq__Scalar>::call(self, other);
+            case CmpOp::Ne: return cpu_fallback::Kernel<"ne.Scalar", sig::ne__Scalar>::call(self, other);
+            case CmpOp::Lt: return cpu_fallback::Kernel<"lt.Scalar", sig::lt__Scalar>::call(self, other);
+            case CmpOp::Gt: return cpu_fallback::Kernel<"gt.Scalar", sig::gt__Scalar>::call(self, other);
+            case CmpOp::Ge: return cpu_fallback::Kernel<"ge.Scalar", sig::ge__Scalar>::call(self, other);
+            default: return cpu_fallback::Kernel<"le.Scalar", sig::le__Scalar>::call(self, other);
+        }
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), DType::Bool, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclScalarRef val = args.scalar(other, self.dtype());
+    const AclTensorRef outr = args.tensor(out);
+    cmp_scalar_api(op).run(index, sr, val, outr);
+    return out;
+}
+
+Tensor eq_tensor_kernel(const Tensor& self, const Tensor& other) {
+    return compare_tensor(self, other, CmpOp::Eq);
+}
+Tensor ne_tensor_kernel(const Tensor& self, const Tensor& other) {
+    return compare_tensor(self, other, CmpOp::Ne);
+}
+Tensor lt_tensor_kernel(const Tensor& self, const Tensor& other) {
+    return compare_tensor(self, other, CmpOp::Lt);
+}
+Tensor gt_tensor_kernel(const Tensor& self, const Tensor& other) {
+    return compare_tensor(self, other, CmpOp::Gt);
+}
+Tensor ge_tensor_kernel(const Tensor& self, const Tensor& other) {
+    return compare_tensor(self, other, CmpOp::Ge);
+}
+Tensor le_tensor_kernel(const Tensor& self, const Tensor& other) {
+    return compare_tensor(self, other, CmpOp::Le);
+}
+Tensor eq_scalar_kernel(const Tensor& self, const Scalar& other) {
+    return compare_scalar(self, other, CmpOp::Eq);
+}
+Tensor ne_scalar_kernel(const Tensor& self, const Scalar& other) {
+    return compare_scalar(self, other, CmpOp::Ne);
+}
+Tensor lt_scalar_kernel(const Tensor& self, const Scalar& other) {
+    return compare_scalar(self, other, CmpOp::Lt);
+}
+Tensor gt_scalar_kernel(const Tensor& self, const Scalar& other) {
+    return compare_scalar(self, other, CmpOp::Gt);
+}
+Tensor ge_scalar_kernel(const Tensor& self, const Scalar& other) {
+    return compare_scalar(self, other, CmpOp::Ge);
+}
+Tensor le_scalar_kernel(const Tensor& self, const Scalar& other) {
+    return compare_scalar(self, other, CmpOp::Le);
+}
+
+// -- elementwise max / min --------------------------------------------------
+
+const OpApi& maximum_api() {
+    static const OpApi api("aclnnMaximum");
+    return api;
+}
+const OpApi& minimum_api() {
+    static const OpApi api("aclnnMinimum");
+    return api;
+}
+
+Tensor maximum_kernel(const Tensor& self, const Tensor& other) {
+    if (!native_compare(self, other) || !maximum_api().valid()) {
+        return cpu_fallback::Kernel<"maximum", sig::maximum>::call(self, other);
+    }
+    const DType dtype = self.dtype();
+    const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
+    if (shape.empty() || shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"maximum", sig::maximum>::call(self, other);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(shape, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef or_ = args.tensor(other);
+    const AclTensorRef outr = args.tensor(out);
+    maximum_api().run(index, sr, or_, outr);
+    return out;
+}
+
+Tensor minimum_kernel(const Tensor& self, const Tensor& other) {
+    if (!native_compare(self, other) || !minimum_api().valid()) {
+        return cpu_fallback::Kernel<"minimum", sig::minimum>::call(self, other);
+    }
+    const DType dtype = self.dtype();
+    const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
+    if (shape.empty() || shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"minimum", sig::minimum>::call(self, other);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(shape, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef or_ = args.tensor(other);
+    const AclTensorRef outr = args.tensor(out);
+    minimum_api().run(index, sr, or_, outr);
+    return out;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
@@ -423,6 +614,20 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("mul_.Scalar", static_cast<sig::mul___Scalar*>(&mul__scalar_kernel));
     m.impl("div_.Scalar", static_cast<sig::div___Scalar*>(&div__scalar_kernel));
     m.impl("pow.Tensor_Scalar", static_cast<sig::pow__Tensor_Scalar*>(&pow_scalar_kernel));
+    m.impl("eq.Tensor", static_cast<sig::eq__Tensor*>(&eq_tensor_kernel));
+    m.impl("ne.Tensor", static_cast<sig::ne__Tensor*>(&ne_tensor_kernel));
+    m.impl("lt.Tensor", static_cast<sig::lt__Tensor*>(&lt_tensor_kernel));
+    m.impl("gt.Tensor", static_cast<sig::gt__Tensor*>(&gt_tensor_kernel));
+    m.impl("ge.Tensor", static_cast<sig::ge__Tensor*>(&ge_tensor_kernel));
+    m.impl("le.Tensor", static_cast<sig::le__Tensor*>(&le_tensor_kernel));
+    m.impl("eq.Scalar", static_cast<sig::eq__Scalar*>(&eq_scalar_kernel));
+    m.impl("ne.Scalar", static_cast<sig::ne__Scalar*>(&ne_scalar_kernel));
+    m.impl("lt.Scalar", static_cast<sig::lt__Scalar*>(&lt_scalar_kernel));
+    m.impl("gt.Scalar", static_cast<sig::gt__Scalar*>(&gt_scalar_kernel));
+    m.impl("ge.Scalar", static_cast<sig::ge__Scalar*>(&ge_scalar_kernel));
+    m.impl("le.Scalar", static_cast<sig::le__Scalar*>(&le_scalar_kernel));
+    m.impl("maximum", static_cast<sig::maximum*>(&maximum_kernel));
+    m.impl("minimum", static_cast<sig::minimum*>(&minimum_kernel));
 }
 
 } // namespace npu

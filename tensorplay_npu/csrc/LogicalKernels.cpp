@@ -1,0 +1,267 @@
+// Selection, masking and boolean reductions through the Ascend operator
+// library: where, masked_fill and all/any.
+
+#include <optional>
+#include <vector>
+
+#include "AscendOpApi.h"
+#include "AscendTensor.h"
+#include "CpuFallback.h"
+#include "Dispatcher.h"
+#include "Utils.h"
+#include "tensorplay/ops/KernelSignatures.h"
+
+namespace tensorplay {
+namespace npu {
+
+namespace {
+
+namespace sig = kernel_signatures;
+
+bool device_operand(const Tensor& t) {
+    return t.device().is_privateuse1() && t.dim() <= kMaxAclDims && !has_negative_stride(t);
+}
+
+bool boolean_operand(const Tensor& t) {
+    return device_operand(t) && (t.dtype() == DType::Bool || is_native_float(t.dtype()));
+}
+
+const OpApi& where_api() {
+    static const OpApi api("aclnnSWhere");
+    return api;
+}
+
+const OpApi& masked_fill_api() {
+    static const OpApi api("aclnnInplaceMaskedFillScalar");
+    return api;
+}
+
+const OpApi& logical_or_api() {
+    static const OpApi api("aclnnLogicalOr");
+    return api;
+}
+
+const OpApi& logical_or_inplace_api() {
+    static const OpApi api("aclnnInplaceLogicalOr");
+    return api;
+}
+
+const OpApi& all_api() {
+    static const OpApi api("aclnnAll");
+    return api;
+}
+
+const OpApi& any_api() {
+    static const OpApi api("aclnnAny");
+    return api;
+}
+
+// -- where ------------------------------------------------------------------
+
+Tensor where_self_kernel(const Tensor& condition, const Tensor& self, const Tensor& other) {
+    const bool native = device_operand(condition) && condition.dtype() == DType::Bool &&
+                        device_operand(self) && device_operand(other) &&
+                        is_native_float(self.dtype()) && self.dtype() == other.dtype() &&
+                        where_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"where.self", sig::where__self>::call(condition, self, other);
+    }
+    const int index = index_of(self.device());
+    const std::vector<int64_t> out_shape =
+        broadcast_shapes(broadcast_shapes(self.sizes().vec(), other.sizes().vec()),
+                         condition.sizes().vec());
+    Tensor out = empty_on(out_shape, self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef condr = args.tensor(condition);
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef otherr = args.tensor(other);
+    const AclTensorRef outr = args.tensor(out);
+    where_api().run(index, condr, selfr, otherr, outr);
+    return out;
+}
+
+// -- masked_fill ------------------------------------------------------------
+
+Tensor masked_fill_scalar_kernel(const Tensor& self, const Tensor& mask, const Scalar& value) {
+    const bool native = device_operand(self) && is_native_float(self.dtype()) &&
+                        device_operand(mask) && mask.dtype() == DType::Bool &&
+                        mask.sizes().vec() == self.sizes().vec() && masked_fill_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"masked_fill", sig::masked_fill>::call(self, mask, value);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+    if (out.numel() == 0) return out;
+    strided_copy(out, self);
+    AclArgs args;
+    const AclTensorRef outr = args.tensor(out);
+    const AclTensorRef maskr = args.tensor(mask);
+    const AclScalarRef valr = args.scalar(value, self.dtype());
+    masked_fill_api().run(index, outr, maskr, valr);
+    return out;
+}
+
+Tensor& masked_fill_scalar__kernel(Tensor& self, const Tensor& mask, const Scalar& value) {
+    const bool native = device_operand(self) && is_native_float(self.dtype()) &&
+                        self.is_contiguous() && device_operand(mask) &&
+                        mask.dtype() == DType::Bool &&
+                        mask.sizes().vec() == self.sizes().vec() && masked_fill_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"masked_fill_", sig::masked_fill_>::call(self, mask, value);
+    }
+    const int index = index_of(self.device());
+    if (self.numel() == 0) return self;
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef maskr = args.tensor(mask);
+    const AclScalarRef valr = args.scalar(value, self.dtype());
+    masked_fill_api().run(index, selfr, maskr, valr);
+    return self;
+}
+
+// -- logical_or -------------------------------------------------------------
+
+Tensor logical_or_kernel(const Tensor& self, const Tensor& other) {
+    const bool native = boolean_operand(self) && boolean_operand(other) &&
+                        logical_or_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"logical_or", sig::logical_or>::call(self, other);
+    }
+    const int index = index_of(self.device());
+    const std::vector<int64_t> out_shape =
+        broadcast_shapes(self.sizes().vec(), other.sizes().vec());
+    Tensor out = empty_on(out_shape, DType::Bool, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef otherr = args.tensor(other);
+    const AclTensorRef outr = args.tensor(out);
+    logical_or_api().run(index, selfr, otherr, outr);
+    return out;
+}
+
+Tensor& logical_or__kernel(Tensor& self, const Tensor& other) {
+    const bool native = device_operand(self) && self.dtype() == DType::Bool &&
+                        self.is_contiguous() && boolean_operand(other) &&
+                        broadcast_shapes(self.sizes().vec(), other.sizes().vec()) ==
+                            self.sizes().vec() &&
+                        logical_or_inplace_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"logical_or_", sig::logical_or_>::call(self, other);
+    }
+    const int index = index_of(self.device());
+    if (self.numel() == 0) return self;
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef otherr = args.tensor(other);
+    logical_or_inplace_api().run(index, selfr, otherr);
+    return self;
+}
+
+// -- all / any --------------------------------------------------------------
+
+// Reduce every element (``dims`` empty) or the named axes to booleans.  The
+// operator writes a keepdim-shaped result; the axes are viewed away here.
+Tensor reduce_all_any(const Tensor& self, const std::vector<int64_t>& dims, bool keepdim,
+                      const OpApi& api) {
+    const int index = index_of(self.device());
+    const int64_t nd = self.dim();
+    std::vector<bool> reduced_axis(static_cast<size_t>(nd), false);
+    if (dims.empty()) {
+        for (int64_t i = 0; i < nd; ++i) reduced_axis[static_cast<size_t>(i)] = true;
+    } else {
+        for (int64_t d : dims) {
+            if (d < 0) d += nd;
+            TP_CHECK(d >= 0 && d < nd, "reduction: dimension ", d, " out of range for rank ", nd);
+            reduced_axis[static_cast<size_t>(d)] = true;
+        }
+    }
+    std::vector<int64_t> axes;
+    std::vector<int64_t> keep_shape = self.sizes().vec();
+    std::vector<int64_t> final_shape;
+    for (int64_t i = 0; i < nd; ++i) {
+        if (reduced_axis[static_cast<size_t>(i)]) {
+            axes.push_back(i);
+            keep_shape[static_cast<size_t>(i)] = 1;
+            if (keepdim) final_shape.push_back(1);
+        } else {
+            final_shape.push_back(self.sizes()[static_cast<size_t>(i)]);
+        }
+    }
+    Tensor out = empty_on(keep_shape, DType::Bool, index);
+    if (out.numel() == 0) return keepdim ? out : out.view(final_shape);
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclIntArrayRef dimsr = args.ints(axes);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, selfr, dimsr, true, outr);
+    return keepdim ? out : out.view(final_shape);
+}
+
+bool native_boolean_reduce(const Tensor& self, const OpApi& api) {
+    return boolean_operand(self) && self.numel() > 0 && api.valid();
+}
+
+Tensor all_kernel(const Tensor& self) {
+    if (!native_boolean_reduce(self, all_api())) {
+        return cpu_fallback::Kernel<"all", sig::all>::call(self);
+    }
+    return reduce_all_any(self, {}, false, all_api());
+}
+
+Tensor all_dim_kernel(const Tensor& self, int64_t dim, bool keepdim) {
+    if (!native_boolean_reduce(self, all_api())) {
+        return cpu_fallback::Kernel<"all.dim", sig::all__dim>::call(self, dim, keepdim);
+    }
+    return reduce_all_any(self, {dim}, keepdim, all_api());
+}
+
+Tensor all_dims_kernel(const Tensor& self, const std::optional<std::vector<int64_t>>& dim,
+                       bool keepdim) {
+    if (!native_boolean_reduce(self, all_api())) {
+        return cpu_fallback::Kernel<"all.dims", sig::all__dims>::call(self, dim, keepdim);
+    }
+    return reduce_all_any(self, dim.value_or(std::vector<int64_t>{}), keepdim, all_api());
+}
+
+Tensor any_kernel(const Tensor& self) {
+    if (!native_boolean_reduce(self, any_api())) {
+        return cpu_fallback::Kernel<"any", sig::any>::call(self);
+    }
+    return reduce_all_any(self, {}, false, any_api());
+}
+
+Tensor any_dim_kernel(const Tensor& self, int64_t dim, bool keepdim) {
+    if (!native_boolean_reduce(self, any_api())) {
+        return cpu_fallback::Kernel<"any.dim", sig::any__dim>::call(self, dim, keepdim);
+    }
+    return reduce_all_any(self, {dim}, keepdim, any_api());
+}
+
+Tensor any_dims_kernel(const Tensor& self, const std::optional<std::vector<int64_t>>& dim,
+                       bool keepdim) {
+    if (!native_boolean_reduce(self, any_api())) {
+        return cpu_fallback::Kernel<"any.dims", sig::any__dims>::call(self, dim, keepdim);
+    }
+    return reduce_all_any(self, dim.value_or(std::vector<int64_t>{}), keepdim, any_api());
+}
+
+} // namespace
+
+TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULogicalKernels) {
+    m.impl("where.self", static_cast<sig::where__self*>(&where_self_kernel));
+    m.impl("masked_fill", static_cast<sig::masked_fill*>(&masked_fill_scalar_kernel));
+    m.impl("masked_fill_", static_cast<sig::masked_fill_*>(&masked_fill_scalar__kernel));
+    m.impl("logical_or", static_cast<sig::logical_or*>(&logical_or_kernel));
+    m.impl("logical_or_", static_cast<sig::logical_or_*>(&logical_or__kernel));
+    m.impl("all", static_cast<sig::all*>(&all_kernel));
+    m.impl("all.dim", static_cast<sig::all__dim*>(&all_dim_kernel));
+    m.impl("all.dims", static_cast<sig::all__dims*>(&all_dims_kernel));
+    m.impl("any", static_cast<sig::any*>(&any_kernel));
+    m.impl("any.dim", static_cast<sig::any__dim*>(&any_dim_kernel));
+    m.impl("any.dims", static_cast<sig::any__dims*>(&any_dims_kernel));
+}
+
+} // namespace npu
+} // namespace tensorplay

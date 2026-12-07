@@ -1,0 +1,203 @@
+// Random operators through the Ascend operator library:
+// rand, randn, randint, bernoulli, bernoulli__p, normal_, uniform_, random_.
+
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "AscendOpApi.h"
+#include "AscendTensor.h"
+#include "CpuFallback.h"
+#include "Dispatcher.h"
+#include "Utils.h"
+#include "tensorplay/ops/KernelSignatures.h"
+
+namespace tensorplay {
+namespace npu {
+
+namespace {
+
+namespace sig = kernel_signatures;
+
+// Default seed for NPU random operators.
+constexpr int64_t kDefaultSeed = 67280421310721ULL;
+constexpr int64_t kDefaultOffset = 0;
+
+// -- rand (uniform [0, 1)) ---------------------------------------------------
+
+const OpApi& rand_api() {
+    static const OpApi api("aclnnInplaceUniform");
+    return api;
+}
+
+Tensor rand_kernel(const std::vector<int64_t>& size, ::std::optional<DType> dtype,
+                   ::std::optional<Device> device) {
+    if (!device.has_value() || !device->is_privateuse1() ||
+        !is_native_float(dtype.value_or(DType::Float32)) || !rand_api().valid()) {
+        return cpu_fallback::Kernel<"rand", sig::rand>::call(size, dtype, device);
+    }
+    const int index = index_of(*device);
+    const DType dt = dtype.value_or(DType::Float32);
+    Tensor out = empty_on(size, dt, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef outr = args.tensor(out);
+    // aclnnInplaceUniform: (selfRef, from, to, seed, offset) — in-place, no separate output.
+    rand_api().run(index, outr, 0.0, 1.0, kDefaultSeed, kDefaultOffset);
+    return out;
+}
+
+// -- randn (normal(0, 1)) ----------------------------------------------------
+
+const OpApi& randn_api() {
+    static const OpApi api("aclnnInplaceNormal");
+    return api;
+}
+
+Tensor randn_kernel(const std::vector<int64_t>& size, ::std::optional<DType> dtype,
+                    ::std::optional<Device> device) {
+    if (!device.has_value() || !device->is_privateuse1() ||
+        !is_native_float(dtype.value_or(DType::Float32)) || !randn_api().valid()) {
+        return cpu_fallback::Kernel<"randn", sig::randn>::call(size, dtype, device);
+    }
+    const int index = index_of(*device);
+    const DType dt = dtype.value_or(DType::Float32);
+    Tensor out = empty_on(size, dt, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef outr = args.tensor(out);
+    // aclnnInplaceNormal: (selfRef, mean, std, seed, offset) — in-place.
+    randn_api().run(index, outr, 0.0f, 1.0f, kDefaultSeed, kDefaultOffset);
+    return out;
+}
+
+// -- randint (uniform int [low, high)) ---------------------------------------
+
+const OpApi& randint_api() {
+    static const OpApi api("aclnnInplaceRandom");
+    return api;
+}
+
+Tensor randint_kernel(int64_t low, int64_t high, const std::vector<int64_t>& size,
+                      DType dtype, ::std::optional<Device> device) {
+    if (!device.has_value() || !device->is_privateuse1() ||
+        !is_native_float(dtype) || !randint_api().valid()) {
+        return cpu_fallback::Kernel<"randint", sig::randint>::call(low, high, size, dtype, device);
+    }
+    const int index = index_of(*device);
+    Tensor out = empty_on(size, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef outr = args.tensor(out);
+    // aclnnInplaceRandom: (selfRef, from, to, seed, offset) — in-place.
+    randint_api().run(index, outr, low, high, kDefaultSeed, kDefaultOffset);
+    return out;
+}
+
+// -- bernoulli(p=0.5) --------------------------------------------------------
+
+const OpApi& bernoulli_api() {
+    static const OpApi api("aclnnBernoulli");
+    return api;
+}
+
+Tensor bernoulli_kernel(const Tensor& self, ::std::optional<Generator> generator) {
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        !bernoulli_api().valid()) {
+        return cpu_fallback::Kernel<"bernoulli", sig::bernoulli>::call(self, generator);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    Tensor out = empty_on(self.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out);
+    // aclnnBernoulli: (self, prob, seed, offset, out) — has separate output.
+    bernoulli_api().run(index, sr, args.scalar(0.5, dtype), kDefaultSeed, kDefaultOffset, outr);
+    return out;
+}
+
+// -- bernoulli(p) -----------------------------------------------------------
+
+Tensor bernoulli_p_kernel(const Tensor& self, double p, ::std::optional<Generator> generator) {
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        !bernoulli_api().valid()) {
+        return cpu_fallback::Kernel<"bernoulli__p", sig::bernoulli__p>::call(self, p, generator);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    Tensor out = empty_on(self.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out);
+    bernoulli_api().run(index, sr, args.scalar(p, dtype), kDefaultSeed, kDefaultOffset, outr);
+    return out;
+}
+
+// -- normal_ (in-place) -----------------------------------------------------
+
+Tensor& normal___kernel(Tensor& self, double mean, double std,
+                        ::std::optional<Generator> generator) {
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        !randn_api().valid()) {
+        return cpu_fallback::Kernel<"normal_", sig::normal_>::call(self, mean, std, generator);
+    }
+    const int index = index_of(self.device());
+    if (self.numel() == 0) return self;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    // aclnnInplaceNormal: (selfRef, mean, std, seed, offset) — in-place.
+    randn_api().run(index, sr, static_cast<float>(mean), static_cast<float>(std),
+                    kDefaultSeed, kDefaultOffset);
+    return self;
+}
+
+// -- uniform_ (in-place) -----------------------------------------------------
+
+Tensor& uniform___kernel(Tensor& self, double from, double to,
+                         ::std::optional<Generator> generator) {
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        !rand_api().valid()) {
+        return cpu_fallback::Kernel<"uniform_", sig::uniform_>::call(self, from, to, generator);
+    }
+    const int index = index_of(self.device());
+    if (self.numel() == 0) return self;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    // aclnnInplaceUniform: (selfRef, from, to, seed, offset) — in-place.
+    rand_api().run(index, sr, from, to, kDefaultSeed, kDefaultOffset);
+    return self;
+}
+
+// -- random_ (in-place, uniform [0,1)) --------------------------------------
+
+Tensor& random___kernel(Tensor& self, ::std::optional<Generator> generator) {
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        !rand_api().valid()) {
+        return cpu_fallback::Kernel<"random_", sig::random_>::call(self, generator);
+    }
+    const int index = index_of(self.device());
+    if (self.numel() == 0) return self;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    rand_api().run(index, sr, 0.0, 1.0, kDefaultSeed, kDefaultOffset);
+    return self;
+}
+
+} // namespace
+
+TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPURandomKernels) {
+    m.impl("rand", static_cast<sig::rand*>(&rand_kernel));
+    m.impl("randn", static_cast<sig::randn*>(&randn_kernel));
+    m.impl("randint", static_cast<sig::randint*>(&randint_kernel));
+    m.impl("bernoulli", static_cast<sig::bernoulli*>(&bernoulli_kernel));
+    m.impl("bernoulli__p", static_cast<sig::bernoulli__p*>(&bernoulli_p_kernel));
+    m.impl("normal_", static_cast<sig::normal_*>(&normal___kernel));
+    m.impl("uniform_", static_cast<sig::uniform_*>(&uniform___kernel));
+    m.impl("random_", static_cast<sig::random_*>(&random___kernel));
+}
+
+} // namespace npu
+} // namespace tensorplay

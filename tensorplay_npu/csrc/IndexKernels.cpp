@@ -528,6 +528,210 @@ std::tuple<Tensor, Tensor> topk_kernel(const Tensor& self, int64_t k, int64_t di
     return {values, indices};
 }
 
+// -- cat --------------------------------------------------------------------
+
+// ``cat`` takes a variable number of operands through ``aclTensorList``.  A
+// one-element zero-width operand contributes nothing; the device operator
+// rejects a zero-width element, so those operands are skipped here.  Every operand must agree in type and
+// rank, as the host kernel requires.
+Tensor cat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
+    static const OpApi api("aclnnCat");
+    bool native = api.valid() && !tensors.empty();
+    for (const Tensor& t : tensors) {
+        if (!on_device(t) || !t.device().is_privateuse1()) native = false;
+    }
+    if (!native) return cpu_fallback::Kernel<"cat", sig::cat>::call(tensors, dim);
+
+    std::vector<Tensor> operands;
+    operands.reserve(tensors.size());
+    for (const Tensor& t : tensors) {
+        if (t.dim() == 1 && t.sizes()[0] == 0) continue;
+        if (t.dim() == 0 || t.dtype() != tensors[0].dtype()) {
+            return cpu_fallback::Kernel<"cat", sig::cat>::call(tensors, dim);
+        }
+        operands.push_back(t);
+    }
+    if (operands.empty()) {
+        // Every operand was a zero-length vector: the result is the same
+        // zero-length vector of the first operand's type.
+        const int index = index_of(tensors[0].device());
+        return empty_on({0}, tensors[0].dtype(), index);
+    }
+
+    const int64_t rank = operands[0].dim();
+    const int64_t axis = dim < 0 ? dim + rank : dim;
+    if (axis < 0 || axis >= rank) {
+        return cpu_fallback::Kernel<"cat", sig::cat>::call(tensors, dim);
+    }
+    std::vector<int64_t> shape = operands[0].sizes().vec();
+    int64_t width = 0;
+    for (const Tensor& t : operands) {
+        if (t.dim() != rank) {
+            return cpu_fallback::Kernel<"cat", sig::cat>::call(tensors, dim);
+        }
+        for (int64_t d = 0; d < rank; ++d) {
+            if (d != axis && t.sizes()[static_cast<size_t>(d)] != shape[static_cast<size_t>(d)]) {
+                return cpu_fallback::Kernel<"cat", sig::cat>::call(tensors, dim);
+            }
+        }
+        width += t.sizes()[static_cast<size_t>(axis)];
+    }
+    shape[static_cast<size_t>(axis)] = width;
+
+    const int index = index_of(operands[0].device());
+    const DType dtype = operands[0].dtype();
+    std::vector<Tensor> dense_operands;
+    dense_operands.reserve(operands.size());
+    for (const Tensor& t : operands) dense_operands.push_back(dense(t));
+    Tensor out = empty_on(shape, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorListRef list = args.tensor_list(dense_operands);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, list, axis, outr);
+    return out;
+}
+
+// -- index_add --------------------------------------------------------------
+
+bool native_index_add(const Tensor& self, const Tensor& index, const Tensor& source) {
+    if (!on_device(self) || !on_device(index) || !on_device(source) ||
+        !is_index_dtype(index.dtype()) || index.dim() > 1 || self.dim() == 0 ||
+        self.dtype() != source.dtype()) {
+        return false;
+    }
+    if (source.dim() == 0) return false;
+    if (source.dim() != self.dim()) return false;
+    return true;
+}
+
+Tensor index_add_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                        const Tensor& source) {
+    static const OpApi api("aclnnIndexAdd");
+    const int64_t axis = self.dim() == 0 ? 0 : (dim < 0 ? dim + self.dim() : dim);
+    bool native = native_index_add(self, index, source) && api.valid() && axis >= 0 &&
+                  axis < self.dim();
+    if (native) {
+        std::vector<int64_t> self_shape = self.sizes().vec();
+        std::vector<int64_t> source_shape = source.sizes().vec();
+        self_shape.erase(self_shape.begin() + axis);
+        source_shape.erase(source_shape.begin() + axis);
+        native = self_shape == source_shape;
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"index_add", sig::index_add>::call(self, dim, index, source);
+    }
+    const int i = index_of(self.device());
+    const Tensor base = dense(self);
+    const Tensor idx = dense(index);
+    const Tensor src = dense(source);
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), i);
+    strided_copy(out, base);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef or_ = args.tensor(out);
+    const AclTensorRef ir = args.tensor(idx);
+    const AclTensorRef sr = args.tensor(src);
+    api.run(i, or_, axis, ir, sr, args.scalar(Scalar(1), self.dtype()));
+    return out;
+}
+
+// The in-place form updates an already-dense operand directly.
+Tensor& index_add_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
+                                 const Tensor& source) {
+    static const OpApi api("aclnnIndexAdd");
+    const int64_t axis = self.dim() == 0 ? 0 : (dim < 0 ? dim + self.dim() : dim);
+    bool native = native_index_add(self, index, source) && api.valid() && axis >= 0 &&
+                  axis < self.dim() && self.is_contiguous();
+    if (native) {
+        std::vector<int64_t> self_shape = self.sizes().vec();
+        std::vector<int64_t> source_shape = source.sizes().vec();
+        self_shape.erase(self_shape.begin() + axis);
+        source_shape.erase(source_shape.begin() + axis);
+        native = self_shape == source_shape;
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"index_add_", sig::index_add_>::call(self, dim, index, source);
+    }
+    const int i = index_of(self.device());
+    const Tensor idx = dense(index);
+    const Tensor src = dense(source);
+    if (self.numel() == 0) return self;
+    AclArgs args;
+    const AclTensorRef sr_ = args.tensor(self);
+    const AclTensorRef ir = args.tensor(idx);
+    const AclTensorRef srcr = args.tensor(src);
+    api.run(i, sr_, axis, ir, srcr, args.scalar(Scalar(1), self.dtype()));
+    return self;
+}
+
+// -- index_fill -------------------------------------------------------------
+
+// ``index_fill`` writes one value into every slice named by ``index`` along
+// ``dim``.  The device operator takes the value as a scalar, so a one-element
+// tensor is read back before the launch.
+Scalar scalar_of_tensor(const Tensor& t) {
+    if (!t.device().is_privateuse1()) return t.item();
+    const Tensor packed = contiguous_on_device(t);
+    const size_t nbytes = static_cast<size_t>(packed.numel()) * elementSize(packed.dtype());
+    Tensor host = Tensor(Storage(nbytes), packed.sizes().vec(), packed.dtype());
+    copy_to_host(host.data_ptr(), packed.data_ptr(), nbytes, index_of(packed.device()));
+    return host.item();
+}
+
+bool native_index_fill(const Tensor& self, const Tensor& index, int64_t axis) {
+    return on_device(self) && on_device(index) && is_index_dtype(index.dtype()) &&
+           index.dim() <= 1 && self.dim() > 0 && axis >= 0 && axis < self.dim();
+}
+
+Tensor index_fill_scalar_out_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                                    const Scalar& value) {
+    static const OpApi api("aclnnIndexFill");
+    const int64_t axis = self.dim() == 0 ? 0 : (dim < 0 ? dim + self.dim() : dim);
+    if (!native_index_fill(self, index, axis) || !api.valid()) {
+        return cpu_fallback::Kernel<"index_fill.Scalar", sig::index_fill__Scalar>::call(
+            self, dim, index, value);
+    }
+    const int i = index_of(self.device());
+    const Tensor base = dense(self);
+    const Tensor idx = dense(index);
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), i);
+    strided_copy(out, base);
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(base);
+    const AclTensorRef ir = args.tensor(idx);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(i, selfr, axis, ir, args.scalar(value, self.dtype()), outr);
+    return out;
+}
+
+Tensor index_fill_tensor_out_kernel(const Tensor& self, int64_t dim, const Tensor& index,
+                                    const Tensor& value) {
+    return index_fill_scalar_out_kernel(self, dim, index, scalar_of_tensor(value));
+}
+
+Tensor& index_fill_scalar_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
+                                         const Scalar& value) {
+    static const OpApi api("aclnnInplaceIndexFill");
+    const int64_t axis = self.dim() == 0 ? 0 : (dim < 0 ? dim + self.dim() : dim);
+    if (!native_index_fill(self, index, axis) || !api.valid() || !self.is_contiguous()) {
+        return cpu_fallback::Kernel<"index_fill_.Scalar", sig::index_fill___Scalar>::call(
+            self, dim, index, value);
+    }
+    const int i = index_of(self.device());
+    const Tensor idx = dense(index);
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef ir = args.tensor(idx);
+    api.run(i, selfr, axis, ir, args.scalar(value, self.dtype()));
+    return self;
+}
+
+Tensor& index_fill_tensor_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
+                                         const Tensor& value) {
+    return index_fill_scalar_inplace_kernel(self, dim, index, scalar_of_tensor(value));
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
@@ -539,6 +743,15 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
     m.impl("cummin", static_cast<sig::cummin*>(&cummin_kernel));
     m.impl("gather", static_cast<sig::gather*>(&gather_kernel));
     m.impl("index_select", static_cast<sig::index_select*>(&index_select_kernel));
+    m.impl("index_add", static_cast<sig::index_add*>(&index_add_kernel));
+    m.impl("index_add_", static_cast<sig::index_add_*>(&index_add_inplace_kernel));
+    m.impl("index_fill.Scalar", static_cast<sig::index_fill__Scalar*>(&index_fill_scalar_out_kernel));
+    m.impl("index_fill.Tensor", static_cast<sig::index_fill__Tensor*>(&index_fill_tensor_out_kernel));
+    m.impl("index_fill_.Scalar",
+           static_cast<sig::index_fill___Scalar*>(&index_fill_scalar_inplace_kernel));
+    m.impl("index_fill_.Tensor",
+           static_cast<sig::index_fill___Tensor*>(&index_fill_tensor_inplace_kernel));
+    m.impl("cat", static_cast<sig::cat*>(&cat_kernel));
     m.impl("scatter.src", static_cast<sig::scatter__src*>(&scatter_src_kernel));
     m.impl("scatter.value", static_cast<sig::scatter__value*>(&scatter_value_kernel));
     m.impl("scatter_add", static_cast<sig::scatter_add*>(&scatter_add_kernel));
