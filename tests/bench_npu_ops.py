@@ -286,6 +286,22 @@ def main():
     cpu_ms, _ = bench(F.max_pool3d, x_cpu, (2, 2, 2), (2, 2, 2))
     report("max_pool3d(4,32,64,64,64)", npu_ms, cpu_ms)
 
+    x = tp.randn(4096, 4096, device="npu")
+    x_cpu = x.cpu()
+    npu_ms, _ = bench(tp.norm, x, 2.0)
+    cpu_ms, _ = bench(tp.norm, x_cpu, 2.0)
+    report("norm(4096,4096) p=2", npu_ms, cpu_ms)
+
+    y = tp.randn(4096, 4096, device="npu")
+    y_cpu = y.cpu()
+    npu_ms, _ = bench(tp.dist, x, y, 2.0)
+    cpu_ms, _ = bench(tp.dist, x_cpu, y_cpu, 2.0)
+    report("dist(4096,4096) p=2", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(tp.kthvalue, x, 2048, 1)
+    cpu_ms, _ = bench(tp.kthvalue, x_cpu, 2048, 1)
+    report("kthvalue(4096,4096) k=2048", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

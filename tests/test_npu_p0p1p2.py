@@ -1373,3 +1373,58 @@ def test_max_pool3d_with_indices():
     hn = x.clone().requires_grad_(True)
     F.max_pool3d_with_indices(hn, (2, 2, 2), (2, 2, 2))[0].sum().backward()
     close(dn.grad, hn.grad, 1e-5, "max_pool3d_with_indices grad")
+
+
+# -- P14: norms, distances and special-value rewriting ------------------------
+
+@pytest.mark.parametrize("p", [1.0, 2.0, 3.0])
+def test_norm(p):
+    x = rand(4, 6, dtype=tp.float32)
+    close(tp.norm(x.to("npu"), p), tp.norm(x, p), 1e-5, f"norm p={p}")
+    close(tp.norm(x.to("npu"), p, [1], True), tp.norm(x, p, [1], True), 1e-5,
+          f"norm dim keep p={p}")
+    close(tp.norm(x.to("npu"), p, [0, 1], False), tp.norm(x, p, [0, 1], False),
+          1e-5, f"norm all dims p={p}")
+
+
+def test_linalg_vector_norm():
+    x = rand(4, 6, dtype=tp.float32)
+    close(tp.linalg.vector_norm(x.to("npu")), tp.linalg.vector_norm(x), 1e-5,
+          "vector_norm")
+    close(tp.linalg.vector_norm(x.to("npu"), 1.0, [0], True),
+          tp.linalg.vector_norm(x, 1.0, [0], True), 1e-5, "vector_norm dim")
+    close(tp.linalg_vector_norm(x.to("npu"), 2.0, None, False, dtype=tp.float64),
+          tp.linalg_vector_norm(x, 2.0, None, False, dtype=tp.float64), 1e-5,
+          "vector_norm accumulation type")
+
+
+@pytest.mark.parametrize("p", [1.0, 2.0, 3.0])
+def test_dist(p):
+    a = rand(4, 6, dtype=tp.float32)
+    b = rand(4, 6, seed=1, dtype=tp.float32)
+    close(tp.dist(a.to("npu"), b.to("npu"), p), tp.dist(a, b, p), 1e-5,
+          f"dist p={p}")
+
+
+def test_nan_to_num():
+    x = tp.tensor([float("nan"), float("inf"), float("-inf"), 1.5, -2.0])
+    close(tp.nan_to_num(x.to("npu")), tp.nan_to_num(x), 1e-5, "nan_to_num")
+    close(tp.nan_to_num(x.to("npu"), 1.5, 20.0, -20.0),
+          tp.nan_to_num(x, 1.5, 20.0, -20.0), 1e-5, "nan_to_num explicit")
+    d = x.clone().to("npu")
+    d.nan_to_num_()
+    h = x.clone()
+    h.nan_to_num_()
+    close(d, h, 1e-5, "nan_to_num_")
+
+
+def test_kthvalue():
+    x = rand(4, 6, dtype=tp.float32)
+    vn, inn = tp.kthvalue(x.to("npu"), 3, 1)
+    vh, ih = tp.kthvalue(x, 3, 1)
+    close(vn, vh, 1e-5, "kthvalue values")
+    same(inn, ih, "kthvalue indices")
+    vn, inn = tp.kthvalue(x.to("npu"), 2, 0, True)
+    vh, ih = tp.kthvalue(x, 2, 0, True)
+    close(vn, vh, 1e-5, "kthvalue keepdim values")
+    same(inn, ih, "kthvalue keepdim indices")
