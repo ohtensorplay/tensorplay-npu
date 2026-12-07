@@ -124,7 +124,7 @@ print(z.cpu().shape, float(loss.cpu()))
 | Blas | `mm`、`addmm`、`bmm`、`matmul`、`linear`（原地读转置）、`dot`、`vdot`、`inverse` |
 | 卷积与采样 | `conv2d`、2 维和 3 维的 max/average/adaptive 池化及反向、上采样、`embedding` 及反向、2 维和 3 维 `grid_sample` 及反向、`im2col`/`col2im` |
 | 损失 | `smooth_l1_loss`、`l1_loss`、`soft_margin_loss`、`kl_div`、`binary_cross_entropy`（普通、带权、logit 融合）、均方误差反向及交叉熵 / `nll_loss` 族 |
-| 归一化 | `rms_norm`（含 `_fused_rms_norm` 及其反向）、`native_layer_norm` 及反向、`group_norm` / `native_group_norm` 及反向、`nll_loss` / `nll_loss_forward` / `nll_loss_backward`（channel-first 1–5 维） |
+| 归一化 | `rms_norm`（含 `_fused_rms_norm` 及其反向）、`native_layer_norm` 及反向、`batch_norm` / `native_batch_norm`、`group_norm` / `native_group_norm` 及反向、`nll_loss` / `nll_loss_forward` / `nll_loss_backward`（channel-first 1–5 维） |
 | 索引 | `argmax`/`argmin`、`gather`、`index_select`、`scatter.src`/`.value`、`scatter_add`、`scatter_reduce`（`sum`/`prod` 在设备，`amin`/`amax` 在主机）、`cumsum`/`cumprod`、`cummax`/`cummin`、`sort`/`topk`、`take`、`index_copy`、`gcd`、`median`/`nanmedian` |
 | 形状 | `expand`、`diagonal`、`diag`/`diag_embed`、`trace`、`tril`/`triu`（含原地）、`roll`、`repeat`、`constant_pad_nd`、`flip`、`channel_shuffle`、`stack`、`fill_diagonal_` |
 | 归约 | `sum`、`mean`、`softmax`/`log_softmax` 及反向，`max`/`min`/`prod`/`var`/`std`/`amax`/`amin`/`aminmax` |
