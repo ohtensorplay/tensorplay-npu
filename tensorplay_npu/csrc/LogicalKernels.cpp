@@ -395,6 +395,34 @@ Tensor& logical_not__kernel(Tensor& self) {
     return self;
 }
 
+// -- isnan / isinf -----------------------------------------------------------
+
+// A value that differs from itself is not a number.  The comparison reports
+// equality element by element and the negation flips it, so the answer comes
+// from two device operators and never leaves the device.
+Tensor isnan_kernel(const Tensor& self) {
+    if (!device_operand(self) || !is_native_float(self.dtype()) || self.dim() == 0) {
+        return cpu_fallback::Kernel<"isnan", sig::isnan>::call(self);
+    }
+    return logical_not_kernel(self.eq(self));
+}
+
+Tensor isinf_kernel(const Tensor& self) {
+    static const OpApi api("aclnnIsInf");
+    const bool native = device_operand(self) && is_native_float(self.dtype()) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"isinf", sig::isinf>::call(self);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), DType::Bool, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, outr);
+    return out;
+}
+
 // -- isfinite / isclose ------------------------------------------------------
 
 Tensor isfinite_kernel(const Tensor& self) {
@@ -587,6 +615,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULogicalKernels) {
     m.impl("bitwise_not_", static_cast<sig::bitwise_not_*>(&bitwise_not__kernel));
     m.impl("logical_and_", static_cast<sig::logical_and_*>(&logical_and__kernel));
     m.impl("logical_not_", static_cast<sig::logical_not_*>(&logical_not__kernel));
+    m.impl("isnan", static_cast<sig::isnan*>(&isnan_kernel));
+    m.impl("isinf", static_cast<sig::isinf*>(&isinf_kernel));
     m.impl("isfinite", static_cast<sig::isfinite*>(&isfinite_kernel));
     m.impl("isposinf", static_cast<sig::isposinf*>(&isposinf_kernel));
     m.impl("isneginf", static_cast<sig::isneginf*>(&isneginf_kernel));

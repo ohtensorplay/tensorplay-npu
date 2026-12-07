@@ -651,6 +651,36 @@ std::tuple<Tensor, Tensor> topk_kernel(const Tensor& self, int64_t k, int64_t di
     return {values, indices};
 }
 
+// -- argsort ----------------------------------------------------------------
+
+// The positions that would sort each row, without producing the sorted values
+// themselves.  The operator answers directly, so the values of the sort path
+// are never materialised.
+Tensor argsort_kernel(const Tensor& self, int64_t dim, bool descending) {
+    static const OpApi api("aclnnArgsort");
+    const bool bfloat = self.dtype() == DType::BFloat16;
+    bool native = on_device(self) && api.valid() && self.numel() > 0 &&
+                  (bfloat || sortable(self.dtype()));
+    if (native) {
+        const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+        native = axis >= 0 && axis < self.dim();
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"argsort", sig::argsort>::call(self, dim, descending);
+    }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    const int i = index_of(self.device());
+    const Tensor dense_self = dense(self);
+    const Tensor x = bfloat ? cast_on_device(dense_self, DType::Float32) : dense_self;
+    Tensor indices = empty_on(self.sizes().vec(), DType::Int64, i);
+    if (indices.numel() == 0) return indices;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef ir = args.tensor(indices);
+    api.run(i, xr, axis, descending, ir);
+    return indices;
+}
+
 // -- cat --------------------------------------------------------------------
 
 // ``cat`` takes a variable number of operands through ``aclTensorList``.  A
@@ -713,6 +743,16 @@ Tensor cat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     const AclTensorRef outr = args.tensor(out);
     api.run(index, list, axis, outr);
     return out;
+}
+
+// The two legacy spellings of concatenation take the same operands and the
+// same axis as the current one, so they share its kernel.
+Tensor concat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
+    return cat_kernel(tensors, dim);
+}
+
+Tensor concatenate_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
+    return cat_kernel(tensors, dim);
 }
 
 // -- index_add --------------------------------------------------------------
@@ -1113,6 +1153,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
     m.impl("scatter_reduce_.two",
            static_cast<sig::scatter_reduce___two*>(&scatter_reduce_two__kernel));
     m.impl("gcd", static_cast<sig::gcd*>(&gcd_kernel));
+    m.impl("argsort", static_cast<sig::argsort*>(&argsort_kernel));
+    m.impl("concat", static_cast<sig::concat*>(&concat_kernel));
+    m.impl("concatenate", static_cast<sig::concatenate*>(&concatenate_kernel));
     m.impl("sort", static_cast<sig::sort*>(&sort_kernel));
     m.impl("sort.stable", static_cast<sig::sort__stable*>(&sort_stable_kernel));
     m.impl("searchsorted.Tensor",

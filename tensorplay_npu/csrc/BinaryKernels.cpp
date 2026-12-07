@@ -475,6 +475,27 @@ Tensor& fmod__scalar_kernel(Tensor& self, const Scalar& other) {
     return cpu_fallback::Kernel<"fmod_.Scalar", sig::fmod___Scalar>::call(self, other);
 }
 
+// -- heaviside -----------------------------------------------------------------------------------------------------------------
+
+// A step whose value at zero is supplied by the second operand; the two
+// operands broadcast against each other like any elementwise pair.
+Tensor heaviside_kernel(const Tensor& self, const Tensor& values) {
+    static const OpApi api("aclnnHeaviside");
+    if (auto r = pair_result(self, values, api, std::nullopt, std::nullopt)) return *r;
+    return cpu_fallback::Kernel<"heaviside", sig::heaviside>::call(self, values);
+}
+
+Tensor& heaviside__kernel(Tensor& self, const Tensor& values) {
+    static const OpApi api("aclnnHeaviside");
+    if (auto r = pair_result(self, values, api, std::nullopt, std::nullopt)) {
+        if (r->sizes().vec() == self.sizes().vec() && r->dtype() == self.dtype()) {
+            strided_copy(self, *r);
+            return self;
+        }
+    }
+    return cpu_fallback::Kernel<"heaviside_", sig::heaviside_>::call(self, values);
+}
+
 Tensor remainder_tensor_kernel(const Tensor& self, const Tensor& other) {
     static const OpApi api("aclnnRemainderTensorTensor");
     if (auto r = pair_result(self, other, api, std::nullopt, std::nullopt)) return *r;
@@ -1743,6 +1764,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("fmod_.Tensor", static_cast<sig::fmod___Tensor*>(&fmod__tensor_kernel));
     m.impl("fmod_.Scalar", static_cast<sig::fmod___Scalar*>(&fmod__scalar_kernel));
     m.impl("remainder.Tensor", static_cast<sig::remainder__Tensor*>(&remainder_tensor_kernel));
+    m.impl("heaviside", static_cast<sig::heaviside*>(&heaviside_kernel));
+    m.impl("heaviside_", static_cast<sig::heaviside_*>(&heaviside__kernel));
     m.impl("remainder.Scalar", static_cast<sig::remainder__Scalar*>(&remainder_scalar_kernel));
     m.impl("remainder.Scalar_Tensor",
            static_cast<sig::remainder__Scalar_Tensor*>(&remainder_scalar_tensor_kernel));

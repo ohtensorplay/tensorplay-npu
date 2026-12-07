@@ -102,6 +102,10 @@ TP_NPU_UNARY(exp2, "aclnnExp2", exp2)
 TP_NPU_UNARY(frac, "aclnnFrac", frac)
 TP_NPU_UNARY(reciprocal, "aclnnReciprocal", reciprocal)
 TP_NPU_UNARY(erfinv, "aclnnErfinv", erfinv)
+// Squares, and the two logarithmic gamma spellings.
+TP_NPU_UNARY(square, "aclnnSquare", square)
+TP_NPU_UNARY(lgamma, "aclnnLgamma", lgamma)
+TP_NPU_UNARY(digamma, "aclnnDigamma", digamma)
 // ``sgn`` agrees with ``sign`` for real values, which is all the device takes.
 TP_NPU_UNARY(sgn, "aclnnSign", sgn)
 #undef TP_NPU_UNARY
@@ -165,9 +169,30 @@ TP_NPU_UNARY_INPLACE(exp2, "aclnnInplaceExp2", "aclnnExp2", exp2)
 TP_NPU_UNARY_INPLACE(frac, "aclnnInplaceFrac", "aclnnFrac", frac)
 TP_NPU_UNARY_INPLACE(reciprocal, "aclnnInplaceReciprocal", "aclnnReciprocal", reciprocal)
 TP_NPU_UNARY_INPLACE(erfinv, "aclnnInplaceErfinv", "aclnnErfinv", erfinv)
+TP_NPU_UNARY_INPLACE(square, "", "aclnnSquare", square)
+TP_NPU_UNARY_INPLACE(lgamma, "", "aclnnLgamma", lgamma)
+TP_NPU_UNARY_INPLACE(digamma, "", "aclnnDigamma", digamma)
 TP_NPU_UNARY_INPLACE(sgn, "", "aclnnSign", sgn)
 TP_NPU_UNARY_INPLACE(silu, "", "aclnnSilu", silu)
 #undef TP_NPU_UNARY_INPLACE
+
+// ``signbit`` reports whether the sign bit of each element is set, so its
+// result is boolean and the type does not follow the operand.
+Tensor signbit_kernel(const Tensor& self) {
+    static const OpApi api("aclnnSignbit");
+    if (!native_operand(self) || self.dim() == 0 || !api.valid()) {
+        return cpu_fallback::Kernel<"signbit", sig::signbit>::call(self);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = compute_operand(self, self.dtype());
+    Tensor out = empty_on(x.sizes().vec(), DType::Bool, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef input = args.tensor(x);
+    const AclTensorRef result = args.tensor(out);
+    api.run(index, input, result);
+    return out;
+}
 
 Tensor& relu__kernel(Tensor& self) {
     static const OpApi inplace("aclnnInplaceRelu");
@@ -426,6 +451,13 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
     m.impl("erf", static_cast<sig::erf*>(&erf_kernel));
     m.impl("erfc", static_cast<sig::erfc*>(&erfc_kernel));
     m.impl("sinc", static_cast<sig::sinc*>(&sinc_kernel));
+    m.impl("square", static_cast<sig::square*>(&square_kernel));
+    m.impl("square_", static_cast<sig::square_*>(&square__kernel));
+    m.impl("lgamma", static_cast<sig::lgamma*>(&lgamma_kernel));
+    m.impl("lgamma_", static_cast<sig::lgamma_*>(&lgamma__kernel));
+    m.impl("digamma", static_cast<sig::digamma*>(&digamma_kernel));
+    m.impl("digamma_", static_cast<sig::digamma_*>(&digamma__kernel));
+    m.impl("signbit", static_cast<sig::signbit*>(&signbit_kernel));
     m.impl("exp2", static_cast<sig::exp2*>(&exp2_kernel));
     m.impl("frac", static_cast<sig::frac*>(&frac_kernel));
     m.impl("reciprocal", static_cast<sig::reciprocal*>(&reciprocal_kernel));
