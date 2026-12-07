@@ -1,6 +1,7 @@
 // Reductions (sum, mean) and softmax / log-softmax with their backward
 // kernels, through the Ascend operator library.
 
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -8,6 +9,7 @@
 #include "AscendTensor.h"
 #include "CpuFallback.h"
 #include "Dispatcher.h"
+#include "Utils.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
 namespace tensorplay {
@@ -16,6 +18,8 @@ namespace npu {
 namespace {
 
 namespace sig = kernel_signatures;
+
+Tensor dense(const Tensor& t) { return t.is_contiguous() ? t : contiguous_on_device(t); }
 
 const OpApi& sum_api() {
     static const OpApi api("aclnnReduceSum");
@@ -677,6 +681,115 @@ Tensor logsumexp_kernel(const Tensor& self, const std::vector<int64_t>& dim, boo
     return reduction_result(result, plan, keepdim);
 }
 
+// -- norm / linalg.vector_norm / dist ---------------------------------------
+
+const OpApi& norm_api() {
+    static const OpApi api("aclnnNorm");
+    return api;
+}
+
+const OpApi& linalg_norm_api() {
+    static const OpApi api("aclnnLinalgVectorNorm");
+    return api;
+}
+
+// ``ord`` over ``dim`` (all when empty).  The two norm spellings take
+// different operators: the plain form leaves the accumulation type to the
+// operand, while the linalg form names it, so a lower-precision operand can
+// produce a wider result.
+std::optional<Tensor> norm_on_device(const Tensor& self, const Scalar& ord,
+                                     const std::vector<int64_t>& dim, bool keepdim,
+                                     DType out_dtype, const OpApi& api, bool naming_type) {
+    if (!self.device().is_privateuse1() || !api.valid() || self.dim() == 0 ||
+        self.dim() > kMaxAclDims || !is_native_float(self.dtype()) ||
+        !is_native_float(out_dtype) || has_negative_stride(self)) {
+        return std::nullopt;
+    }
+    aclDataType acl_out = ACL_DT_UNDEFINED;
+    if (!acl_dtype_of(out_dtype, &acl_out)) return std::nullopt;
+    const int index = index_of(self.device());
+    const ReducePlan plan = plan_reduction(self, dim, "norm");
+    Tensor out = empty_on(plan.keep_shape, out_dtype, index);
+    if (out.numel() == 0) return reduction_result(out, plan, keepdim);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(dense(self));
+    const AclIntArrayRef dimsr = args.ints(plan.axes);
+    const AclTensorRef outr = args.tensor(out);
+    DType ord_dtype = ord.dtype();
+    aclDataType ord_probe = ACL_DT_UNDEFINED;
+    if (!acl_dtype_of(ord_dtype, &ord_probe)) ord_dtype = DType::Float32;
+    const AclScalarRef ordr = args.scalar(ord, ord_dtype);
+    if (naming_type) {
+        api.run(index, xr, ordr, dimsr, true, acl_out, outr);
+    } else {
+        api.run(index, xr, ordr, dimsr, true, outr);
+    }
+    return reduction_result(out, plan, keepdim);
+}
+
+Tensor norm_kernel(const Tensor& self, double p) {
+    if (auto r = norm_on_device(self, Scalar(p), {}, false, self.dtype(), norm_api(), false)) {
+        return *r;
+    }
+    return cpu_fallback::Kernel<"norm", sig::norm>::call(self, p);
+}
+
+Tensor norm_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, double p,
+                       bool keepdim) {
+    if (auto r = norm_on_device(self, Scalar(p), dim, keepdim, self.dtype(), norm_api(), false)) {
+        return *r;
+    }
+    return cpu_fallback::Kernel<"norm.dim", sig::norm__dim>::call(self, dim, p, keepdim);
+}
+
+// A requested accumulation type wins over the operand's own type.
+DType norm_out_dtype(const Tensor& self, DType dtype) {
+    return dtype == DType::Undefined ? self.dtype() : dtype;
+}
+
+Tensor linalg_vector_norm_kernel(const Tensor& self, const Scalar& ord,
+                                 const std::optional<std::vector<int64_t>>& dim, bool keepdim,
+                                 std::optional<DType> dtype) {
+    const DType out = norm_out_dtype(self, dtype.value_or(DType::Undefined));
+    const std::vector<int64_t> dims = dim.value_or(std::vector<int64_t>{});
+    if (auto r = norm_on_device(self, ord, dims, keepdim, out, linalg_norm_api(), true)) return *r;
+    return cpu_fallback::Kernel<"linalg_vector_norm",
+                                sig::linalg_vector_norm>::call(self, ord, dim, keepdim, dtype);
+}
+
+// ``self - other`` over the broadcast shape, the operand ``dist`` reduces.
+std::optional<Tensor> broadcast_sub(const Tensor& a, const Tensor& b) {
+    static const OpApi api("aclnnSub");
+    if (!a.device().is_privateuse1() || !b.device().is_privateuse1() ||
+        a.dtype() != b.dtype() || !is_native_float(a.dtype()) || !api.valid()) {
+        return std::nullopt;
+    }
+    if (a.dim() > kMaxAclDims || b.dim() > kMaxAclDims || has_negative_stride(a) ||
+        has_negative_stride(b)) {
+        return std::nullopt;
+    }
+    const std::vector<int64_t> shape = broadcast_shapes(a.sizes(), b.sizes());
+    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    const int index = index_of(a.device());
+    Tensor out = empty_on(shape, a.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ar = args.tensor(dense(a));
+    const AclTensorRef br = args.tensor(dense(b));
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, ar, br, args.scalar(Scalar(1), a.dtype()), outr);
+    return out;
+}
+
+Tensor dist_kernel(const Tensor& self, const Tensor& other, const Scalar& p) {
+    if (auto diff = broadcast_sub(self, other)) {
+        if (auto r = norm_on_device(*diff, p, {}, false, diff->dtype(), norm_api(), false)) {
+            return *r;
+        }
+    }
+    return cpu_fallback::Kernel<"dist", sig::dist>::call(self, other, p);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
@@ -707,6 +820,11 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
     m.impl("aminmax", static_cast<sig::aminmax*>(&aminmax_kernel));
     m.impl("_aminmax", static_cast<sig::_aminmax*>(&aminmax_all_kernel));
     m.impl("logsumexp", static_cast<sig::logsumexp*>(&logsumexp_kernel));
+    m.impl("norm", static_cast<sig::norm*>(&norm_kernel));
+    m.impl("norm.dim", static_cast<sig::norm__dim*>(&norm_dim_kernel));
+    m.impl("linalg_vector_norm",
+           static_cast<sig::linalg_vector_norm*>(&linalg_vector_norm_kernel));
+    m.impl("dist", static_cast<sig::dist*>(&dist_kernel));
 }
 
 } // namespace npu
