@@ -967,9 +967,11 @@ bool searchsorted_side_right(bool right, const std::optional<std::string>& side)
     return side.has_value() ? *side == "right" : right;
 }
 
-// The sorted axis is the innermost one, so the search values carry the same
-// leading axes as the sequence; their last axis may differ.
+// The sorted axis is the innermost one, so either the sequence is a single
+// line, or the search values carry the same leading axes as the sequence;
+// their last axis may differ in both cases.
 bool searchsorted_shape_ok(const Tensor& sorted_sequence, const Tensor& self) {
+    if (sorted_sequence.dim() == 1) return true;
     if (sorted_sequence.dim() != self.dim()) return false;
     for (int64_t d = 0; d + 1 < sorted_sequence.dim(); ++d) {
         if (sorted_sequence.sizes()[static_cast<size_t>(d)] !=
@@ -1045,6 +1047,40 @@ Tensor searchsorted_scalar_kernel(const Tensor& sorted_sequence, const Scalar& s
     return out.view({});
 }
 
+// -- bucketize ---------------------------------------------------------------
+
+// The bucket index of each value in a single sorted line of boundaries; the
+// line is the search sequence of the sorted search above.
+bool bucketize_ready(const Tensor& boundaries) {
+    return on_device(boundaries) && boundaries.dim() == 1 &&
+           searchsorted_dtype(boundaries.dtype());
+}
+
+Tensor bucketize_tensor_kernel(const Tensor& self, const Tensor& boundaries, bool out_int32,
+                               bool right) {
+    static const OpApi api("aclnnSearchSorted");
+    const bool native = api.valid() && bucketize_ready(boundaries) && on_device(self) &&
+                        self.dtype() == boundaries.dtype();
+    if (!native) {
+        return cpu_fallback::Kernel<"bucketize.Tensor", sig::bucketize__Tensor>::call(
+            self, boundaries, out_int32, right);
+    }
+    return searchsorted_tensor_kernel(boundaries, self, out_int32, right, std::nullopt,
+                                      std::nullopt);
+}
+
+Tensor bucketize_scalar_kernel(const Scalar& self, const Tensor& boundaries, bool out_int32,
+                               bool right) {
+    static const OpApi api("aclnnSearchSorteds");
+    const bool native = api.valid() && bucketize_ready(boundaries);
+    if (!native) {
+        return cpu_fallback::Kernel<"bucketize.Scalar", sig::bucketize__Scalar>::call(
+            self, boundaries, out_int32, right);
+    }
+    return searchsorted_scalar_kernel(boundaries, self, out_int32, right, std::nullopt,
+                                      std::nullopt);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
@@ -1083,6 +1119,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
            static_cast<sig::searchsorted__Tensor*>(&searchsorted_tensor_kernel));
     m.impl("searchsorted.Scalar",
            static_cast<sig::searchsorted__Scalar*>(&searchsorted_scalar_kernel));
+    m.impl("bucketize.Tensor", static_cast<sig::bucketize__Tensor*>(&bucketize_tensor_kernel));
+    m.impl("bucketize.Scalar", static_cast<sig::bucketize__Scalar*>(&bucketize_scalar_kernel));
     m.impl("topk", static_cast<sig::topk*>(&topk_kernel));
     m.impl("take", static_cast<sig::take*>(&take_kernel));
     m.impl("index_copy", static_cast<sig::index_copy*>(&index_copy_kernel));
