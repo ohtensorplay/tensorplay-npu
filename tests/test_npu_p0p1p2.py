@@ -2263,3 +2263,45 @@ def test_adaptive_pool_gradients():
     (gp,) = tp.autograd.grad(got.sum(), [xn])
     (wp,) = tp.autograd.grad(want.sum(), [cpu])
     close(gp, wp, 1e-5, "adaptive max pool2d grad")
+
+# -- P35: one-dimensional convolution and the rank-agnostic entry -------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_conv1d(dtype, tol):
+    x = rand(2, 3, 9, dtype=dtype)
+    w = rand(4, 3, 3, seed=1, dtype=dtype)
+    b = rand(4, seed=2, dtype=dtype)
+    xn, wn, bn = x.to("npu"), w.to("npu"), b.to("npu")
+    for kwargs in ({}, {"stride": 2, "padding": 1}, {"dilation": 2},
+                   {"padding": (2,)}):
+        close(F.conv1d(xn, wn, bn, **kwargs), F.conv1d(x, w, b, **kwargs),
+              tol, f"conv1d {kwargs}")
+    close(F.conv1d(xn, wn), F.conv1d(x, w), tol, "conv1d without bias")
+    close(F.conv1d(xn, wn, bn, stride=3, padding=2, dilation=1),
+          F.conv1d(x, w, b, stride=3, padding=2, dilation=1), tol,
+          "conv1d read in step")
+
+
+def test_conv1d_groups():
+    x = rand(2, 4, 9)
+    w = rand(4, 2, 3, seed=1)
+    b = rand(4, seed=2)
+    close(F.conv1d(x.to("npu"), w.to("npu"), b.to("npu"), groups=2),
+          F.conv1d(x, w, b, groups=2), 1e-5, "conv1d groups")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_convolution_ranks(dtype, tol):
+    cases = [
+        ((2, 3, 9), (4, 3, 3), [2], [1], [1]),
+        ((2, 3, 7, 9), (4, 3, 3, 3), [1, 2], [1, 0], [1, 1]),
+        ((2, 3, 5, 7, 9), (4, 3, 2, 2, 2), [1, 1, 2], [0, 1, 0], [1, 1, 1]),
+    ]
+    for shape, wshape, stride, padding, dilation in cases:
+        x = rand(*shape, dtype=dtype)
+        w = rand(*wshape, seed=1, dtype=dtype)
+        b = rand(wshape[0], seed=2, dtype=dtype)
+        want = tp.convolution(x, w, b, stride, padding, dilation, False, [], 1)
+        got = tp.convolution(x.to("npu"), w.to("npu"), b.to("npu"),
+                             stride, padding, dilation, False, [], 1)
+        close(got, want, tol, f"convolution {len(shape) - 2}d")
