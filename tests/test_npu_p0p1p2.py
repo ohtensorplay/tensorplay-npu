@@ -2351,3 +2351,75 @@ def test_conv_transpose_groups_and_dilation():
     want = tp.convolution(x, w, None, [2], [1], [1], True, [1], 1)
     got = tp.convolution(x.to("npu"), w.to("npu"), None, [2], [1], [1], True, [1], 1)
     close(got, want, 1e-5, "convolution transposed")
+
+# -- P37: non-finite predicates, sort positions, concat and new unary maths ---
+
+def test_nan_inf_predicates():
+    x = tp.tensor([1.0, -1.0, float("inf"), float("-inf"), float("nan"), 0.0])
+    xn = x.to("npu")
+    for op in ("isnan", "isinf"):
+        got = getattr(xn, op)()
+        assert got.device.type == "npu"
+        assert got.dtype == tp.bool
+        same(got, getattr(x, op)(), op)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_argsort(dtype, tol):
+    x = rand(3, 5, dtype=dtype)
+    xn = x.to("npu")
+    for dim, desc in ((1, False), (0, False), (-1, True), (1, True)):
+        got = tp.argsort(xn, dim, desc)
+        assert got.device.type == "npu"
+        assert got.dtype == tp.int64
+        same(got, tp.argsort(x, dim, desc), f"argsort dim={dim} desc={desc}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_concat_names(dtype, tol):
+    a = rand(2, 3, dtype=dtype)
+    b = rand(2, 3, seed=1, dtype=dtype)
+    an, bn = a.to("npu"), b.to("npu")
+    close(tp.concat([an, bn], 1), tp.concat([a, b], 1), tol, "concat")
+    close(tp.concatenate([an, bn], 0), tp.concatenate([a, b], 0), tol, "concatenate")
+    close(tp.concatenate([an, bn], -1), tp.concatenate([a, b], -1), tol,
+          "concatenate last dim")
+
+
+@pytest.mark.parametrize("op", ["square", "lgamma", "digamma"])
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_new_unary_maths(op, dtype, tol):
+    tp.manual_seed(0)
+    x = tp.rand(8, 16, dtype=dtype).mul(2).add(1.5)  # [1.5, 3.5]
+    xn = x.to("npu")
+    close(getattr(xn, op)(), getattr(x, op)(), tol, op)
+    got = xn.clone()
+    want = x.clone()
+    getattr(got, op + "_")()
+    getattr(want, op + "_")()
+    close(got, want, tol, op + "_")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_signbit(dtype, tol):
+    tp.manual_seed(0)
+    x = rand(8, 16, dtype=dtype).sub(0.5)
+    xn = x.to("npu")
+    got = xn.signbit()
+    assert got.device.type == "npu"
+    assert got.dtype == tp.bool
+    same(got, x.signbit(), "signbit")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_heaviside(dtype, tol):
+    tp.manual_seed(0)
+    x = tp.randint(-2, 3, (4, 6)).to(dtype)
+    values = rand(4, 6, seed=1, dtype=dtype)
+    xn, vn = x.to("npu"), values.to("npu")
+    close(tp.heaviside(xn, vn), tp.heaviside(x, values), tol, "heaviside")
+    got = xn.clone()
+    got.heaviside_(vn)
+    want = x.clone()
+    want.heaviside_(values)
+    close(got, want, tol, "heaviside_")

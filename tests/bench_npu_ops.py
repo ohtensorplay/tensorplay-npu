@@ -466,6 +466,16 @@ def main():
     cpu_ms, _ = bench(tp.bucketize, vals, bnd)
     report("bucketize 1e6 in 1e6", npu_ms, cpu_ms)
 
+    npu_ms, _ = bench(tp.argsort, vals_npu.view(1000, 1000), 1)
+    cpu_ms, _ = bench(tp.argsort, vals.view(1000, 1000), 1)
+    report("argsort(1000,1000)", npu_ms, cpu_ms)
+
+    xl = tp.randn(4, 512, 512, device="npu").abs()
+    xl_cpu = xl.cpu()
+    npu_ms, _ = bench(tp.lgamma, xl)
+    cpu_ms, _ = bench(tp.lgamma, xl_cpu)
+    report("lgamma(4,512,512)", npu_ms, cpu_ms)
+
     npu_ms, _ = bench(tp._foreach_lerp, params, grads, 0.01)
     cpu_ms, _ = bench(tp._foreach_lerp, params_cpu, grads_cpu, 0.01)
     report("foreach_lerp 64 x (1024,1024)", npu_ms, cpu_ms)
