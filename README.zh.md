@@ -117,17 +117,36 @@ print(z.cpu().shape, float(loss.cpu()))
 | 类别 | 算子 |
 | --- | --- |
 | 内存 | `empty`、`*_like`、`empty.memory_format`、`copy_`（主机/设备、类型转换、广播）、`fill_`、`zero_`、`clone`、`contiguous`、`item` |
-| 二元 | `add`/`sub`/`mul`/`div`（广播、原地、标量形式）、`pow`（张量-标量）、`rsub` |
-| 一元 | `exp`、`log`、`sqrt`、`rsqrt`、`neg`、`abs`、`relu`、`sigmoid`、`tanh`、`silu`、`gelu` 及其反向内核 |
-| Blas | `mm`、`addmm`、`bmm`、`matmul`、`linear`（原地读转置） |
+| 二元 | `add`/`sub`/`mul`/`div`（广播、原地、标量形式）、`pow`（张量-标量）、`rsub`、`maximum`/`minimum`、钳位族、`logaddexp`/`logaddexp2`、`addr` |
+| 一元 | `exp`、`log`、`sqrt`、`rsqrt`、`neg`、`abs`、`relu`、`sigmoid`、`tanh`、`silu`、`gelu` 及其反向内核，另有 `exp2`/`frac`/`reciprocal`/`erfinv`/`sgn` 及每个逐元素算子的原地形式 |
+| 激活 | `elu`、`celu`、`leaky_relu`、`mish`、`selu`、`relu6`、`hardsigmoid`、`hardswish`、`hardtanh`、`threshold`、`softplus`、`softshrink`、`hardshrink` 及其反向与原地形式 |
+| 逻辑 | `logical_and`/`or`/`xor`/`not`（含原地）、`bitwise_not`、`isfinite`、`isclose`、`all`/`any` |
+| Blas | `mm`、`addmm`、`bmm`、`matmul`、`linear`（原地读转置）、`dot`、`vdot`、`inverse` |
+| 卷积与采样 | `conv2d`、2 维和 3 维的 max/average/adaptive 池化及反向、上采样、`embedding` 及反向、`grid_sample`、`im2col`/`col2im` |
+| 损失 | `smooth_l1_loss`、`l1_loss`、`soft_margin_loss`、`kl_div`、`binary_cross_entropy`（普通、带权、logit 融合）、均方误差反向及交叉熵 / `nll_loss` 族 |
 | 归一化 | `rms_norm`（含 `_fused_rms_norm` 及其反向）、`native_layer_norm` 及反向、`nll_loss` / `nll_loss_forward` / `nll_loss_backward`（channel-first 1–5 维） |
-| 索引 | `argmax`/`argmin`、`gather`、`index_select`、`scatter.src`/`.value`、`scatter_add`、`scatter_reduce`（`sum`/`prod` 在设备，`amin`/`amax` 在主机）、`cumsum`/`cumprod`、`cummax`/`cummin`、`sort`/`topk`、`gcd` |
-| 归约 | `sum`、`mean`、`softmax`/`log_softmax` 及反向 |
+| 索引 | `argmax`/`argmin`、`gather`、`index_select`、`scatter.src`/`.value`、`scatter_add`、`scatter_reduce`（`sum`/`prod` 在设备，`amin`/`amax` 在主机）、`cumsum`/`cumprod`、`cummax`/`cummin`、`sort`/`topk`、`take`、`index_copy`、`gcd`、`median`/`nanmedian` |
+| 形状 | `expand`、`diagonal`、`diag`/`diag_embed`、`trace`、`tril`/`triu`（含原地）、`roll`、`repeat`、`constant_pad_nd`、`flip`、`channel_shuffle`、`stack`、`fill_diagonal_` |
+| 归约 | `sum`、`mean`、`softmax`/`log_softmax` 及反向，`max`/`min`/`prod`/`var`/`std`/`amax`/`amin`/`aminmax` |
 | 性能剖析 | 逐算子设备时间、设备内存事件 |
 
 设备以 `float32`、`float16` 和 `bfloat16` 计算。其余算子通过
 `cpu_fallback::register_host_fallbacks` 在主机上运行，因此**任何模型都能跑通**；
 设备不支持的数据类型（整数、`float64`、`bool`）同样走主机路径。
+
+仍在主机上运行的算子可以统计出来，作为上机验收时查找剩余缺口的依据：
+
+```python
+import tensorplay_npu
+
+tensorplay_npu.set_host_call_counting()
+tensorplay_npu.reset_host_call_counts()
+run_your_model()
+for name, count in tensorplay_npu.host_call_counts():
+    print(f"{name:40s} {count}")
+```
+
+每条记录是一个尚无原生内核的算子，按调用次数排序；计数在下次重置前持续累积。
 
 ## 自定义算子（Ascend C）
 
