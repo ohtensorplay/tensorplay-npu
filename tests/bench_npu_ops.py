@@ -364,6 +364,16 @@ def main():
     cpu_ms, _ = bench(tp.pdist, px_cpu, 2.0)
     report("pdist(4096,256)", npu_ms, cpu_ms)
 
+    pd = tp.randn(8, 16, 128, 128, device="npu")
+    pd_cpu = pd.cpu()
+    npu_ms, _ = bench(F.pad, pd, (2, 2, 2, 2), mode="replicate")
+    cpu_ms, _ = bench(F.pad, pd_cpu, (2, 2, 2, 2), mode="replicate")
+    report("replication_pad2d(8,16,128,128) +2", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(F.pad, pd, (2, 2, 2, 2), mode="reflect")
+    cpu_ms, _ = bench(F.pad, pd_cpu, (2, 2, 2, 2), mode="reflect")
+    report("reflection_pad2d(8,16,128,128) +2", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

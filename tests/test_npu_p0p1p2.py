@@ -1637,3 +1637,32 @@ def test_pdist():
     for p in (1.0, 2.0, 3.0, float("inf")):
         close(tp.pdist(x.to("npu"), p), tp.pdist(x, p), 1e-4, "pdist p=%s" % p)
     close(tp.pdist(x[:1].to("npu"), 2), tp.pdist(x[:1], 2), 1e-4, "pdist single row")
+
+
+# -- P19: replication and reflection padding ----------------------------------
+
+def _pad_round(mode, sizes, pad):
+    x = rand(*sizes, dtype=tp.float32)
+    dn = x.to("npu").requires_grad_(True)
+    F.pad(dn, pad, mode=mode).sum().backward()
+    hn = x.clone().requires_grad_(True)
+    F.pad(hn, pad, mode=mode).sum().backward()
+    close(dn.grad, hn.grad, 1e-5, mode + " backward")
+
+
+def test_pad_replicate():
+    x = rand(2, 3, 7, dtype=tp.float32)
+    close(F.pad(x.to("npu"), (2, 2), mode="replicate"),
+          F.pad(x, (2, 2), mode="replicate"), 1e-5, "replicate pad1d")
+    close(F.pad(x.to("npu"), (2, 2), mode="replicate"), F.pad(x, (2, 2), mode="replicate"),
+          1e-5, "replicate pad1d again")
+    _pad_round("replicate", (2, 3, 8, 9), (1, 2, 2, 1))
+    _pad_round("replicate", (2, 3, 5, 6, 7), (1, 1, 1, 1, 1, 1))
+
+
+def test_pad_reflect():
+    x = rand(2, 3, 7, dtype=tp.float32)
+    close(F.pad(x.to("npu"), (2, 2), mode="reflect"),
+          F.pad(x, (2, 2), mode="reflect"), 1e-5, "reflect pad1d")
+    _pad_round("reflect", (2, 3, 8, 9), (1, 2, 2, 1))
+    _pad_round("reflect", (2, 3, 6, 7, 8), (1, 1, 1, 1, 1, 1))
