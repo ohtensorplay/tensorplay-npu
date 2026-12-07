@@ -106,6 +106,69 @@ TP_NPU_UNARY(erfinv, "aclnnErfinv", erfinv)
 TP_NPU_UNARY(sgn, "aclnnSign", sgn)
 #undef TP_NPU_UNARY
 
+// In-place elementwise math.  Operators with a writing variant update the
+// operand where it lies; the rest compute a fresh result and copy it back over
+// the operand.
+#define TP_NPU_UNARY_INPLACE(NAME, API_IN, API_PLAIN, SYM)                        \
+    Tensor& NAME##__kernel(Tensor& self) {                                        \
+        static const OpApi inplace(API_IN);                                       \
+        static const OpApi plain(API_PLAIN);                                      \
+        if (!native_operand(self)) {                                              \
+            return cpu_fallback::Kernel<#SYM "_", sig::SYM##_>::call(self);       \
+        }                                                                         \
+        if (self.is_contiguous() && inplace.valid()) {                            \
+            AclArgs args;                                                         \
+            const AclTensorRef selfr = args.tensor(self);                         \
+            inplace.run(index_of(self.device()), selfr);                          \
+            return self;                                                          \
+        }                                                                         \
+        if (!plain.valid()) {                                                     \
+            return cpu_fallback::Kernel<#SYM "_", sig::SYM##_>::call(self);       \
+        }                                                                         \
+        const Tensor result = unary(self, plain);                                 \
+        strided_copy(self, result);                                               \
+        return self;                                                              \
+    }
+
+TP_NPU_UNARY_INPLACE(exp, "aclnnInplaceExp", "aclnnExp", exp)
+TP_NPU_UNARY_INPLACE(log, "", "aclnnLog", log)
+TP_NPU_UNARY_INPLACE(sqrt, "aclnnInplaceSqrt", "aclnnSqrt", sqrt)
+TP_NPU_UNARY_INPLACE(rsqrt, "aclnnInplaceRsqrt", "aclnnRsqrt", rsqrt)
+TP_NPU_UNARY_INPLACE(neg, "", "aclnnNeg", neg)
+TP_NPU_UNARY_INPLACE(abs, "", "aclnnAbs", abs)
+TP_NPU_UNARY_INPLACE(sigmoid, "aclnnInplaceSigmoid", "aclnnSigmoid", sigmoid)
+TP_NPU_UNARY_INPLACE(tanh, "", "aclnnTanh", tanh)
+TP_NPU_UNARY_INPLACE(sin, "aclnnInplaceSin", "aclnnSin", sin)
+TP_NPU_UNARY_INPLACE(cos, "aclnnInplaceCos", "aclnnCos", cos)
+TP_NPU_UNARY_INPLACE(tan, "aclnnInplaceTan", "aclnnTan", tan)
+TP_NPU_UNARY_INPLACE(asin, "aclnnInplaceAsin", "aclnnAsin", asin)
+TP_NPU_UNARY_INPLACE(acos, "aclnnInplaceAcos", "aclnnAcos", acos)
+TP_NPU_UNARY_INPLACE(atan, "aclnnInplaceAtan", "aclnnAtan", atan)
+TP_NPU_UNARY_INPLACE(sinh, "aclnnInplaceSinh", "aclnnSinh", sinh)
+TP_NPU_UNARY_INPLACE(cosh, "aclnnInplaceCosh", "aclnnCosh", cosh)
+TP_NPU_UNARY_INPLACE(asinh, "aclnnInplaceAsinh", "aclnnAsinh", asinh)
+TP_NPU_UNARY_INPLACE(acosh, "aclnnInplaceAcosh", "aclnnAcosh", acosh)
+TP_NPU_UNARY_INPLACE(atanh, "aclnnInplaceAtanh", "aclnnAtanh", atanh)
+TP_NPU_UNARY_INPLACE(ceil, "", "aclnnCeil", ceil)
+TP_NPU_UNARY_INPLACE(floor, "", "aclnnFloor", floor)
+TP_NPU_UNARY_INPLACE(round, "", "aclnnRound", round)
+TP_NPU_UNARY_INPLACE(trunc, "", "aclnnTrunc", trunc)
+TP_NPU_UNARY_INPLACE(log1p, "aclnnInplaceLog1p", "aclnnLog1p", log1p)
+TP_NPU_UNARY_INPLACE(log2, "aclnnInplaceLog2", "aclnnLog2", log2)
+TP_NPU_UNARY_INPLACE(log10, "aclnnInplaceLog10", "aclnnLog10", log10)
+TP_NPU_UNARY_INPLACE(expm1, "aclnnInplaceExpm1", "aclnnExpm1", expm1)
+TP_NPU_UNARY_INPLACE(sign, "", "aclnnSign", sign)
+TP_NPU_UNARY_INPLACE(erf, "aclnnInplaceErf", "aclnnErf", erf)
+TP_NPU_UNARY_INPLACE(erfc, "aclnnInplaceErfc", "aclnnErfc", erfc)
+TP_NPU_UNARY_INPLACE(sinc, "aclnnInplaceSinc", "aclnnSinc", sinc)
+TP_NPU_UNARY_INPLACE(exp2, "aclnnInplaceExp2", "aclnnExp2", exp2)
+TP_NPU_UNARY_INPLACE(frac, "aclnnInplaceFrac", "aclnnFrac", frac)
+TP_NPU_UNARY_INPLACE(reciprocal, "aclnnInplaceReciprocal", "aclnnReciprocal", reciprocal)
+TP_NPU_UNARY_INPLACE(erfinv, "aclnnInplaceErfinv", "aclnnErfinv", erfinv)
+TP_NPU_UNARY_INPLACE(sgn, "", "aclnnSign", sgn)
+TP_NPU_UNARY_INPLACE(silu, "", "aclnnSilu", silu)
+#undef TP_NPU_UNARY_INPLACE
+
 Tensor& relu__kernel(Tensor& self) {
     static const OpApi inplace("aclnnInplaceRelu");
     static const OpApi plain("aclnnRelu");
@@ -260,6 +323,44 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
     m.impl("reciprocal", static_cast<sig::reciprocal*>(&reciprocal_kernel));
     m.impl("erfinv", static_cast<sig::erfinv*>(&erfinv_kernel));
     m.impl("sgn", static_cast<sig::sgn*>(&sgn_kernel));
+    // In-place forms of the same elementwise operators.
+    m.impl("exp_", static_cast<sig::exp_*>(&exp__kernel));
+    m.impl("log_", static_cast<sig::log_*>(&log__kernel));
+    m.impl("sqrt_", static_cast<sig::sqrt_*>(&sqrt__kernel));
+    m.impl("rsqrt_", static_cast<sig::rsqrt_*>(&rsqrt__kernel));
+    m.impl("neg_", static_cast<sig::neg_*>(&neg__kernel));
+    m.impl("abs_", static_cast<sig::abs_*>(&abs__kernel));
+    m.impl("sigmoid_", static_cast<sig::sigmoid_*>(&sigmoid__kernel));
+    m.impl("tanh_", static_cast<sig::tanh_*>(&tanh__kernel));
+    m.impl("sin_", static_cast<sig::sin_*>(&sin__kernel));
+    m.impl("cos_", static_cast<sig::cos_*>(&cos__kernel));
+    m.impl("tan_", static_cast<sig::tan_*>(&tan__kernel));
+    m.impl("asin_", static_cast<sig::asin_*>(&asin__kernel));
+    m.impl("acos_", static_cast<sig::acos_*>(&acos__kernel));
+    m.impl("atan_", static_cast<sig::atan_*>(&atan__kernel));
+    m.impl("sinh_", static_cast<sig::sinh_*>(&sinh__kernel));
+    m.impl("cosh_", static_cast<sig::cosh_*>(&cosh__kernel));
+    m.impl("asinh_", static_cast<sig::asinh_*>(&asinh__kernel));
+    m.impl("acosh_", static_cast<sig::acosh_*>(&acosh__kernel));
+    m.impl("atanh_", static_cast<sig::atanh_*>(&atanh__kernel));
+    m.impl("ceil_", static_cast<sig::ceil_*>(&ceil__kernel));
+    m.impl("floor_", static_cast<sig::floor_*>(&floor__kernel));
+    m.impl("round_", static_cast<sig::round_*>(&round__kernel));
+    m.impl("trunc_", static_cast<sig::trunc_*>(&trunc__kernel));
+    m.impl("log1p_", static_cast<sig::log1p_*>(&log1p__kernel));
+    m.impl("log2_", static_cast<sig::log2_*>(&log2__kernel));
+    m.impl("log10_", static_cast<sig::log10_*>(&log10__kernel));
+    m.impl("expm1_", static_cast<sig::expm1_*>(&expm1__kernel));
+    m.impl("sign_", static_cast<sig::sign_*>(&sign__kernel));
+    m.impl("erf_", static_cast<sig::erf_*>(&erf__kernel));
+    m.impl("erfc_", static_cast<sig::erfc_*>(&erfc__kernel));
+    m.impl("sinc_", static_cast<sig::sinc_*>(&sinc__kernel));
+    m.impl("exp2_", static_cast<sig::exp2_*>(&exp2__kernel));
+    m.impl("frac_", static_cast<sig::frac_*>(&frac__kernel));
+    m.impl("reciprocal_", static_cast<sig::reciprocal_*>(&reciprocal__kernel));
+    m.impl("erfinv_", static_cast<sig::erfinv_*>(&erfinv__kernel));
+    m.impl("sgn_", static_cast<sig::sgn_*>(&sgn__kernel));
+    m.impl("silu_", static_cast<sig::silu_*>(&silu__kernel));
     m.impl("threshold_backward", static_cast<sig::threshold_backward*>(&threshold_backward_kernel));
     m.impl("sigmoid_backward", static_cast<sig::sigmoid_backward*>(&sigmoid_backward_kernel));
     m.impl("tanh_backward", static_cast<sig::tanh_backward*>(&tanh_backward_kernel));

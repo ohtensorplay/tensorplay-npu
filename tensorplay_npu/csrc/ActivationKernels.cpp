@@ -609,6 +609,120 @@ Tensor glu_kernel(const Tensor& self, int64_t dim) {
     return out;
 }
 
+// -- in-place activations ----------------------------------------------------
+
+// The writing variants follow the same two shapes as the elementwise ones: a
+// dedicated writing operator where the library has one, otherwise a fresh
+// result copied back over the operand.
+#define TP_NPU_ACT_INPLACE(NAME, API_IN, API_PLAIN, SYM)                          \
+    Tensor& NAME##__kernel(Tensor& self) {                                        \
+        static const OpApi inplace(API_IN);                                       \
+        static const OpApi plain(API_PLAIN);                                      \
+        if (!native_operand(self)) {                                              \
+            return cpu_fallback::Kernel<#SYM "_", sig::SYM##_>::call(self);       \
+        }                                                                         \
+        if (self.is_contiguous() && inplace.valid()) {                            \
+            AclArgs args;                                                         \
+            const AclTensorRef selfr = args.tensor(self);                         \
+            inplace.run(index_of(self.device()), selfr);                          \
+            return self;                                                          \
+        }                                                                         \
+        if (!plain.valid()) {                                                     \
+            return cpu_fallback::Kernel<#SYM "_", sig::SYM##_>::call(self);       \
+        }                                                                         \
+        const Tensor result = unary_out(self, plain);                             \
+        strided_copy(self, result);                                               \
+        return self;                                                              \
+    }
+
+TP_NPU_ACT_INPLACE(hardsigmoid, "aclnnInplaceHardsigmoid", "aclnnHardsigmoid", hardsigmoid)
+TP_NPU_ACT_INPLACE(hardswish, "aclnnInplaceHardswish", "aclnnHardswish", hardswish)
+TP_NPU_ACT_INPLACE(mish, "", "aclnnMish", mish)
+TP_NPU_ACT_INPLACE(selu, "", "aclnnSelu", selu)
+#undef TP_NPU_ACT_INPLACE
+
+Tensor& elu__kernel(Tensor& self, const Scalar& alpha, const Scalar& scale,
+                    const Scalar& input_scale) {
+    static const OpApi inplace("aclnnInplaceElu");
+    if (!native_operand(self)) {
+        return cpu_fallback::Kernel<"elu_", sig::elu_>::call(self, alpha, scale, input_scale);
+    }
+    if (self.is_contiguous() && inplace.valid()) {
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        const DType dtype = self.dtype();
+        inplace.run(index_of(self.device()), selfr, args.scalar(alpha, dtype),
+                    args.scalar(scale, dtype), args.scalar(input_scale, dtype));
+        return self;
+    }
+    strided_copy(self, elu_kernel(self, alpha, scale, input_scale));
+    return self;
+}
+
+Tensor& celu__kernel(Tensor& self, const Scalar& alpha) {
+    static const OpApi inplace("aclnnInplaceCelu");
+    if (!native_operand(self)) {
+        return cpu_fallback::Kernel<"celu_", sig::celu_>::call(self, alpha);
+    }
+    if (self.is_contiguous() && inplace.valid()) {
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        inplace.run(index_of(self.device()), selfr, args.scalar(alpha, self.dtype()));
+        return self;
+    }
+    strided_copy(self, celu_kernel(self, alpha));
+    return self;
+}
+
+Tensor& leaky_relu__kernel(Tensor& self, const Scalar& negative_slope) {
+    static const OpApi inplace("aclnnInplaceLeakyRelu");
+    if (!native_operand(self)) {
+        return cpu_fallback::Kernel<"leaky_relu_", sig::leaky_relu_>::call(self, negative_slope);
+    }
+    if (self.is_contiguous() && inplace.valid()) {
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        inplace.run(index_of(self.device()), selfr,
+                    args.scalar(negative_slope, self.dtype()));
+        return self;
+    }
+    strided_copy(self, leaky_relu_kernel(self, negative_slope));
+    return self;
+}
+
+Tensor& hardtanh__kernel(Tensor& self, const Scalar& min_val, const Scalar& max_val) {
+    static const OpApi inplace("aclnnInplaceHardtanh");
+    if (!native_operand(self)) {
+        return cpu_fallback::Kernel<"hardtanh_", sig::hardtanh_>::call(self, min_val, max_val);
+    }
+    if (self.is_contiguous() && inplace.valid()) {
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        const DType dtype = self.dtype();
+        inplace.run(index_of(self.device()), selfr, args.scalar(min_val, dtype),
+                    args.scalar(max_val, dtype));
+        return self;
+    }
+    strided_copy(self, hardtanh_kernel(self, min_val, max_val));
+    return self;
+}
+
+Tensor& threshold__kernel(Tensor& self, const Scalar& threshold, const Scalar& value) {
+    if (!native_operand(self)) {
+        return cpu_fallback::Kernel<"threshold_", sig::threshold_>::call(self, threshold, value);
+    }
+    strided_copy(self, threshold_kernel(self, threshold, value));
+    return self;
+}
+
+Tensor& relu6__kernel(Tensor& self) {
+    if (!native_operand(self)) {
+        return cpu_fallback::Kernel<"relu6_", sig::relu6_>::call(self);
+    }
+    strided_copy(self, relu6_kernel(self));
+    return self;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUActivationKernels) {
@@ -643,6 +757,17 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUActivationKernels) {
     m.impl("celu", static_cast<sig::celu*>(&celu_kernel));
     m.impl("tanhshrink", static_cast<sig::tanhshrink*>(&tanhshrink_kernel));
     m.impl("glu", static_cast<sig::glu*>(&glu_kernel));
+    // In-place forms.
+    m.impl("elu_", static_cast<sig::elu_*>(&elu__kernel));
+    m.impl("celu_", static_cast<sig::celu_*>(&celu__kernel));
+    m.impl("leaky_relu_", static_cast<sig::leaky_relu_*>(&leaky_relu__kernel));
+    m.impl("hardtanh_", static_cast<sig::hardtanh_*>(&hardtanh__kernel));
+    m.impl("threshold_", static_cast<sig::threshold_*>(&threshold__kernel));
+    m.impl("relu6_", static_cast<sig::relu6_*>(&relu6__kernel));
+    m.impl("hardsigmoid_", static_cast<sig::hardsigmoid_*>(&hardsigmoid__kernel));
+    m.impl("hardswish_", static_cast<sig::hardswish_*>(&hardswish__kernel));
+    m.impl("mish_", static_cast<sig::mish_*>(&mish__kernel));
+    m.impl("selu_", static_cast<sig::selu_*>(&selu__kernel));
 }
 
 } // namespace npu
