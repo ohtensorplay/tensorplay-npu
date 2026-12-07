@@ -543,6 +543,111 @@ std::tuple<Tensor, Tensor, Tensor> group_norm_backward_kernel(
                                              mask);
 }
 
+// -- batch normalization -----------------------------------------------------
+
+const OpApi& batch_norm_api() {
+    static const OpApi api("aclnnBatchNorm");
+    return api;
+}
+
+// Reduced-precision inputs keep their statistics in float32.
+DType batch_norm_stats_dtype(DType input) {
+    return input == DType::Float16 || input == DType::BFloat16 ? DType::Float32 : input;
+}
+
+// Channel-first float operands with per-channel parameters of the same type;
+// evaluation needs the running statistics, training updates them.
+bool batch_norm_operands(const Tensor& input, const std::optional<Tensor>& weight,
+                         const std::optional<Tensor>& bias,
+                         const std::optional<Tensor>& running_mean,
+                         const std::optional<Tensor>& running_var, bool training) {
+    if (!native_float_on_device(input) || !input.is_contiguous()) return false;
+    if (input.dim() != 4 && input.dim() != 5) return false;
+    if (input.numel() == 0) return false;
+    const int64_t channels = input.sizes()[1];
+    for (const std::optional<Tensor>& option : {weight, bias}) {
+        if (!option.has_value() || !option->defined()) continue;
+        if (!native_float_on_device(*option) || option->dtype() != input.dtype() ||
+            !option->is_contiguous() || option->dim() != 1 || option->sizes()[0] != channels) {
+            return false;
+        }
+    }
+    const bool has_mean = running_mean.has_value() && running_mean->defined();
+    const bool has_var = running_var.has_value() && running_var->defined();
+    if (has_mean != has_var) return false;
+    if (!training && !has_mean) return false;
+    for (const std::optional<Tensor>& option : {running_mean, running_var}) {
+        if (!option.has_value() || !option->defined()) continue;
+        if (!native_float_on_device(*option) || option->dtype() != input.dtype() ||
+            !option->is_contiguous() || option->dim() != 1 || option->sizes()[0] != channels) {
+            return false;
+        }
+    }
+    return batch_norm_api().valid();
+}
+
+// One launch; ``save_*`` carry the batch statistics in training and are
+// unused in evaluation.
+std::tuple<Tensor, Tensor, Tensor> batch_norm_launch(const Tensor& input,
+                                                     const std::optional<Tensor>& weight,
+                                                     const std::optional<Tensor>& bias,
+                                                     const std::optional<Tensor>& running_mean,
+                                                     const std::optional<Tensor>& running_var,
+                                                     bool training, double momentum,
+                                                     double eps) {
+    const int index = index_of(input.device());
+    const int64_t channels = input.sizes()[1];
+    const DType stats = training ? batch_norm_stats_dtype(input.dtype()) : input.dtype();
+    Tensor out = empty_on(input.sizes().vec(), input.dtype(), index);
+    Tensor save_mean = empty_on({channels}, stats, index);
+    Tensor save_invstd = empty_on({channels}, stats, index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(input);
+    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
+    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclMaybeTensorRef mr = args.maybe_tensor(running_mean);
+    const AclMaybeTensorRef vr = args.maybe_tensor(running_var);
+    const AclTensorRef orr = args.tensor(out);
+    const AclTensorRef smr = args.tensor(save_mean);
+    const AclTensorRef sir = args.tensor(save_invstd);
+    batch_norm_api().run(index, xr, wr, br, mr, vr, training, momentum, eps, orr, smr, sir);
+    return {out, save_mean, save_invstd};
+}
+
+std::tuple<Tensor, Tensor, Tensor> batch_norm_native_kernel(
+    const Tensor& input, const std::optional<Tensor>& weight, const std::optional<Tensor>& bias,
+    const std::optional<Tensor>& running_mean, const std::optional<Tensor>& running_var,
+    bool training, double momentum, double eps) {
+    if (!batch_norm_operands(input, weight, bias, running_mean, running_var, training)) {
+        return cpu_fallback::Kernel<"native_batch_norm", sig::native_batch_norm>::call(
+            input, weight, bias, running_mean, running_var, training, momentum, eps);
+    }
+    const int index = index_of(input.device());
+    auto answers = batch_norm_launch(input, weight, bias, running_mean, running_var, training,
+                                     momentum, eps);
+    // Evaluation reports no saved statistics; the running values are the
+    // whole of the normalization state.
+    if (!training) {
+        const DType stats = batch_norm_stats_dtype(input.dtype());
+        std::get<1>(answers) = empty_on({0}, stats, index);
+        std::get<2>(answers) = empty_on({0}, stats, index);
+    }
+    return answers;
+}
+
+Tensor batch_norm_kernel(const Tensor& input, const std::optional<Tensor>& weight,
+                         const std::optional<Tensor>& bias,
+                         const std::optional<Tensor>& running_mean,
+                         const std::optional<Tensor>& running_var, bool training, double momentum,
+                         double eps) {
+    if (!batch_norm_operands(input, weight, bias, running_mean, running_var, training)) {
+        return cpu_fallback::Kernel<"batch_norm", sig::batch_norm>::call(
+            input, weight, bias, running_mean, running_var, training, momentum, eps);
+    }
+    return std::get<0>(
+        batch_norm_launch(input, weight, bias, running_mean, running_var, training, momentum, eps));
+}
+
 const OpApi& nll_loss_api() {
     static const OpApi api("aclnnNLLLoss");
     return api;
@@ -848,6 +953,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUNormalizationKernels) {
     m.impl("native_group_norm", static_cast<sig::native_group_norm*>(&native_group_norm_kernel));
     m.impl("native_group_norm_backward",
            static_cast<sig::native_group_norm_backward*>(&native_group_norm_backward_kernel));
+    m.impl("batch_norm", static_cast<sig::batch_norm*>(&batch_norm_kernel));
+    m.impl("native_batch_norm", static_cast<sig::native_batch_norm*>(&batch_norm_native_kernel));
     m.impl("group_norm", static_cast<sig::group_norm*>(&group_norm_kernel));
     m.impl("group_norm_backward",
            static_cast<sig::group_norm_backward*>(&group_norm_backward_kernel));
