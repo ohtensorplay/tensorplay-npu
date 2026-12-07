@@ -130,12 +130,12 @@ The backend implements the hot paths natively on the device:
 | Activation | `elu`, `celu`, `leaky_relu`, `mish`, `selu`, `relu6`, `hardsigmoid`, `hardswish`, `hardtanh`, `threshold`, `softplus`, `softshrink`, `hardshrink`, their backward kernels and their writing forms |
 | Logical | `logical_and`/`or`/`xor`/`not` with writing forms, `bitwise_and`/`or`/`xor` and the left/right shifts with their scalar and writing spellings, `bitwise_not`, `isfinite`, `isclose`, `all`/`any` |
 | Blas | `mm`, `addmm`, `bmm`, `matmul`, `linear` (transposed operands read in place), `mv`, `addmv`, `addbmm`/`baddbmm` with writing forms, `dot`, `vdot`, `inverse`, `linalg_cross` |
-| Convolution and sampling | `conv2d`, max/average/adaptive pooling in 2-D and 3-D, the max forms with their window indices, and all of their backward kernels, upsampling in 1-D, 2-D and 3-D (nearest, exact nearest, linear, trilinear, bicubic) with their gradients, `embedding` and its backward, `grid_sample` in 2-D and 3-D with its gradients, `im2col`/`col2im` |
+| Convolution and sampling | `conv2d`, `conv3d`, max/average/adaptive pooling in 2-D and 3-D, the max forms with their window indices, and all of their backward kernels, upsampling in 1-D, 2-D and 3-D (nearest, exact nearest, linear, trilinear, bicubic) with their gradients, `embedding` and its backward, `grid_sample` in 2-D and 3-D with its gradients, `im2col`/`col2im` |
 | Loss | `smooth_l1_loss`, `l1_loss`, `soft_margin_loss`, `kl_div`, `binary_cross_entropy` (plain, weighted and logit-fused), the mean-squared backward and the cross-entropy / `nll_loss` family |
 | Normalization | `rms_norm` (with `_fused_rms_norm` and its backward), `native_layer_norm` (with backward), `batch_norm` / `native_batch_norm`, `group_norm` / `native_group_norm` (with backward), `nll_loss` / `nll_loss_forward` / `nll_loss_backward` over channel-first 1-D–5-D input |
 | Indexing | `argmax`/`argmin`, `gather`, `index_select`, `scatter.src`/`.value`, `scatter_add`, `scatter_reduce` (`sum`/`prod` on device, `amin`/`amax` on the host), `cumsum`/`cumprod`, `cummax`/`cummin`, `sort`/`topk`, `take`, `index_copy`, `gcd`, `median`/`nanmedian`, `kthvalue` |
 | Shape | `expand`, `diagonal`, `diag`/`diag_embed`, `trace`, `tril`/`triu` with writing forms, `roll`, `repeat`, `constant_pad_nd`, `flip`, `channel_shuffle`, `stack`, `fill_diagonal_` |
-| Reduce | `sum`, `mean`, `softmax`/`log_softmax` with backward, `max`/`min`/`prod`/`var`/`std`/`amax`/`amin`/`aminmax`, `norm` / `linalg_vector_norm` / `dist`, `nansum` |
+| Reduce | `sum`, `mean`, `softmax`/`log_softmax` with backward, `max`/`min`/`prod`/`var`/`std`/`amax`/`amin`/`aminmax`, `norm` / `linalg_vector_norm` / `dist`, `pdist`, `nansum` |
 | Profiling | per-operation device time, device memory events |
 
 The device computes in `float32`, `float16` and `bfloat16`.  Everything else
