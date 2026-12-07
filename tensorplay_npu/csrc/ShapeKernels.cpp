@@ -900,6 +900,59 @@ Tensor& fill_diagonal__kernel(Tensor& self, const Scalar& fill_value, bool wrap)
     return self;
 }
 
+// -- layout queries ----------------------------------------------------------
+
+// Every query below answers about the layout the tensor already carries:
+// sizes, steps, dtype and the flags beside them.  Nothing is read from the
+// device, so routing them through the host path would copy the whole buffer
+// to answer a number that is already on hand.
+
+int64_t dim_kernel(const Tensor& self) { return self.dim(); }
+
+int64_t numel_kernel(const Tensor& self) { return self.numel(); }
+
+std::vector<int64_t> size_kernel(const Tensor& self) { return self.sizes().vec(); }
+
+int64_t size_int_kernel(const Tensor& self, int64_t dim) { return self.size(dim); }
+
+std::vector<int64_t> stride_kernel(const Tensor& self) { return self.strides(); }
+
+int64_t stride_int_kernel(const Tensor& self, int64_t dim) { return self.stride(dim); }
+
+bool is_complex_kernel(const Tensor& self) { return isComplexType(self.dtype()); }
+
+bool is_floating_point_kernel(const Tensor& self) { return isFloatingType(self.dtype()); }
+
+bool is_signed_kernel(const Tensor& self) { return isSignedType(self.dtype()); }
+
+bool is_quantized_kernel(const Tensor& self) {
+    return self.impl()->has_quantizer() || isQIntType(self.dtype());
+}
+
+// No backend in this build distributes a tensor across processes, so the
+// answer is the same for every tensor of this device.
+bool is_distributed_kernel(const Tensor& self) {
+    (void)self;
+    return false;
+}
+
+bool is_contiguous_kernel(const Tensor& self) { return self.is_contiguous(); }
+
+bool is_contiguous_format_kernel(const Tensor& self, int64_t memory_format) {
+    return self.is_contiguous(static_cast<MemoryFormat>(memory_format));
+}
+
+// Pinned memory is host memory that stays page-locked; a device buffer is
+// never that, whichever device the caller names.
+bool is_pinned_kernel(const Tensor& self, std::optional<Device> device) {
+    (void)device;
+    return self.is_pinned();
+}
+
+bool is_coalesced_kernel(const Tensor& self) { return self.is_coalesced(); }
+
+int64_t version_kernel(const Tensor& self) { return static_cast<int64_t>(self._version()); }
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
@@ -954,6 +1007,24 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("triu_", static_cast<sig::triu_*>(&triu__kernel));
     m.impl("fill_diagonal_", static_cast<sig::fill_diagonal_*>(&fill_diagonal__kernel));
     m.impl("col2im", static_cast<sig::col2im*>(&col2im_kernel));
+    m.impl("dim", static_cast<sig::dim*>(&dim_kernel));
+    m.impl("numel", static_cast<sig::numel*>(&numel_kernel));
+    m.impl("size", static_cast<sig::size*>(&size_kernel));
+    m.impl("size.int", static_cast<sig::size__int*>(&size_int_kernel));
+    m.impl("stride", static_cast<sig::stride*>(&stride_kernel));
+    m.impl("stride.int", static_cast<sig::stride__int*>(&stride_int_kernel));
+    m.impl("is_complex", static_cast<sig::is_complex*>(&is_complex_kernel));
+    m.impl("is_floating_point",
+           static_cast<sig::is_floating_point*>(&is_floating_point_kernel));
+    m.impl("is_signed", static_cast<sig::is_signed*>(&is_signed_kernel));
+    m.impl("is_quantized", static_cast<sig::is_quantized*>(&is_quantized_kernel));
+    m.impl("is_distributed", static_cast<sig::is_distributed*>(&is_distributed_kernel));
+    m.impl("is_contiguous", static_cast<sig::is_contiguous*>(&is_contiguous_kernel));
+    m.impl("is_contiguous.memory_format",
+           static_cast<sig::is_contiguous__memory_format*>(&is_contiguous_format_kernel));
+    m.impl("is_pinned", static_cast<sig::is_pinned*>(&is_pinned_kernel));
+    m.impl("is_coalesced", static_cast<sig::is_coalesced*>(&is_coalesced_kernel));
+    m.impl("_version", static_cast<sig::_version*>(&version_kernel));
 }
 
 } // namespace npu
