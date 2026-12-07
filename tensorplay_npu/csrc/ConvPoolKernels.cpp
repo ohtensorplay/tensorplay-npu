@@ -70,6 +70,57 @@ Tensor conv2d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
     return out;
 }
 
+Tensor conv3d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bias,
+                     const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+                     const std::vector<int64_t>& dilation, int64_t groups) {
+    if (!input.device().is_privateuse1() || !weight.device().is_privateuse1() ||
+        !is_native_float(input.dtype()) || input.dtype() != weight.dtype() ||
+        (bias.defined() && !bias.device().is_privateuse1()) ||
+        input.dim() != 5 || weight.dim() != 5 ||
+        has_negative_stride(input) || has_negative_stride(weight) ||
+        !convolution_api().valid()) {
+        return cpu_fallback::Kernel<"conv3d", sig::conv3d>::call(input, weight, bias, stride,
+                                                                  padding, dilation, groups);
+    }
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    const int64_t N = input.sizes()[0];
+    const int64_t C_in = input.sizes()[1];
+    const int64_t D_in = input.sizes()[2];
+    const int64_t H_in = input.sizes()[3];
+    const int64_t W_in = input.sizes()[4];
+    const int64_t C_out = weight.sizes()[0];
+    const int64_t kW = weight.sizes()[4];
+    const int64_t kH = weight.sizes()[3];
+    const int64_t kD = weight.sizes()[2];
+    const int64_t sD = stride.empty() ? 1 : stride[0];
+    const int64_t sH = stride.size() > 1 ? stride[1] : sD;
+    const int64_t sW = stride.size() > 2 ? stride[2] : sH;
+    const int64_t pD = padding.empty() ? 0 : padding[0];
+    const int64_t pH = padding.size() > 1 ? padding[1] : pD;
+    const int64_t pW = padding.size() > 2 ? padding[2] : pH;
+    const int64_t dD = dilation.empty() ? 1 : dilation[0];
+    const int64_t dH = dilation.size() > 1 ? dilation[1] : dD;
+    const int64_t dW = dilation.size() > 2 ? dilation[2] : dH;
+    const int64_t D_out = (D_in + 2 * pD - dD * (kD - 1) - 1) / sD + 1;
+    const int64_t H_out = (H_in + 2 * pH - dH * (kH - 1) - 1) / sH + 1;
+    const int64_t W_out = (W_in + 2 * pW - dW * (kW - 1) - 1) / sW + 1;
+    const std::vector<int64_t> out_shape = {N, C_out, D_out, H_out, W_out};
+    Tensor out = empty_on(out_shape, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCDHW);
+    const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCDHW);
+    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclIntArrayRef strr = args.ints(stride.empty() ? std::vector<int64_t>{1, 1, 1} : stride);
+    const AclIntArrayRef padr = args.ints(padding.empty() ? std::vector<int64_t>{0, 0, 0} : padding);
+    const AclIntArrayRef dilr = args.ints(dilation.empty() ? std::vector<int64_t>{1, 1, 1} : dilation);
+    const AclIntArrayRef outpr = args.ints({0, 0, 0});
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCDHW);
+    convolution_api().run(index, ir, wr, br, strr, padr, dilr, false, outpr, groups, outr, 0);
+    return out;
+}
+
 // -- max_pool2d -------------------------------------------------------------
 
 const OpApi& max_pool2d_api() {
@@ -1368,6 +1419,7 @@ Tensor upsample_bicubic2d_backward_kernel(const Tensor& grad_output,
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("conv2d", static_cast<sig::conv2d*>(&conv2d_kernel));
+    m.impl("conv3d", static_cast<sig::conv3d*>(&conv3d_kernel));
     m.impl("max_pool2d", static_cast<sig::max_pool2d*>(&max_pool2d_kernel));
     m.impl("max_pool2d_with_indices",
            static_cast<sig::max_pool2d_with_indices*>(&max_pool2d_indices_kernel));
