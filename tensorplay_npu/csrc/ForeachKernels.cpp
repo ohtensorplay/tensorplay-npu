@@ -599,6 +599,14 @@ TensorList foreach_mm(const TensorList& self, const TensorList& mat2) {
     return out;
 }
 
+// Each tensor collapses to its largest element.
+TensorList foreach_max(const TensorList& self) {
+    TensorList out;
+    out.reserve(self.size());
+    for (const Tensor& t : self) out.push_back(t.max());
+    return out;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUForeachKernels) {
@@ -791,6 +799,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUForeachKernels) {
     m.impl("_foreach_powsum.Scalar",
            static_cast<sig::_foreach_powsum__Scalar*>(&foreach_powsum_scalar));
     m.impl("_foreach_mm", static_cast<sig::_foreach_mm*>(&foreach_mm));
+    m.impl("_foreach_max", static_cast<sig::_foreach_max*>(&foreach_max));
 }
 
 } // namespace npu
