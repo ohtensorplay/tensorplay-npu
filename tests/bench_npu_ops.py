@@ -328,6 +328,29 @@ def main():
     cpu_ms, _ = bench(tp.bitwise_left_shift, a_cpu, 3)
     report("bitwise_left_shift(4096,4096) scalar", npu_ms, cpu_ms)
 
+    x = tp.rand(4096, 4096, device="npu")
+    x_cpu = x.cpu()
+    npu_ms, _ = bench(tp.logit, x)
+    cpu_ms, _ = bench(tp.logit, x_cpu)
+    report("logit(4096,4096)", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(tp.nansum, x, 1)
+    cpu_ms, _ = bench(tp.nansum, x_cpu, 1)
+    report("nansum(4096,4096) dim=1", npu_ms, cpu_ms)
+
+    y = tp.rand(4096, 4096, device="npu")
+    y_cpu = y.cpu()
+    npu_ms, _ = bench(tp.fmax, x, y)
+    cpu_ms, _ = bench(tp.fmax, x_cpu, y_cpu)
+    report("fmax(4096,4096)", npu_ms, cpu_ms)
+
+    c1 = tp.randn(1024, 3, device="npu")
+    c2 = tp.randn(1024, 3, device="npu")
+    c1_cpu, c2_cpu = c1.cpu(), c2.cpu()
+    npu_ms, _ = bench(tp.linalg_cross, c1, c2, 1)
+    cpu_ms, _ = bench(tp.linalg_cross, c1_cpu, c2_cpu, 1)
+    report("linalg_cross(1024,3) dim=1", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

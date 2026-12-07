@@ -1573,3 +1573,45 @@ def test_bitwise_operator_spellings():
     hn = a.clone()
     hn ^= b
     same(dn, hn, "__ixor__")
+
+
+# -- P17: logit, not-a-number aware folds, nan-skipping sums, cross products --
+
+def test_logit():
+    x = rand(4, 5, dtype=tp.float32)
+    close(tp.logit(x.to("npu")), tp.logit(x), 1e-5, "logit")
+    close(tp.logit(x.to("npu"), 1e-6), tp.logit(x, 1e-6), 1e-5, "logit eps")
+    dx = rand(4, 5, seed=1, dtype=tp.float32)
+    close(tp.logit_backward(dx.to("npu"), x.to("npu")),
+          tp.logit_backward(dx, x), 1e-5, "logit_backward")
+
+
+def test_fmax_fmin():
+    a = rand(4, 6, dtype=tp.float32)
+    b = rand(4, 6, seed=1, dtype=tp.float32)
+    a[0, 0] = float("nan")
+    b[1, 1] = float("nan")
+    close(tp.fmax(a.to("npu"), b.to("npu")), tp.fmax(a, b), 1e-5, "fmax")
+    close(tp.fmin(a.to("npu"), b.to("npu")), tp.fmin(a, b), 1e-5, "fmin")
+
+
+def test_nansum():
+    x = rand(4, 6, dtype=tp.float32)
+    x[1, 2] = float("nan")
+    x[3, 0] = float("nan")
+    close(tp.nansum(x.to("npu")), tp.nansum(x), 1e-5, "nansum all")
+    close(tp.nansum(x.to("npu"), dim=1), tp.nansum(x, dim=1), 1e-5,
+          "nansum dim")
+    close(tp.nansum(x.to("npu"), dim=(0, 1), keepdim=True),
+          tp.nansum(x, dim=(0, 1), keepdim=True), 1e-5, "nansum dims keepdim")
+
+
+def test_linalg_cross():
+    a = rand(2, 3, dtype=tp.float32)
+    b = rand(2, 3, seed=1, dtype=tp.float32)
+    close(tp.linalg.cross(a.to("npu"), b.to("npu")),
+          tp.linalg.cross(a, b), 1e-5, "linalg.cross")
+    x = rand(2, 1, 3, dtype=tp.float32)
+    y = rand(1, 4, 3, seed=1, dtype=tp.float32)
+    close(tp.linalg_cross(x.to("npu"), y.to("npu"), dim=2),
+          tp.linalg_cross(x, y, dim=2), 1e-5, "linalg_cross broadcast")
