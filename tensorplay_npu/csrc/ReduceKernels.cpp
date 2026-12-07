@@ -659,6 +659,11 @@ std::tuple<Tensor, Tensor> aminmax_kernel(const Tensor& self, const std::vector<
 }
 
 // The pair over every element, each answer a 0-d value.
+// The one-axis spelling of the same pair of extremes.
+std::tuple<Tensor, Tensor> aminmax_dim_kernel(const Tensor& self, int64_t dim, bool keepdim) {
+    return aminmax_kernel(self, {dim}, keepdim);
+}
+
 std::tuple<Tensor, Tensor> aminmax_all_kernel(const Tensor& self) {
     static const OpApi api("aclnnAminmaxAll");
     if (!native_reduce(self, self.dtype(), api) || self.dim() == 0) {
@@ -905,6 +910,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
     m.impl("amin", static_cast<sig::amin*>(&amin_kernel));
     m.impl("aminmax", static_cast<sig::aminmax*>(&aminmax_kernel));
     m.impl("_aminmax", static_cast<sig::_aminmax*>(&aminmax_all_kernel));
+    m.impl("_aminmax.dim", static_cast<sig::_aminmax__dim*>(&aminmax_dim_kernel));
     m.impl("logsumexp", static_cast<sig::logsumexp*>(&logsumexp_kernel));
     m.impl("norm", static_cast<sig::norm*>(&norm_kernel));
     m.impl("norm.dim", static_cast<sig::norm__dim*>(&norm_dim_kernel));

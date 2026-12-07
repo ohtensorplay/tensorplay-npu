@@ -1835,6 +1835,91 @@ Tensor& true_divide__scalar_kernel(Tensor& self, const Scalar& other) {
                                                                                       other);
 }
 
+// -- reversed subtraction and the division rounding modes ---------------------
+
+// ``rsub`` is the subtraction whose left operand is the second argument;
+// handing the operands to ``sub`` in the other order is that whole operation.
+Tensor rsub_tensor_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) {
+    return sub_kernel(other, self, alpha);
+}
+
+// Truncation done as one unary pass; every caller reaches it with a device
+// operand in the wide floating type.
+bool truncation_available() {
+    static const OpApi api("aclnnTrunc");
+    return api.valid();
+}
+
+Tensor truncate_on_device(const Tensor& t) {
+    static const OpApi api("aclnnTrunc");
+    const int index = index_of(t.device());
+    Tensor out = empty_on(t.sizes().vec(), t.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef tr = args.tensor(t);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, tr, outr);
+    return out;
+}
+
+bool rounding_mode_device(const Tensor& self, const Tensor& other) {
+    return self.device().is_privateuse1() && other.device().is_privateuse1() &&
+           is_native_float(self.dtype()) && is_native_float(other.dtype());
+}
+
+// A quotient truncated in the wide type and cast down once, so a reduced
+// precision operand does not round the quotient twice.
+Tensor trunc_quotient(const Tensor& quotient, DType result) {
+    if (!quotient.device().is_privateuse1()) return quotient;
+    Tensor dropped = truncate_on_device(quotient);
+    return dropped.dtype() == result ? dropped : cast_on_device(dropped, result);
+}
+
+Tensor div_tensor_mode_kernel(const Tensor& self, const Tensor& other,
+                              const std::optional<std::string>& rounding_mode) {
+    if (!rounding_mode.has_value()) return div_kernel(self, other);
+    if (rounding_mode_device(self, other) && *rounding_mode == "floor") {
+        return floor_divide_kernel(self, other);
+    }
+    if (rounding_mode_device(self, other) && *rounding_mode == "trunc" &&
+        truncation_available() && self.dim() <= kMaxAclDims && other.dim() <= kMaxAclDims) {
+        Tensor quotient = div_kernel(compute_operand(self, DType::Float32),
+                                     compute_operand(other, DType::Float32));
+        if (quotient.device().is_privateuse1()) {
+            return trunc_quotient(quotient, binary_result_dtype(self, other));
+        }
+    }
+    return cpu_fallback::Kernel<"div.Tensor_mode", sig::div__Tensor_mode>::call(self, other,
+                                                                                  rounding_mode);
+}
+
+Tensor div_scalar_mode_kernel(const Tensor& self, const Scalar& other,
+                              const std::optional<std::string>& rounding_mode) {
+    if (!rounding_mode.has_value()) return div_scalar_kernel(self, other);
+    const bool device = self.device().is_privateuse1() && is_native_float(self.dtype());
+    if (device && *rounding_mode == "floor") return floor_divide_scalar_kernel(self, other);
+    if (device && *rounding_mode == "trunc" && truncation_available()) {
+        Tensor quotient = div_scalar_kernel(compute_operand(self, DType::Float32), other);
+        if (quotient.device().is_privateuse1()) {
+            return trunc_quotient(quotient, self.dtype());
+        }
+    }
+    return cpu_fallback::Kernel<"div.Scalar_mode", sig::div__Scalar_mode>::call(self, other,
+                                                                                  rounding_mode);
+}
+
+// -- shifts of a scalar by a tensor -------------------------------------------
+
+// Shifting a scalar by a tensor is the same pairwise shift with the operands
+// the other way round, which is where the tensor dtype comes from either way.
+Tensor bitwise_left_shift_scalar_tensor_kernel(const Scalar& self, const Tensor& other) {
+    return bitwise_left_shift_scalar_kernel(other, self);
+}
+
+Tensor bitwise_right_shift_scalar_tensor_kernel(const Scalar& self, const Tensor& other) {
+    return bitwise_right_shift_scalar_kernel(other, self);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
@@ -1867,6 +1952,13 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("add.Scalar", static_cast<sig::add__Scalar*>(&add_scalar_kernel));
     m.impl("sub.Scalar", static_cast<sig::sub__Scalar*>(&sub_scalar_kernel));
     m.impl("rsub.Scalar", static_cast<sig::rsub__Scalar*>(&rsub_scalar_kernel));
+    m.impl("rsub.Tensor", static_cast<sig::rsub__Tensor*>(&rsub_tensor_kernel));
+    m.impl("div.Tensor_mode", static_cast<sig::div__Tensor_mode*>(&div_tensor_mode_kernel));
+    m.impl("div.Scalar_mode", static_cast<sig::div__Scalar_mode*>(&div_scalar_mode_kernel));
+    m.impl("divide.Tensor_mode",
+           static_cast<sig::divide__Tensor_mode*>(&div_tensor_mode_kernel));
+    m.impl("divide.Scalar_mode",
+           static_cast<sig::divide__Scalar_mode*>(&div_scalar_mode_kernel));
     m.impl("mul.Scalar", static_cast<sig::mul__Scalar*>(&mul_scalar_kernel));
     m.impl("div.Scalar", static_cast<sig::div__Scalar*>(&div_scalar_kernel));
     m.impl("add_.Scalar", static_cast<sig::add___Scalar*>(&add__scalar_kernel));
@@ -1931,6 +2023,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("bitwise_left_shift.Tensor_Scalar",
            static_cast<sig::bitwise_left_shift__Tensor_Scalar*>(
                &bitwise_left_shift_scalar_kernel));
+    m.impl("bitwise_left_shift.Scalar_Tensor",
+           static_cast<sig::bitwise_left_shift__Scalar_Tensor*>(
+               &bitwise_left_shift_scalar_tensor_kernel));
     m.impl("bitwise_left_shift_.Tensor",
            static_cast<sig::bitwise_left_shift___Tensor*>(&bitwise_left_shift__tensor_kernel));
     m.impl("bitwise_left_shift_.Tensor_Scalar",
@@ -1941,6 +2036,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("bitwise_right_shift.Tensor_Scalar",
            static_cast<sig::bitwise_right_shift__Tensor_Scalar*>(
                &bitwise_right_shift_scalar_kernel));
+    m.impl("bitwise_right_shift.Scalar_Tensor",
+           static_cast<sig::bitwise_right_shift__Scalar_Tensor*>(
+               &bitwise_right_shift_scalar_tensor_kernel));
     m.impl("bitwise_right_shift_.Tensor",
            static_cast<sig::bitwise_right_shift___Tensor*>(&bitwise_right_shift__tensor_kernel));
     m.impl("bitwise_right_shift_.Tensor_Scalar",

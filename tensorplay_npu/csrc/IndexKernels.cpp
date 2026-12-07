@@ -956,6 +956,8 @@ bool native_index_fill(const Tensor& self, const Tensor& index, int64_t axis) {
            index.dim() <= 1 && self.dim() > 0 && axis >= 0 && axis < self.dim();
 }
 
+// ``index_fill`` and its ``int`` spelling name the same fill, so both
+// registrations below share these kernels.
 Tensor index_fill_scalar_out_kernel(const Tensor& self, int64_t dim, const Tensor& index,
                                     const Scalar& value) {
     static const OpApi api("aclnnIndexFill");
@@ -1156,6 +1158,14 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
            static_cast<sig::index_fill___Scalar*>(&index_fill_scalar_inplace_kernel));
     m.impl("index_fill_.Tensor",
            static_cast<sig::index_fill___Tensor*>(&index_fill_tensor_inplace_kernel));
+    m.impl("index_fill.int_Scalar",
+           static_cast<sig::index_fill__int_Scalar*>(&index_fill_scalar_out_kernel));
+    m.impl("index_fill.int_Tensor",
+           static_cast<sig::index_fill__int_Tensor*>(&index_fill_tensor_out_kernel));
+    m.impl("index_fill_.int_Scalar",
+           static_cast<sig::index_fill___int_Scalar*>(&index_fill_scalar_inplace_kernel));
+    m.impl("index_fill_.int_Tensor",
+           static_cast<sig::index_fill___int_Tensor*>(&index_fill_tensor_inplace_kernel));
     m.impl("cat", static_cast<sig::cat*>(&cat_kernel));
     m.impl("scatter.src", static_cast<sig::scatter__src*>(&scatter_src_kernel));
     m.impl("scatter.value", static_cast<sig::scatter__value*>(&scatter_value_kernel));
