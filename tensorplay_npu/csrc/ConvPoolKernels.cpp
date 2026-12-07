@@ -661,6 +661,88 @@ Tensor grid_sampler_2d_kernel(const Tensor& input, const Tensor& grid,
     return out;
 }
 
+Tensor grid_sampler_3d_kernel(const Tensor& input, const Tensor& grid,
+                              int64_t interpolation_mode, int64_t padding_mode,
+                              bool align_corners) {
+    static const OpApi api("aclnnGridSampler3D");
+    const bool native = input.device().is_privateuse1() && grid.device().is_privateuse1() &&
+                        is_native_float(input.dtype()) && input.dtype() == grid.dtype() &&
+                        input.dim() == 5 && grid.dim() == 5 && grid.sizes()[4] == 3 &&
+                        grid.sizes()[0] == input.sizes()[0] &&
+                        !has_negative_stride(input) && !has_negative_stride(grid) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"grid_sampler_3d", sig::grid_sampler_3d>::call(
+            input, grid, interpolation_mode, padding_mode, align_corners);
+    }
+    const int index = index_of(input.device());
+    Tensor out = empty_on({input.sizes()[0], input.sizes()[1], grid.sizes()[1], grid.sizes()[2],
+                           grid.sizes()[3]},
+                          input.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCDHW);
+    const AclTensorRef gr = args.tensor(grid);
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCDHW);
+    api.run(index, ir, gr, interpolation_mode, padding_mode, align_corners, outr);
+    return out;
+}
+
+// The backward pass answers both operand gradients in one launch; the mask
+// says which of the two the caller needs and the other keeps no contents.
+std::tuple<Tensor, Tensor> grid_sampler_backward_pair(
+    const Tensor& grad_output, const Tensor& input, const Tensor& grid, int64_t interpolation_mode,
+    int64_t padding_mode, bool align_corners, const std::vector<bool>& output_mask,
+    const OpApi& api) {
+    if (!grad_output.device().is_privateuse1() || !input.device().is_privateuse1() ||
+        !grid.device().is_privateuse1() || !is_native_float(input.dtype()) ||
+        input.dtype() != grid.dtype() || grad_output.dtype() != input.dtype() ||
+        has_negative_stride(grad_output) || has_negative_stride(input) ||
+        has_negative_stride(grid) || !api.valid()) {
+        return {Tensor(), Tensor()};
+    }
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    Tensor dinput = empty_on(input.sizes().vec(), dtype, index);
+    Tensor dgrid = empty_on(grid.sizes().vec(), dtype, index);
+    if (grad_output.numel() == 0) return {dinput, dgrid};
+    AclArgs args;
+    const AclTensorRef gor = args.tensor(grad_output);
+    const AclTensorRef ir = args.tensor_format(input, input.dim() == 5 ? ACL_FORMAT_NCDHW
+                                                                      : ACL_FORMAT_NCHW);
+    const AclTensorRef gr = args.tensor(grid);
+    const AclBoolArrayRef mask = args.bools(output_mask);
+    const AclTensorRef dir = args.tensor(dinput);
+    const AclTensorRef dgr = args.tensor(dgrid);
+    api.run(index, gor, ir, gr, interpolation_mode, padding_mode, align_corners, mask, dir, dgr);
+    return {dinput, dgrid};
+}
+
+std::tuple<Tensor, Tensor> grid_sampler_2d_backward_kernel(
+    const Tensor& grad_output, const Tensor& input, const Tensor& grid, int64_t interpolation_mode,
+    int64_t padding_mode, bool align_corners, const std::vector<bool>& output_mask) {
+    static const OpApi api("aclnnGridSampler2DBackward");
+    if (input.dim() == 4 && grid.dim() == 4) {
+        auto answers = grid_sampler_backward_pair(grad_output, input, grid, interpolation_mode,
+                                                  padding_mode, align_corners, output_mask, api);
+        if (std::get<0>(answers).defined()) return answers;
+    }
+    return cpu_fallback::Kernel<"grid_sampler_2d_backward", sig::grid_sampler_2d_backward>::call(
+        grad_output, input, grid, interpolation_mode, padding_mode, align_corners, output_mask);
+}
+
+std::tuple<Tensor, Tensor> grid_sampler_3d_backward_kernel(
+    const Tensor& grad_output, const Tensor& input, const Tensor& grid, int64_t interpolation_mode,
+    int64_t padding_mode, bool align_corners, const std::vector<bool>& output_mask) {
+    static const OpApi api("aclnnGridSampler3DBackward");
+    if (input.dim() == 5 && grid.dim() == 5) {
+        auto answers = grid_sampler_backward_pair(grad_output, input, grid, interpolation_mode,
+                                                  padding_mode, align_corners, output_mask, api);
+        if (std::get<0>(answers).defined()) return answers;
+    }
+    return cpu_fallback::Kernel<"grid_sampler_3d_backward", sig::grid_sampler_3d_backward>::call(
+        grad_output, input, grid, interpolation_mode, padding_mode, align_corners, output_mask);
+}
+
 // -- exact nearest upsampling -----------------------------------------------
 
 Tensor upsample_nearest_exact2d_kernel(const Tensor& self,
@@ -750,6 +832,11 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("embedding_dense_backward",
            static_cast<sig::embedding_dense_backward*>(&embedding_dense_backward_kernel));
     m.impl("grid_sampler_2d", static_cast<sig::grid_sampler_2d*>(&grid_sampler_2d_kernel));
+    m.impl("grid_sampler_2d_backward",
+           static_cast<sig::grid_sampler_2d_backward*>(&grid_sampler_2d_backward_kernel));
+    m.impl("grid_sampler_3d", static_cast<sig::grid_sampler_3d*>(&grid_sampler_3d_kernel));
+    m.impl("grid_sampler_3d_backward",
+           static_cast<sig::grid_sampler_3d_backward*>(&grid_sampler_3d_backward_kernel));
     m.impl("_adaptive_avg_pool2d",
            static_cast<sig::_adaptive_avg_pool2d*>(&adaptive_avg_pool2d_kernel));
     m.impl("_adaptive_avg_pool2d_backward",
