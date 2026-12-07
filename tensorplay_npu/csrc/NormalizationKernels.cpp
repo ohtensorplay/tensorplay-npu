@@ -380,6 +380,169 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_kernel(
     return {want_x ? dx : Tensor(), want_w ? dw : Tensor(), want_b ? db : Tensor()};
 }
 
+// -- group normalization -----------------------------------------------------
+
+const OpApi& group_norm_api() {
+    static const OpApi api("aclnnGroupNorm");
+    return api;
+}
+
+const OpApi& group_norm_backward_api() {
+    static const OpApi api("aclnnGroupNormBackward");
+    return api;
+}
+
+// The channel axis splits into ``group`` equal runs, each normalized over
+// its own spatial extent; one statistic pair per (batch, group).
+bool group_norm_operands(const Tensor& input, const std::optional<Tensor>& weight,
+                         const std::optional<Tensor>& bias, int64_t N, int64_t C, int64_t HxW,
+                         int64_t group) {
+    if (!native_float_on_device(input) || !input.is_contiguous() || input.dim() < 2) return false;
+    if (N <= 0 || C <= 0 || HxW <= 0 || group <= 0 || C % group != 0) return false;
+    if (input.sizes()[0] != N || input.sizes()[1] != C) return false;
+    std::vector<int64_t> spatial;
+    for (int64_t i = 2; i < input.dim(); ++i) spatial.push_back(input.sizes()[static_cast<size_t>(i)]);
+    if (product(spatial) != HxW) return false;
+    for (const std::optional<Tensor>& option : {weight, bias}) {
+        if (!option.has_value() || !option->defined()) continue;
+        if (!native_float_on_device(*option) || option->dtype() != input.dtype() ||
+            !option->is_contiguous() || product(option->sizes().vec()) != C) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::tuple<Tensor, Tensor, Tensor> group_norm_impl(const Tensor& input,
+                                                   const std::optional<Tensor>& weight,
+                                                   const std::optional<Tensor>& bias, int64_t N,
+                                                   int64_t C, int64_t HxW, int64_t group,
+                                                   double eps) {
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    Tensor y = empty_on(input.sizes().vec(), dtype, index);
+    Tensor mean = empty_on({N, group}, dtype, index);
+    Tensor rstd = empty_on({N, group}, dtype, index);
+    if (y.numel() != 0) {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(input);
+        const AclMaybeTensorRef wr = args.maybe_tensor(weight);
+        const AclMaybeTensorRef br = args.maybe_tensor(bias);
+        const AclTensorRef yr = args.tensor(y);
+        const AclTensorRef mr = args.tensor(mean);
+        const AclTensorRef rr = args.tensor(rstd);
+        group_norm_api().run(index, xr, wr, br, N, C, HxW, group, eps, yr, mr, rr);
+    }
+    return {y, mean, rstd};
+}
+
+std::tuple<Tensor, Tensor, Tensor> native_group_norm_kernel(const Tensor& input,
+                                                     const std::optional<Tensor>& weight,
+                                                     const std::optional<Tensor>& bias, int64_t N,
+                                                     int64_t C, int64_t HxW, int64_t group,
+                                                     double eps) {
+    const bool native = group_norm_operands(input, weight, bias, N, C, HxW, group) &&
+                        group_norm_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"native_group_norm", sig::native_group_norm>::call(
+            input, weight, bias, N, C, HxW, group, eps);
+    }
+    return group_norm_impl(input, weight, bias, N, C, HxW, group, eps);
+}
+
+std::tuple<Tensor, Tensor, Tensor> native_group_norm_backward_kernel(
+    const Tensor& grad_out, const Tensor& input, const Tensor& mean, const Tensor& rstd,
+    const std::optional<Tensor>& weight, int64_t N, int64_t C, int64_t HxW, int64_t group,
+    const std::vector<bool>& mask) {
+    const bool want_x = mask.size() > 0 && mask[0];
+    const bool want_w = mask.size() > 1 && mask[1];
+    const bool want_b = mask.size() > 2 && mask[2];
+    const bool host_stats = mean.dtype() != input.dtype() || rstd.dtype() != input.dtype();
+    const bool native = group_norm_operands(input, weight, std::nullopt, N, C, HxW, group) &&
+                        native_float_on_device(grad_out) && grad_out.dtype() == input.dtype() &&
+                        mean.defined() && rstd.defined() && !host_stats &&
+                        group_norm_backward_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"native_group_norm_backward",
+                                    sig::native_group_norm_backward>::call(
+            grad_out, input, mean, rstd, weight, N, C, HxW, group, mask);
+    }
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    Tensor dx = want_x ? empty_on(input.sizes().vec(), dtype, index) : Tensor();
+    Tensor dw = want_w ? empty_on({C}, dtype, index) : Tensor();
+    Tensor db = want_b ? empty_on({C}, dtype, index) : Tensor();
+    if ((want_x && dx.numel() == 0) || (want_w && dw.numel() == 0) ||
+        (want_b && db.numel() == 0)) {
+        return {dx, dw, db};
+    }
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor(grad_out);
+    const AclTensorRef xr = args.tensor(input);
+    const AclTensorRef mr = args.tensor(mean);
+    const AclTensorRef rr = args.tensor(rstd);
+    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
+    const AclBoolArrayRef or_ = args.bools(mask);
+    const AclMaybeTensorRef dxr = args.maybe_tensor(dx);
+    const AclMaybeTensorRef dwr = args.maybe_tensor(dw);
+    const AclMaybeTensorRef dbr = args.maybe_tensor(db);
+    group_norm_backward_api().run(index, dyr, xr, mr, rr, wr, N, C, HxW, group, or_, dxr, dwr, dbr);
+    return {dx, dw, db};
+}
+
+// The public group-normalization entry point: one partition of the channel
+// axis, delegated to the fused normalization above; every other case keeps
+// the host composite so behavior does not diverge by shape.
+Tensor group_norm_kernel(const Tensor& input, int64_t num_groups, const std::optional<Tensor>& weight,
+                         const std::optional<Tensor>& bias, double eps) {
+    const bool native = native_float_on_device(input) && input.dim() >= 2 &&
+                        group_norm_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"group_norm", sig::group_norm>::call(input, num_groups, weight,
+                                                                         bias, eps);
+    }
+    const int64_t N = input.sizes()[0];
+    const int64_t C = input.sizes()[1];
+    std::vector<int64_t> spatial;
+    for (int64_t i = 2; i < input.dim(); ++i) spatial.push_back(input.sizes()[static_cast<size_t>(i)]);
+    const int64_t HxW = product(spatial);
+    if (!group_norm_operands(input, weight, bias, N, C, HxW, num_groups)) {
+        return cpu_fallback::Kernel<"group_norm", sig::group_norm>::call(input, num_groups, weight,
+                                                                         bias, eps);
+    }
+    return std::get<0>(group_norm_impl(input, weight, bias, N, C, HxW, num_groups, eps));
+}
+
+// The public gradient entry point, expanded into the statistics pass the
+// fused backward reads and then the backward itself.
+std::tuple<Tensor, Tensor, Tensor> group_norm_backward_kernel(
+    const Tensor& grad_output, const Tensor& input, int64_t num_groups,
+    const std::optional<Tensor>& weight, const std::optional<Tensor>& bias, double eps) {
+    const bool native = native_float_on_device(input) && input.dim() >= 2 &&
+                        native_float_on_device(grad_output) &&
+                        grad_output.dtype() == input.dtype() && group_norm_api().valid() &&
+                        group_norm_backward_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"group_norm_backward", sig::group_norm_backward>::call(
+            grad_output, input, num_groups, weight, bias, eps);
+    }
+    const int64_t N = input.sizes()[0];
+    const int64_t C = input.sizes()[1];
+    std::vector<int64_t> spatial;
+    for (int64_t i = 2; i < input.dim(); ++i) spatial.push_back(input.sizes()[static_cast<size_t>(i)]);
+    const int64_t HxW = product(spatial);
+    if (!group_norm_operands(input, weight, bias, N, C, HxW, num_groups)) {
+        return cpu_fallback::Kernel<"group_norm_backward", sig::group_norm_backward>::call(
+            grad_output, input, num_groups, weight, bias, eps);
+    }
+    const auto stats = group_norm_impl(input, weight, bias, N, C, HxW, num_groups, eps);
+    const std::vector<bool> mask = {true, weight.has_value() && weight->defined(),
+                                    bias.has_value() && bias->defined()};
+    return native_group_norm_backward_kernel(grad_output, input, std::get<1>(stats),
+                                             std::get<2>(stats), weight, N, C, HxW, num_groups,
+                                             mask);
+}
+
 const OpApi& nll_loss_api() {
     static const OpApi api("aclnnNLLLoss");
     return api;
@@ -682,6 +845,12 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUNormalizationKernels) {
     m.impl("_fused_rms_norm_backward",
            static_cast<sig::_fused_rms_norm_backward*>(&fused_rms_norm_backward_kernel));
     m.impl("native_layer_norm", static_cast<sig::native_layer_norm*>(&layer_norm_kernel));
+    m.impl("native_group_norm", static_cast<sig::native_group_norm*>(&native_group_norm_kernel));
+    m.impl("native_group_norm_backward",
+           static_cast<sig::native_group_norm_backward*>(&native_group_norm_backward_kernel));
+    m.impl("group_norm", static_cast<sig::group_norm*>(&group_norm_kernel));
+    m.impl("group_norm_backward",
+           static_cast<sig::group_norm_backward*>(&group_norm_backward_kernel));
     m.impl("native_layer_norm_backward",
            static_cast<sig::native_layer_norm_backward*>(&layer_norm_backward_kernel));
     m.impl("nll_loss", static_cast<sig::nll_loss*>(&nll_loss_kernel));
