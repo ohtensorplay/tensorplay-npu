@@ -1,5 +1,6 @@
 // Random operators through the Ascend operator library:
-// rand, randn, randint, bernoulli, bernoulli__p, normal_, uniform_, random_.
+// rand, randn, randint, bernoulli, bernoulli.p, bernoulli_, normal_, uniform_,
+// random_.
 
 #include <optional>
 #include <string>
@@ -94,16 +95,23 @@ Tensor randint_kernel(int64_t low, int64_t high, const std::vector<int64_t>& siz
     return out;
 }
 
-// -- bernoulli(p=0.5) --------------------------------------------------------
+// -- bernoulli ---------------------------------------------------------------
 
 const OpApi& bernoulli_api() {
     static const OpApi api("aclnnBernoulli");
     return api;
 }
 
+const OpApi& bernoulli_tensor_api() {
+    static const OpApi api("aclnnBernoulliTensor");
+    return api;
+}
+
+// The plain form draws each element with the probability that element holds,
+// so the operand fills both the shape and the probability role.
 Tensor bernoulli_kernel(const Tensor& self, ::std::optional<Generator> generator) {
     if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
-        !bernoulli_api().valid()) {
+        !bernoulli_tensor_api().valid()) {
         return cpu_fallback::Kernel<"bernoulli", sig::bernoulli>::call(self, generator);
     }
     const int index = index_of(self.device());
@@ -112,9 +120,10 @@ Tensor bernoulli_kernel(const Tensor& self, ::std::optional<Generator> generator
     if (out.numel() == 0) return out;
     AclArgs args;
     const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef probs = args.tensor(self);
     const AclTensorRef outr = args.tensor(out);
-    // aclnnBernoulli: (self, prob, seed, offset, out) — has separate output.
-    bernoulli_api().run(index, sr, args.scalar(0.5, dtype), kDefaultSeed, kDefaultOffset, outr);
+    // aclnnBernoulliTensor: (self, prob, seed, offset, out).
+    bernoulli_tensor_api().run(index, sr, probs, kDefaultSeed, kDefaultOffset, outr);
     return out;
 }
 
