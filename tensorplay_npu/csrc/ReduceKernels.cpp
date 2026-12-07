@@ -635,6 +635,23 @@ std::tuple<Tensor, Tensor> aminmax_kernel(const Tensor& self, const std::vector<
                            reduction_result(high, plan, keepdim));
 }
 
+// The pair over every element, each answer a 0-d value.
+std::tuple<Tensor, Tensor> aminmax_all_kernel(const Tensor& self) {
+    static const OpApi api("aclnnAminmaxAll");
+    if (!native_reduce(self, self.dtype(), api) || self.dim() == 0) {
+        return cpu_fallback::Kernel<"_aminmax", sig::_aminmax>::call(self);
+    }
+    const int index = index_of(self.device());
+    Tensor low = empty_on({}, self.dtype(), index);
+    Tensor high = empty_on({}, self.dtype(), index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef lowr = args.tensor_0d(low);
+    const AclTensorRef highr = args.tensor_0d(high);
+    api.run(index, xr, lowr, highr);
+    return std::make_tuple(low, high);
+}
+
 Tensor logsumexp_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim) {
     static const OpApi api("aclnnLogSumExp");
     const DType out = isIntegralType(self.dtype(), /*includeBool=*/true) ? DType::Float32
@@ -688,6 +705,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
     m.impl("amax", static_cast<sig::amax*>(&amax_kernel));
     m.impl("amin", static_cast<sig::amin*>(&amin_kernel));
     m.impl("aminmax", static_cast<sig::aminmax*>(&aminmax_kernel));
+    m.impl("_aminmax", static_cast<sig::_aminmax*>(&aminmax_all_kernel));
     m.impl("logsumexp", static_cast<sig::logsumexp*>(&logsumexp_kernel));
 }
 
