@@ -122,6 +122,75 @@ Tensor conv3d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
     return out;
 }
 
+// A one-dimensional convolution is the same operator on the axis a
+// two-dimensional one calls the width: the operands are already three
+// dimensional and their layout is the one the operator library names for that
+// rank, so only the geometry differs from the plane case.
+Tensor conv1d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bias,
+                     const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+                     const std::vector<int64_t>& dilation, int64_t groups) {
+    if (!input.device().is_privateuse1() || !weight.device().is_privateuse1() ||
+        !is_native_float(input.dtype()) || input.dtype() != weight.dtype() ||
+        (bias.defined() && !bias.device().is_privateuse1()) ||
+        input.dim() != 3 || weight.dim() != 3 ||
+        has_negative_stride(input) || has_negative_stride(weight) ||
+        !convolution_api().valid()) {
+        return cpu_fallback::Kernel<"conv1d", sig::conv1d>::call(input, weight, bias, stride,
+                                                                  padding, dilation, groups);
+    }
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    const int64_t N = input.sizes()[0];
+    const int64_t C_out = weight.sizes()[0];
+    const int64_t kL = weight.sizes()[2];
+    const int64_t L_in = input.sizes()[2];
+    const int64_t sL = stride.empty() ? 1 : stride[0];
+    const int64_t pL = padding.empty() ? 0 : padding[0];
+    const int64_t dL = dilation.empty() ? 1 : dilation[0];
+    const int64_t L_out = (L_in + 2 * pL - dL * (kL - 1) - 1) / sL + 1;
+    Tensor out = empty_on({N, C_out, L_out}, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCL);
+    const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCL);
+    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclIntArrayRef strr = args.ints(stride.empty() ? std::vector<int64_t>{1} : stride);
+    const AclIntArrayRef padr = args.ints(padding.empty() ? std::vector<int64_t>{0} : padding);
+    const AclIntArrayRef dilr = args.ints(dilation.empty() ? std::vector<int64_t>{1} : dilation);
+    const AclIntArrayRef outpr = args.ints({0});
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCL);
+    convolution_api().run(index, ir, wr, br, strr, padr, dilr, false, outpr, groups, outr, 0);
+    return out;
+}
+
+// The rank-agnostic entry: it names no axis layout of its own, so the rank of
+// the operands selects the spelling that does.  A transposed convolution is a
+// different operator and stays where it is.
+Tensor convolution_kernel(const Tensor& input, const Tensor& weight,
+                          const std::optional<Tensor>& bias,
+                          const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+                          const std::vector<int64_t>& dilation, bool transposed,
+                          const std::vector<int64_t>& output_padding, int64_t groups) {
+    const bool has_bias = bias.has_value() && bias->defined();
+    if (transposed || input.dim() < 3 || input.dim() > 5 || input.dim() != weight.dim() ||
+        !input.device().is_privateuse1() || !weight.device().is_privateuse1() ||
+        !is_native_float(input.dtype()) || input.dtype() != weight.dtype() ||
+        (has_bias && !bias->device().is_privateuse1()) ||
+        has_negative_stride(input) || has_negative_stride(weight) ||
+        !convolution_api().valid()) {
+        return cpu_fallback::Kernel<"convolution", sig::convolution>::call(
+            input, weight, bias, stride, padding, dilation, transposed, output_padding, groups);
+    }
+    const Tensor b = has_bias ? *bias : Tensor();
+    if (input.dim() == 3) {
+        return conv1d_kernel(input, weight, b, stride, padding, dilation, groups);
+    }
+    if (input.dim() == 4) {
+        return conv2d_kernel(input, weight, b, stride, padding, dilation, groups);
+    }
+    return conv3d_kernel(input, weight, b, stride, padding, dilation, groups);
+}
+
 // -- max_pool2d -------------------------------------------------------------
 
 const OpApi& max_pool2d_api() {
@@ -1792,6 +1861,8 @@ Tensor upsample_bicubic2d_backward_kernel(const Tensor& grad_output,
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
+    m.impl("conv1d", static_cast<sig::conv1d*>(&conv1d_kernel));
+    m.impl("convolution", static_cast<sig::convolution*>(&convolution_kernel));
     m.impl("conv2d", static_cast<sig::conv2d*>(&conv2d_kernel));
     m.impl("conv3d", static_cast<sig::conv3d*>(&conv3d_kernel));
     m.impl("max_pool2d", static_cast<sig::max_pool2d*>(&max_pool2d_kernel));
