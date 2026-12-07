@@ -125,7 +125,7 @@ The backend implements the hot paths natively on the device:
 | Area | Operators |
 | --- | --- |
 | Memory | `empty`, `*_like`, `empty.memory_format`, `zeros`/`ones`/`full` and their `*_like` forms, `copy_` (host/device, casts, broadcasting), `fill_`, `zero_`, `clone`, `contiguous`, `item` |
-| Foreach | `_foreach_add`/`sub`/`mul`/`div` in scalar, list and tensor forms with writing forms, `_foreach_addcmul`/`addcdiv`, `_foreach_sqrt`/`neg`/`zero_`, `_foreach_maximum`/`minimum` and `_foreach_pow`, each with its writing form |
+| Foreach | `_foreach_add`/`sub`/`mul`/`div` in scalar, list and tensor forms with writing forms, `_foreach_addcmul`/`addcdiv`, `_foreach_sqrt`/`neg`/`zero_`, `_foreach_maximum`/`minimum` and `_foreach_pow`, each with its writing form, the unary group (`_foreach_abs`/`acos`/`asin`/`ceil`/`cos`/`cosh`/`erf`/`erfc`/`exp`/`expm1`/`floor`/`frac`/`lgamma`/`log`/`log1p`/`log10`/`log2`/`reciprocal`/`round`/`rsqrt`/`sigmoid`/`sign`/`sin`/`sinh`/`tan`/`tanh`/`trunc`, all with writing forms) and the `_foreach_clamp_min`/`clamp_max` spellings |
 | Binary | `add`/`sub`/`mul`/`div` with broadcasting, in-place and scalar forms, `pow` (tensor-scalar), `rsub`, `maximum`/`minimum`, `fmax`/`fmin`, the clamp family, `logaddexp`/`logaddexp2`, `addr` |
 | Unary | `exp`, `log`, `sqrt`, `rsqrt`, `neg`, `abs`, `relu`, `sigmoid`, `tanh`, `silu`, `gelu` and their backward kernels, plus `exp2`/`frac`/`reciprocal`/`erfinv`/`sgn`, the writing form of every elementwise operator, `logit` with its backward and `nan_to_num` with its writing form |
 | Activation | `elu`, `celu`, `leaky_relu`, `mish`, `selu`, `relu6`, `hardsigmoid`, `hardswish`, `hardtanh`, `threshold`, `softplus`, `softshrink`, `hardshrink`, their backward kernels and their writing forms |
