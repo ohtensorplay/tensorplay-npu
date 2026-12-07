@@ -642,6 +642,63 @@ Tensor adaptive_avg_pool2d_backward_kernel(const Tensor& grad_output, const Tens
     return dx;
 }
 
+// -- max unpooling ----------------------------------------------------------
+
+// The pooled values are laid back at the flat in-plane positions the window
+// indices name, over the shape the record kept from before the pooling.
+Tensor max_unpool2d_kernel(const Tensor& self, const Tensor& indices,
+                           const std::vector<int64_t>& output_size) {
+    static const OpApi api("aclnnMaxUnpool2d");
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) || self.dim() != 4 ||
+        has_negative_stride(self) || has_negative_stride(indices) ||
+        !indices.device().is_privateuse1() ||
+        (indices.dtype() != DType::Int32 && indices.dtype() != DType::Int64) ||
+        indices.sizes().vec() != self.sizes().vec() || output_size.size() != 2 || !api.valid()) {
+        return cpu_fallback::Kernel<"max_unpool2d", sig::max_unpool2d>::call(self, indices,
+                                                                             output_size);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on({self.sizes()[0], self.sizes()[1], output_size[0], output_size[1]},
+                          self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef ir = args.tensor(indices);
+    const AclIntArrayRef sr = args.ints(output_size);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, ir, sr, outr);
+    return out;
+}
+
+Tensor max_unpool3d_kernel(const Tensor& self, const Tensor& indices,
+                           const std::vector<int64_t>& output_size,
+                           const std::vector<int64_t>& stride,
+                           const std::vector<int64_t>& padding) {
+    static const OpApi api("aclnnMaxUnpool3d");
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) || self.dim() != 5 ||
+        has_negative_stride(self) || has_negative_stride(indices) ||
+        !indices.device().is_privateuse1() ||
+        (indices.dtype() != DType::Int32 && indices.dtype() != DType::Int64) ||
+        indices.sizes().vec() != self.sizes().vec() || output_size.size() != 3 || !api.valid()) {
+        return cpu_fallback::Kernel<"max_unpool3d", sig::max_unpool3d>::call(
+            self, indices, output_size, stride, padding);
+    }
+    const int index = index_of(self.device());
+    Tensor out = empty_on({self.sizes()[0], self.sizes()[1], output_size[0], output_size[1],
+                           output_size[2]},
+                          self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef ir = args.tensor(indices);
+    const AclIntArrayRef sr = args.ints(output_size);
+    const AclIntArrayRef strr = args.ints(stride.empty() ? std::vector<int64_t>{1, 1, 1} : stride);
+    const AclIntArrayRef padr = args.ints(padding.empty() ? std::vector<int64_t>{0, 0, 0} : padding);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, ir, sr, strr, padr, outr);
+    return out;
+}
+
 // -- adaptive pooling in three dimensions ------------------------------------
 
 // The device body both three-dimensional average-pool spellings share; the
@@ -1466,6 +1523,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("max_pool3d_with_indices_backward",
            static_cast<sig::max_pool3d_with_indices_backward*>(
                &max_pool3d_with_indices_backward_kernel));
+    m.impl("max_unpool2d", static_cast<sig::max_unpool2d*>(&max_unpool2d_kernel));
+    m.impl("max_unpool3d", static_cast<sig::max_unpool3d*>(&max_unpool3d_kernel));
     m.impl("adaptive_avg_pool2d",
            static_cast<sig::adaptive_avg_pool2d*>(&adaptive_avg_pool2d_kernel));
     m.impl("adaptive_avg_pool2d_backward",
