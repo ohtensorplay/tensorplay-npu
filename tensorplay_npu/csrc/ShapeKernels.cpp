@@ -471,6 +471,34 @@ Tensor reflection_pad3d_backward_kernel(const Tensor& grad_output, const Tensor&
                                 sig::reflection_pad3d_backward>::call(grad_output, self, padding);
 }
 
+// The circular padding wraps the innermost axes; the operator speaks the two-
+// and three-axis widths, which the padding length selects.
+Tensor circular_pad_nd_kernel(const Tensor& self, const std::vector<int64_t>& pad) {
+    static const OpApi api2("aclnnCircularPad2d");
+    static const OpApi api3("aclnnCircularPad3d");
+    if (on_device(self) && pad.size() == 4 && (self.dim() == 3 || self.dim() == 4)) {
+        if (auto r = pad_extend(self, pad, 2, api2)) return *r;
+    }
+    if (on_device(self) && pad.size() == 6 && (self.dim() == 4 || self.dim() == 5)) {
+        if (auto r = pad_extend(self, pad, 3, api3)) return *r;
+    }
+    return cpu_fallback::Kernel<"circular_pad_nd", sig::circular_pad_nd>::call(self, pad);
+}
+
+Tensor circular_pad_nd_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                       const std::vector<int64_t>& pad) {
+    static const OpApi api2("aclnnCircularPad2dBackward");
+    static const OpApi api3("aclnnCircularPad3dBackward");
+    if (pad.size() == 4 && (self.dim() == 3 || self.dim() == 4)) {
+        if (auto r = pad_gradient(grad_output, self, pad, 2, api2)) return *r;
+    }
+    if (pad.size() == 6 && (self.dim() == 4 || self.dim() == 5)) {
+        if (auto r = pad_gradient(grad_output, self, pad, 3, api3)) return *r;
+    }
+    return cpu_fallback::Kernel<"circular_pad_nd_backward", sig::circular_pad_nd_backward>::call(
+        grad_output, self, pad);
+}
+
 // -- im2col -----------------------------------------------------------------
 
 Tensor im2col_kernel(const Tensor& self, const std::vector<int64_t>& kernel_size,
@@ -849,6 +877,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
            static_cast<sig::reflection_pad3d*>(&reflection_pad3d_kernel));
     m.impl("reflection_pad3d_backward",
            static_cast<sig::reflection_pad3d_backward*>(&reflection_pad3d_backward_kernel));
+    m.impl("circular_pad_nd", static_cast<sig::circular_pad_nd*>(&circular_pad_nd_kernel));
+    m.impl("circular_pad_nd_backward",
+           static_cast<sig::circular_pad_nd_backward*>(&circular_pad_nd_backward_kernel));
     m.impl("im2col", static_cast<sig::im2col*>(&im2col_kernel));
     m.impl("diag", static_cast<sig::diag*>(&diag_kernel));
     m.impl("trace", static_cast<sig::trace*>(&trace_kernel));
