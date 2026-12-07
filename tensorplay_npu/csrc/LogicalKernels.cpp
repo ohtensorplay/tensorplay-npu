@@ -82,6 +82,36 @@ Tensor where_self_kernel(const Tensor& condition, const Tensor& self, const Tens
     return out;
 }
 
+// A constant the operator takes as a tensor: a zero-dimensional value of the
+// element type of its companion operand.
+Tensor scalar_on_device(const Scalar& value, DType dtype, int index) {
+    Tensor t = empty_on({}, dtype, index);
+    t.fill_(value);
+    return t;
+}
+
+Tensor where_scalar_self_kernel(const Tensor& condition, const Scalar& self,
+                                const Tensor& other) {
+    if (!device_operand(condition) || condition.dtype() != DType::Bool ||
+        !device_operand(other) || !is_native_float(other.dtype())) {
+        return cpu_fallback::Kernel<"where.ScalarSelf", sig::where__ScalarSelf>::call(
+            condition, self, other);
+    }
+    const int index = index_of(other.device());
+    return where_self_kernel(condition, scalar_on_device(self, other.dtype(), index), other);
+}
+
+Tensor where_scalar_other_kernel(const Tensor& condition, const Tensor& self,
+                                 const Scalar& other) {
+    if (!device_operand(condition) || condition.dtype() != DType::Bool ||
+        !device_operand(self) || !is_native_float(self.dtype())) {
+        return cpu_fallback::Kernel<"where.ScalarOther", sig::where__ScalarOther>::call(
+            condition, self, other);
+    }
+    const int index = index_of(self.device());
+    return where_self_kernel(condition, self, scalar_on_device(other, self.dtype(), index));
+}
+
 // -- masked_fill ------------------------------------------------------------
 
 // The mask must agree with the operand shape; the filled value is a constant
@@ -534,6 +564,10 @@ Tensor any_dims_kernel(const Tensor& self, const std::optional<std::vector<int64
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULogicalKernels) {
     m.impl("where.self", static_cast<sig::where__self*>(&where_self_kernel));
+    m.impl("where.ScalarSelf",
+           static_cast<sig::where__ScalarSelf*>(&where_scalar_self_kernel));
+    m.impl("where.ScalarOther",
+           static_cast<sig::where__ScalarOther*>(&where_scalar_other_kernel));
     m.impl("masked_fill", static_cast<sig::masked_fill*>(&masked_fill_scalar_kernel));
     m.impl("masked_fill_", static_cast<sig::masked_fill_*>(&masked_fill_scalar__kernel));
     m.impl("masked_fill.Scalar",
