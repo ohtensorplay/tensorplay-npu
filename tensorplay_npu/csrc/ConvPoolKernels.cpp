@@ -2,6 +2,7 @@
 
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "AscendOpApi.h"
@@ -600,13 +601,16 @@ std::vector<int64_t> adaptive_output_size(const Tensor& input,
     return out;
 }
 
-Tensor adaptive_avg_pool2d_kernel(const Tensor& input,
-                                  const std::vector<int64_t>& output_size) {
+// The pooled result of the batched two-dimensional form, or nothing when the
+// operand is not one this backend pools.  Every spatial form below reads the
+// mean and the maximum through these two helpers, so the geometry is decided
+// once.
+std::optional<Tensor> adaptive_avg_pool2d_on(const Tensor& input,
+                                             const std::vector<int64_t>& output_size) {
     static const OpApi api("aclnnAdaptiveAvgPool2d");
     if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 4 ||
         has_negative_stride(input) || output_size.size() != 2 || !api.valid()) {
-        return cpu_fallback::Kernel<"adaptive_avg_pool2d", sig::adaptive_avg_pool2d>::call(
-            input, output_size);
+        return std::nullopt;
     }
     const int index = index_of(input.device());
     const std::vector<int64_t> sizes = adaptive_output_size(input, output_size);
@@ -619,6 +623,13 @@ Tensor adaptive_avg_pool2d_kernel(const Tensor& input,
     const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
     api.run(index, ir, sr, outr);
     return out;
+}
+
+Tensor adaptive_avg_pool2d_kernel(const Tensor& input,
+                                  const std::vector<int64_t>& output_size) {
+    if (auto r = adaptive_avg_pool2d_on(input, output_size)) return *r;
+    return cpu_fallback::Kernel<"adaptive_avg_pool2d", sig::adaptive_avg_pool2d>::call(
+        input, output_size);
 }
 
 Tensor adaptive_avg_pool2d_backward_kernel(const Tensor& grad_output, const Tensor& input) {
@@ -900,26 +911,174 @@ Tensor adaptive_avg_pool3d_backward_op_kernel(const Tensor& grad_output, const T
                                 sig::adaptive_avg_pool3d_backward>::call(grad_output, input);
 }
 
-Tensor adaptive_max_pool2d_kernel(const Tensor& input, const std::vector<int64_t>& output_size) {
+// The pooled values together with the in-plane position of every maximum.
+// The operator writes the positions as 32-bit and the public form publishes
+// them as 64-bit, so the buffer stays narrow here and is widened once at the
+// call site.
+std::optional<std::pair<Tensor, Tensor>> adaptive_max_pool2d_on(
+        const Tensor& input, const std::vector<int64_t>& output_size) {
     static const OpApi api("aclnnAdaptiveMaxPool2d");
     if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 4 ||
         has_negative_stride(input) || output_size.size() != 2 || !api.valid()) {
-        return cpu_fallback::Kernel<"adaptive_max_pool2d", sig::adaptive_max_pool2d>::call(
-            input, output_size);
+        return std::nullopt;
     }
     const int index = index_of(input.device());
     const std::vector<int64_t> sizes = adaptive_output_size(input, output_size);
     const std::vector<int64_t> shape = {input.sizes()[0], input.sizes()[1], sizes[0], sizes[1]};
     Tensor out = empty_on(shape, input.dtype(), index);
     Tensor idx = empty_on(shape, DType::Int32, index);
-    if (out.numel() == 0) return out;
+    if (out.numel() == 0) return std::make_pair(out, idx);
     AclArgs args;
     const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCHW);
     const AclIntArrayRef sr = args.ints(sizes);
     const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
     const AclTensorRef idxr = args.tensor_format(idx, ACL_FORMAT_NCHW);
     api.run(index, ir, sr, outr, idxr);
-    return out;
+    return std::make_pair(out, idx);
+}
+
+Tensor adaptive_max_pool2d_kernel(const Tensor& input, const std::vector<int64_t>& output_size) {
+    if (auto r = adaptive_max_pool2d_on(input, output_size)) return r->first;
+    return cpu_fallback::Kernel<"adaptive_max_pool2d", sig::adaptive_max_pool2d>::call(
+        input, output_size);
+}
+
+std::tuple<Tensor, Tensor> adaptive_max_pool2d_indices_kernel(
+    const Tensor& input, const std::vector<int64_t>& output_size) {
+    if (auto r = adaptive_max_pool2d_on(input, output_size)) {
+        return {r->first, cast_on_device(r->second, DType::Int64)};
+    }
+    return cpu_fallback::Kernel<"adaptive_max_pool2d_with_indices",
+                                sig::adaptive_max_pool2d_with_indices>::call(input, output_size);
+}
+
+// The batched two-dimensional form above also defines the one-dimensional
+// one: the missing height is a view with a single entry, so the mean, the
+// maximum and the reported positions all come from the same operator.  An
+// unbatched [C, L] operand takes a leading batch of one, again as a view.
+std::optional<Tensor> pool1d_as_2d(const Tensor& self) {
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        (self.dim() != 2 && self.dim() != 3) || has_negative_stride(self)) {
+        return std::nullopt;
+    }
+    Tensor x = self.unsqueeze(-2);
+    return x.dim() == 3 ? x.unsqueeze(0) : x;
+}
+
+std::vector<int64_t> pool1d_result_shape(const Tensor& self, int64_t length) {
+    return self.dim() == 3 ? std::vector<int64_t>{self.sizes()[0], self.sizes()[1], length}
+                           : std::vector<int64_t>{self.sizes()[0], length};
+}
+
+Tensor adaptive_avg_pool1d_kernel(const Tensor& self, const std::vector<int64_t>& output_size) {
+    if (output_size.size() == 1) {
+        if (auto x = pool1d_as_2d(self)) {
+            if (auto pooled = adaptive_avg_pool2d_on(*x, {1, output_size[0]})) {
+                return pooled->reshape(pool1d_result_shape(self, pooled->sizes()[3]));
+            }
+        }
+    }
+    return cpu_fallback::Kernel<"adaptive_avg_pool1d", sig::adaptive_avg_pool1d>::call(
+        self, output_size);
+}
+
+std::tuple<Tensor, Tensor> adaptive_max_pool1d_kernel(const Tensor& self,
+                                                     const std::vector<int64_t>& output_size) {
+    if (output_size.size() == 1) {
+        if (auto x = pool1d_as_2d(self)) {
+            if (auto pooled = adaptive_max_pool2d_on(*x, {1, output_size[0]})) {
+                const std::vector<int64_t> shape =
+                    pool1d_result_shape(self, pooled->first.sizes()[3]);
+                return {pooled->first.reshape(shape),
+                        cast_on_device(pooled->second, DType::Int64).reshape(shape)};
+            }
+        }
+    }
+    return cpu_fallback::Kernel<"adaptive_max_pool1d", sig::adaptive_max_pool1d>::call(
+        self, output_size);
+}
+
+std::tuple<Tensor, Tensor> adaptive_max_pool3d_kernel(const Tensor& input,
+                                                     const std::vector<int64_t>& output_size) {
+    static const OpApi api("aclnnAdaptiveMaxPool3d");
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 5 ||
+        has_negative_stride(input) || output_size.size() != 3 || !api.valid()) {
+        return cpu_fallback::Kernel<"adaptive_max_pool3d", sig::adaptive_max_pool3d>::call(
+            input, output_size);
+    }
+    const int index = index_of(input.device());
+    const std::vector<int64_t> sizes = adaptive_output_size(input, output_size);
+    const std::vector<int64_t> shape = {input.sizes()[0], input.sizes()[1],
+                                        sizes[0], sizes[1], sizes[2]};
+    Tensor out = empty_on(shape, input.dtype(), index);
+    Tensor idx = empty_on(shape, DType::Int32, index);
+    if (out.numel() == 0) return {out, cast_on_device(idx, DType::Int64)};
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCDHW);
+    const AclIntArrayRef sr = args.ints(sizes);
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCDHW);
+    const AclTensorRef idxr = args.tensor_format(idx, ACL_FORMAT_NCDHW);
+    api.run(index, ir, sr, outr, idxr);
+    return {out, cast_on_device(idx, DType::Int64)};
+}
+
+// The gradient reuses the forward geometry, so the positions are recomputed
+// from the same operand rather than carried in the signature.
+Tensor adaptive_max_pool2d_backward_kernel(const Tensor& grad_output, const Tensor& input) {
+    static const OpApi api("aclnnAdaptiveMaxPool2dBackward");
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 4 ||
+        has_negative_stride(input) || has_negative_stride(grad_output) ||
+        !grad_output.device().is_privateuse1() || grad_output.dtype() != input.dtype() ||
+        grad_output.dim() != 4 || !api.valid()) {
+        return cpu_fallback::Kernel<"adaptive_max_pool2d_backward",
+                                    sig::adaptive_max_pool2d_backward>::call(grad_output, input);
+    }
+    const auto pooled = adaptive_max_pool2d_on(
+        input, {grad_output.sizes()[2], grad_output.sizes()[3]});
+    if (!pooled) {
+        return cpu_fallback::Kernel<"adaptive_max_pool2d_backward",
+                                    sig::adaptive_max_pool2d_backward>::call(grad_output, input);
+    }
+    const int index = index_of(input.device());
+    Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor_format(grad_output, ACL_FORMAT_NCHW);
+    const AclTensorRef xr = args.tensor_format(input, ACL_FORMAT_NCHW);
+    const AclTensorRef idxr = args.tensor_format(pooled->second, ACL_FORMAT_NCHW);
+    const AclTensorRef dxr = args.tensor_format(dx, ACL_FORMAT_NCHW);
+    api.run(index, dyr, xr, idxr, dxr);
+    return dx;
+}
+
+Tensor adaptive_max_pool3d_backward_kernel(const Tensor& grad_output, const Tensor& input,
+                                           const Tensor& indices) {
+    static const OpApi api("aclnnAdaptiveMaxPool3dBackward");
+    const bool narrow_indices =
+        indices.dtype() == DType::Int32 || indices.dtype() == DType::Int64;
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 5 ||
+        has_negative_stride(input) || has_negative_stride(grad_output) ||
+        !grad_output.device().is_privateuse1() || grad_output.dtype() != input.dtype() ||
+        grad_output.dim() != 5 || !indices.device().is_privateuse1() || !narrow_indices ||
+        !api.valid()) {
+        return cpu_fallback::Kernel<"adaptive_max_pool3d_backward",
+                                    sig::adaptive_max_pool3d_backward>::call(
+            grad_output, input, indices);
+    }
+    const int index = index_of(input.device());
+    // The positions travel as the operator wrote them, then are published
+    // wide, so the narrow form is what the gradient expects back.
+    const Tensor idx = indices.dtype() == DType::Int32 ? indices
+                                                      : cast_on_device(indices, DType::Int32);
+    Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor_format(grad_output, ACL_FORMAT_NCDHW);
+    const AclTensorRef xr = args.tensor_format(input, ACL_FORMAT_NCDHW);
+    const AclTensorRef idxr = args.tensor_format(idx, ACL_FORMAT_NCDHW);
+    const AclTensorRef dxr = args.tensor_format(dx, ACL_FORMAT_NCDHW);
+    api.run(index, dyr, xr, idxr, dxr);
+    return dx;
 }
 
 // -- upsampling -------------------------------------------------------------
@@ -1662,10 +1821,25 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("max_unpool3d", static_cast<sig::max_unpool3d*>(&max_unpool3d_kernel));
     m.impl("adaptive_avg_pool2d",
            static_cast<sig::adaptive_avg_pool2d*>(&adaptive_avg_pool2d_kernel));
+    m.impl("adaptive_avg_pool1d",
+           static_cast<sig::adaptive_avg_pool1d*>(&adaptive_avg_pool1d_kernel));
     m.impl("adaptive_avg_pool2d_backward",
            static_cast<sig::adaptive_avg_pool2d_backward*>(&adaptive_avg_pool2d_backward_kernel));
     m.impl("adaptive_max_pool2d",
            static_cast<sig::adaptive_max_pool2d*>(&adaptive_max_pool2d_kernel));
+    m.impl("adaptive_max_pool2d_with_indices",
+           static_cast<sig::adaptive_max_pool2d_with_indices*>(
+               &adaptive_max_pool2d_indices_kernel));
+    m.impl("adaptive_max_pool2d_backward",
+           static_cast<sig::adaptive_max_pool2d_backward*>(
+               &adaptive_max_pool2d_backward_kernel));
+    m.impl("adaptive_max_pool1d",
+           static_cast<sig::adaptive_max_pool1d*>(&adaptive_max_pool1d_kernel));
+    m.impl("adaptive_max_pool3d",
+           static_cast<sig::adaptive_max_pool3d*>(&adaptive_max_pool3d_kernel));
+    m.impl("adaptive_max_pool3d_backward",
+           static_cast<sig::adaptive_max_pool3d_backward*>(
+               &adaptive_max_pool3d_backward_kernel));
     m.impl("upsample_nearest2d",
            static_cast<sig::upsample_nearest2d*>(&upsample_nearest2d_kernel));
     m.impl("upsample_nearest2d_backward",
