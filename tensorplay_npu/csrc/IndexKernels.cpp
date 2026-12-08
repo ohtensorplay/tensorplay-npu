@@ -266,6 +266,29 @@ std::tuple<Tensor, Tensor> cummin_kernel(const Tensor& self, int64_t dim) {
     return cum_extreme(self, dim, api, false);
 }
 
+// The writing forms hand the running extreme and its position to buffers the
+// caller allocated; the scan itself is the same launch either way.
+void cum_extreme_helper(const Tensor& self, Tensor& values, Tensor& indices, int64_t dim,
+                        bool want_max) {
+    const std::tuple<Tensor, Tensor> result =
+        want_max ? cummax_kernel(self, dim) : cummin_kernel(self, dim);
+    strided_copy(values, std::get<0>(result));
+    const Tensor& positions = std::get<1>(result);
+    if (indices.dtype() == positions.dtype()) {
+        strided_copy(indices, positions);
+    } else {
+        indices.copy_(positions);
+    }
+}
+
+void cummax_helper_kernel(const Tensor& self, Tensor& values, Tensor& indices, int64_t dim) {
+    cum_extreme_helper(self, values, indices, dim, true);
+}
+
+void cummin_helper_kernel(const Tensor& self, Tensor& values, Tensor& indices, int64_t dim) {
+    cum_extreme_helper(self, values, indices, dim, false);
+}
+
 Tensor gather_kernel(const Tensor& self, int64_t dim, const Tensor& index) {
     static const OpApi api("aclnnGather");
     const bool native = on_device(self) && on_device(index) && api.valid() &&
@@ -1169,6 +1192,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
     m.impl("cumprod_", static_cast<sig::cumprod_*>(&cumprod__kernel));
     m.impl("cummax", static_cast<sig::cummax*>(&cummax_kernel));
     m.impl("cummin", static_cast<sig::cummin*>(&cummin_kernel));
+    m.impl("_cummax_helper", static_cast<sig::_cummax_helper*>(&cummax_helper_kernel));
+    m.impl("_cummin_helper", static_cast<sig::_cummin_helper*>(&cummin_helper_kernel));
     m.impl("gather", static_cast<sig::gather*>(&gather_kernel));
     m.impl("index_select", static_cast<sig::index_select*>(&index_select_kernel));
     m.impl("index_add", static_cast<sig::index_add*>(&index_add_kernel));

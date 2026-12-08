@@ -913,6 +913,58 @@ Tensor stack_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     return out;
 }
 
+// -- chunk_cat ---------------------------------------------------------------
+
+// Splits every tensor into ``num_chunks`` pieces along ``dim`` and joins the
+// pieces along the dimension after it, zero-padding the split axis when the
+// piece count does not divide it.
+Tensor chunk_cat_kernel(const std::vector<Tensor>& tensors, int64_t dim,
+                        int64_t num_chunks) {
+    static const OpApi api("aclnnChunkCat");
+    bool native = !tensors.empty() && num_chunks >= 1 && api.valid();
+    const DType dtype = tensors.empty() ? DType::Float32 : tensors[0].dtype();
+    for (const Tensor& t : tensors) {
+        native = native && on_device(t) && is_native_float(t.dtype()) &&
+                 t.dtype() == dtype && t.dim() >= 1 && t.dim() <= kMaxAclDims &&
+                 t.numel() > 0 && !has_negative_stride(t);
+    }
+    const int64_t rank = tensors.empty() ? 0 : tensors[0].dim();
+    bool same_rank = true;
+    for (const Tensor& t : tensors) same_rank = same_rank && t.dim() == rank;
+    int64_t axis = dim;
+    if (dim < 0) {
+        if (!same_rank) {
+            native = false;
+        } else {
+            axis = dim + rank;
+        }
+    }
+    // The operator folds every dimension after ``dim`` into one, so only the
+    // leading axis has a direct form.
+    native = native && axis == 0;
+    if (!native) {
+        return cpu_fallback::Kernel<"_chunk_cat", sig::_chunk_cat>::call(
+            tensors, dim, num_chunks);
+    }
+    int64_t cols = 0;
+    for (const Tensor& t : tensors) {
+        const int64_t rows = t.size(0);
+        const int64_t piece = (rows + num_chunks - 1) / num_chunks;
+        cols += piece * (t.numel() / rows);
+    }
+    const int index = index_of(tensors[0].device());
+    Tensor out = empty_on({num_chunks, cols}, dtype, index);
+    if (out.numel() == 0) return out;
+    std::vector<Tensor> operands;
+    operands.reserve(tensors.size());
+    for (const Tensor& t : tensors) operands.push_back(dense(t));
+    AclArgs args;
+    const AclTensorListRef list = args.tensor_list(operands);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, list, axis, num_chunks, outr);
+    return out;
+}
+
 // -- fill_diagonal_ ----------------------------------------------------------
 
 Tensor& fill_diagonal__kernel(Tensor& self, const Scalar& fill_value, bool wrap) {
@@ -1033,6 +1085,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("pixel_shuffle", static_cast<sig::pixel_shuffle*>(&pixel_shuffle_kernel));
     m.impl("pixel_unshuffle", static_cast<sig::pixel_unshuffle*>(&pixel_unshuffle_kernel));
     m.impl("stack", static_cast<sig::stack*>(&stack_kernel));
+    m.impl("_chunk_cat", static_cast<sig::_chunk_cat*>(&chunk_cat_kernel));
     m.impl("tril_", static_cast<sig::tril_*>(&tril__kernel));
     m.impl("triu_", static_cast<sig::triu_*>(&triu__kernel));
     m.impl("fill_diagonal_", static_cast<sig::fill_diagonal_*>(&fill_diagonal__kernel));
