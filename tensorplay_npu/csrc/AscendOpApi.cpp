@@ -152,6 +152,9 @@ bool acl_dtype_of(DType dtype, aclDataType* data_type) {
         case DType::Int16: *data_type = ACL_INT16; return true;
         case DType::Int8: *data_type = ACL_INT8; return true;
         case DType::UInt8: *data_type = ACL_UINT8; return true;
+        case DType::QInt8: *data_type = ACL_INT8; return true;
+        case DType::QUInt8: *data_type = ACL_UINT8; return true;
+        case DType::QInt32: *data_type = ACL_INT32; return true;
         case DType::Bool: *data_type = ACL_BOOL; return true;
         default: return false;
     }
