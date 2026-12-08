@@ -3677,3 +3677,39 @@ def test_amp_non_finite_check_and_unscale_host_fallback():
         err = (got - expected).abs().max().item()
         assert err <= 1e-6, ("host unscale", err)
     assert found_inf.item() == 0.0
+
+
+# -- P58: the flattened diagonal and the scaled logarithm -------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_diagflat(dtype, tol):
+    x = rand(3, 4, seed=1, dtype=dtype)
+    close(tp.diagflat(x.to("npu")), tp.diagflat(x), tol, "diagflat matrix")
+    v = rand(5, seed=2, dtype=dtype)
+    for offset in (-2, -1, 0, 1, 3):
+        close(tp.diagflat(v.to("npu"), offset), tp.diagflat(v, offset), tol,
+              f"diagflat offset={offset}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_xlogy(dtype, tol):
+    a = rand(4, 5, seed=3, dtype=dtype)
+    b = tp.rand(4, 5).add(0.5).to(dtype)
+    an, bn = a.to("npu"), b.to("npu")
+    close(tp.xlogy(an, bn), tp.xlogy(a, b), tol, "xlogy tensor")
+    close(tp.xlogy(2.0, bn), tp.xlogy(2.0, b), tol, "xlogy scalar self")
+    close(tp.xlogy(an, 2.0), tp.xlogy(a, 2.0), tol, "xlogy scalar other")
+
+    got = an.clone()
+    got.xlogy_(bn)
+    close(got, a.xlogy(b), tol, "xlogy_ tensor")
+    got = an.clone()
+    got.xlogy_(2.0)
+    close(got, a.xlogy(2.0), tol, "xlogy_ scalar other")
+
+
+def test_xlogy_broadcast_and_zero():
+    a = tp.tensor([[0.0], [1.0], [2.0]])
+    b = tp.tensor([[90.0, 2.0, 0.5, 1.0]])
+    close(tp.xlogy(a.to("npu"), b.to("npu")), tp.xlogy(a, b), 1e-5,
+          "xlogy broadcast with a zero multiplier")

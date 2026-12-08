@@ -845,6 +845,19 @@ def main():
                       amp_found_cpu, amp_inv_cpu)
     report("_amp_foreach_non_finite_check_and_unscale_(4x1M)", npu_ms, cpu_ms)
 
+    df_x = tp.randn(1024, 1024, device="npu")
+    df_x_cpu = df_x.cpu()
+    npu_ms, _ = bench(tp.diagflat, df_x, 2)
+    cpu_ms, _ = bench(tp.diagflat, df_x_cpu, 2)
+    report("diagflat(1024x1024, offset=2)", npu_ms, cpu_ms)
+
+    xl_a = tp.randn(1024, 1024, device="npu")
+    xl_b = tp.rand(1024, 1024, device="npu").add(0.5)
+    xl_a_cpu, xl_b_cpu = xl_a.cpu(), xl_b.cpu()
+    npu_ms, _ = bench(tp.xlogy, xl_a, xl_b)
+    cpu_ms, _ = bench(tp.xlogy, xl_a_cpu, xl_b_cpu)
+    report("xlogy(1024x1024)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
