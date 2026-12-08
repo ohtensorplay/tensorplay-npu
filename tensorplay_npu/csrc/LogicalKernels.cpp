@@ -112,6 +112,35 @@ Tensor where_scalar_other_kernel(const Tensor& condition, const Tensor& self,
     return where_self_kernel(condition, self, scalar_on_device(other, self.dtype(), index));
 }
 
+// The two constants share one element type: a floating-point side widens to
+// float64 when either is float64, and otherwise the pair counts in int64.
+DType where_scalar_common_dtype(const Scalar& self, const Scalar& other) {
+    if (self.dtype() == DType::Float64 || other.dtype() == DType::Float64) {
+        return DType::Float64;
+    }
+    if (self.isFloatingPoint() || other.isFloatingPoint()) {
+        return DType::Float32;
+    }
+    return DType::Int64;
+}
+
+Tensor where_scalar_scalar_kernel(const Tensor& condition, const Scalar& self,
+                                  const Scalar& other) {
+    if (self.isComplex() || other.isComplex()) {
+        return cpu_fallback::Kernel<"where.Scalar", sig::where__Scalar>::call(
+            condition, self, other);
+    }
+    const DType common = where_scalar_common_dtype(self, other);
+    if (!device_operand(condition) || condition.dtype() != DType::Bool ||
+        !is_native_float(common)) {
+        return cpu_fallback::Kernel<"where.Scalar", sig::where__Scalar>::call(
+            condition, self, other);
+    }
+    const int index = index_of(condition.device());
+    return where_self_kernel(condition, scalar_on_device(self, common, index),
+                             scalar_on_device(other, common, index));
+}
+
 // -- masked_fill ------------------------------------------------------------
 
 // The mask must agree with the operand shape; the filled value is a constant
@@ -658,6 +687,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULogicalKernels) {
            static_cast<sig::where__ScalarSelf*>(&where_scalar_self_kernel));
     m.impl("where.ScalarOther",
            static_cast<sig::where__ScalarOther*>(&where_scalar_other_kernel));
+    m.impl("where.Scalar",
+           static_cast<sig::where__Scalar*>(&where_scalar_scalar_kernel));
     m.impl("masked_fill", static_cast<sig::masked_fill*>(&masked_fill_scalar_kernel));
     m.impl("masked_fill_", static_cast<sig::masked_fill_*>(&masked_fill_scalar__kernel));
     m.impl("masked_fill.Scalar",
