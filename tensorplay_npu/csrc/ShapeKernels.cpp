@@ -525,6 +525,14 @@ Tensor circular_pad_nd_backward_kernel(const Tensor& grad_output, const Tensor& 
 
 // -- im2col -----------------------------------------------------------------
 
+// A parameter handed over as an empty or one-element vector extends to the
+// pair a two-dimensional gather reads.
+std::vector<int64_t> pair_parameter(const std::vector<int64_t>& value, int64_t fill) {
+    if (value.empty()) return {fill, fill};
+    if (value.size() == 1) return {value[0], value[0]};
+    return value;
+}
+
 Tensor im2col_kernel(const Tensor& self, const std::vector<int64_t>& kernel_size,
                      const std::vector<int64_t>& dilation, const std::vector<int64_t>& padding,
                      const std::vector<int64_t>& stride) {
@@ -611,6 +619,42 @@ Tensor col2im_kernel(const Tensor& self, const std::vector<int64_t>& output_size
     const AclTensorRef outr = args.tensor(out);
     api.run(index, xr, orr, kr, dr, pr, sr, outr);
     return out;
+}
+
+// The gather's adjoint: the patches of the gradient fold back into an image.
+// The spatial extent of that image is the trailing pair of the recorded input
+// size, and the folding is the same operation col2im performs.
+Tensor im2col_backward_kernel(const Tensor& grad_output,
+                              const std::vector<int64_t>& input_size,
+                              const std::vector<int64_t>& kernel_size,
+                              const std::vector<int64_t>& dilation,
+                              const std::vector<int64_t>& padding,
+                              const std::vector<int64_t>& stride) {
+    if (input_size.size() != 3 && input_size.size() != 4) {
+        TP_THROW(ValueError,
+                 "im2col_backward: expected input_size with 3 (unbatched) or 4 elements");
+    }
+    const std::vector<int64_t> output_size{input_size[input_size.size() - 2],
+                                           input_size[input_size.size() - 1]};
+    return col2im_kernel(grad_output, output_size, kernel_size,
+                         pair_parameter(dilation, 1), pair_parameter(padding, 0),
+                         pair_parameter(stride, 1));
+}
+
+// The folding's adjoint: the image gradient is gathered back into patches,
+// which is the im2col gather itself.  The recorded input and output sizes
+// only describe the folded operand and need no further use.
+Tensor col2im_backward_kernel(const Tensor& grad_output,
+                              const std::vector<int64_t>& input_size,
+                              const std::vector<int64_t>& output_size,
+                              const std::vector<int64_t>& kernel_size,
+                              const std::vector<int64_t>& dilation,
+                              const std::vector<int64_t>& padding,
+                              const std::vector<int64_t>& stride) {
+    (void)input_size;
+    (void)output_size;
+    return im2col_kernel(grad_output, kernel_size, pair_parameter(dilation, 1),
+                         pair_parameter(padding, 0), pair_parameter(stride, 1));
 }
 
 // -- unfold backward ---------------------------------------------------------
@@ -1181,6 +1225,44 @@ Tensor stack_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     return out;
 }
 
+// -- cartesian product -------------------------------------------------------
+
+// Every combination of one element from each operand, the first operand
+// varying slowest.  Each operand is broadcast into the full grid and the grid
+// is read back row-major, one column per operand.
+Tensor cartesian_prod_kernel(const std::vector<Tensor>& tensors) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"cartesian_prod", sig::cartesian_prod>::call(tensors);
+    };
+    if (tensors.empty()) return host();
+    if (tensors.size() == 1) {
+        const Tensor& only = tensors[0];
+        return on_device(only) && only.dim() == 1 && !has_negative_stride(only) ? only : host();
+    }
+    const DType dtype = tensors[0].dtype();
+    std::vector<int64_t> full;
+    full.reserve(tensors.size());
+    for (const Tensor& t : tensors) {
+        if (!on_device(t) || t.dim() != 1 || t.dtype() != dtype || has_negative_stride(t)) {
+            return host();
+        }
+        full.push_back(t.sizes()[0]);
+    }
+    const int64_t count = static_cast<int64_t>(tensors.size());
+    std::vector<Tensor> columns;
+    columns.reserve(tensors.size());
+    for (int64_t i = 0; i < count; ++i) {
+        std::vector<int64_t> view(static_cast<size_t>(count), 1);
+        view[static_cast<size_t>(i)] = full[static_cast<size_t>(i)];
+        const Tensor column =
+            tensors[static_cast<size_t>(i)].reshape(view).expand(full).reshape({-1, 1});
+        if (!column.device().is_privateuse1()) return host();
+        columns.push_back(column);
+    }
+    const Tensor out = Tensor::cat(columns, 1);
+    return out.device().is_privateuse1() ? out : host();
+}
+
 // -- chunk_cat ---------------------------------------------------------------
 
 // Splits every tensor into ``num_chunks`` pieces along ``dim`` and joins the
@@ -1350,6 +1432,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("circular_pad_nd_backward",
            static_cast<sig::circular_pad_nd_backward*>(&circular_pad_nd_backward_kernel));
     m.impl("im2col", static_cast<sig::im2col*>(&im2col_kernel));
+    m.impl("im2col_backward",
+           static_cast<sig::im2col_backward*>(&im2col_backward_kernel));
     m.impl("diag", static_cast<sig::diag*>(&diag_kernel));
     m.impl("diagflat", static_cast<sig::diagflat*>(&diagflat_kernel));
     m.impl("trace", static_cast<sig::trace*>(&trace_kernel));
@@ -1364,11 +1448,14 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("pixel_shuffle", static_cast<sig::pixel_shuffle*>(&pixel_shuffle_kernel));
     m.impl("pixel_unshuffle", static_cast<sig::pixel_unshuffle*>(&pixel_unshuffle_kernel));
     m.impl("stack", static_cast<sig::stack*>(&stack_kernel));
+    m.impl("cartesian_prod", static_cast<sig::cartesian_prod*>(&cartesian_prod_kernel));
     m.impl("_chunk_cat", static_cast<sig::_chunk_cat*>(&chunk_cat_kernel));
     m.impl("tril_", static_cast<sig::tril_*>(&tril__kernel));
     m.impl("triu_", static_cast<sig::triu_*>(&triu__kernel));
     m.impl("fill_diagonal_", static_cast<sig::fill_diagonal_*>(&fill_diagonal__kernel));
     m.impl("col2im", static_cast<sig::col2im*>(&col2im_kernel));
+    m.impl("col2im_backward",
+           static_cast<sig::col2im_backward*>(&col2im_backward_kernel));
     m.impl("unfold_backward", static_cast<sig::unfold_backward*>(&unfold_backward_kernel));
     m.impl("dim", static_cast<sig::dim*>(&dim_kernel));
     m.impl("numel", static_cast<sig::numel*>(&numel_kernel));

@@ -3,6 +3,7 @@
 // owns the tiling and the cube configuration.
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -1149,8 +1150,7 @@ Tensor inner_kernel(const Tensor& self, const Tensor& other) {
 // The Kronecker product interleaves one factor into every position of the
 // other, which is a broadcast product over interleaved extents followed by a
 // view back to the combined shape.
-Tensor kron_kernel(const Tensor& self, const Tensor& other) {
-    const int64_t maxdim = std::max(self.dim(), other.dim());
+Tensor kron_kernel(const Tensor& self, const Tensor& other) {    const int64_t maxdim = std::max(self.dim(), other.dim());
     const bool native = self.device().is_privateuse1() && other.device().is_privateuse1() &&
                         self.dtype() == other.dtype() && is_native_float(self.dtype()) &&
                         !has_negative_stride(self) && !has_negative_stride(other) &&
@@ -1175,6 +1175,138 @@ Tensor kron_kernel(const Tensor& self, const Tensor& other) {
         return cpu_fallback::Kernel<"kron", sig::kron>::call(self, other);
     }
     return product.reshape(result_shape);
+}
+
+// -- triangular systems ------------------------------------------------------
+
+// A triangular system in the operand's own precision.  The operator solves
+// A X = B for a triangular A; a right-side system is the transposed left
+// system, X A = B  <=>  A^T X^T = B^T.
+Tensor solve_triangular_kernel(const Tensor& A, const Tensor& B, bool upper, bool left,
+                               bool unitriangular) {
+    static const OpApi api("aclnnTriangularSolve");
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"linalg_solve_triangular",
+                                    sig::linalg_solve_triangular>::call(A, B, upper, left,
+                                                                        unitriangular);
+    };
+    const bool real = A.dtype() == DType::Float32 || A.dtype() == DType::Float64;
+    if (!api.valid() || !A.device().is_privateuse1() || !B.device().is_privateuse1() ||
+        !real || A.dtype() != B.dtype() || A.dim() < 2 || B.dim() < 2 ||
+        A.dim() > kMaxAclDims || B.dim() > kMaxAclDims ||
+        A.sizes()[A.dim() - 1] != A.sizes()[A.dim() - 2] || has_negative_stride(A) ||
+        has_negative_stride(B) || (unitriangular && A.dtype() != DType::Float32)) {
+        return host();
+    }
+    const int64_t n = A.sizes()[A.dim() - 1];
+    if (left ? B.sizes()[B.dim() - 2] != n : B.sizes()[B.dim() - 1] != n) return host();
+    const int64_t rhs = left ? B.sizes()[B.dim() - 1] : B.sizes()[B.dim() - 2];
+    const std::vector<int64_t> batch_a(A.sizes().begin(), A.sizes().end() - 2);
+    const std::vector<int64_t> batch_b(B.sizes().begin(), B.sizes().end() - 2);
+    const std::vector<int64_t> batch =
+        broadcast_shapes(IntArrayRef(batch_a), IntArrayRef(batch_b));
+    if (static_cast<int64_t>(batch.size()) + 2 > kMaxAclDims) return host();
+    std::vector<int64_t> a_shape = batch;
+    a_shape.push_back(n);
+    a_shape.push_back(n);
+    std::vector<int64_t> b_shape = batch;
+    if (left) {
+        b_shape.push_back(n);
+        b_shape.push_back(rhs);
+    } else {
+        b_shape.push_back(rhs);
+        b_shape.push_back(n);
+    }
+    const Tensor a = A.sizes().vec() == a_shape ? A : A.expand(a_shape);
+    const Tensor b = B.sizes().vec() == b_shape ? B : B.expand(b_shape);
+    if (!a.device().is_privateuse1() || !b.device().is_privateuse1()) return host();
+    const int index = index_of(A.device());
+    std::vector<int64_t> x_shape = batch;
+    x_shape.push_back(n);
+    x_shape.push_back(rhs);
+    Tensor x = empty_on(x_shape, A.dtype(), index);
+    Tensor work = empty_on(a_shape, A.dtype(), index);
+    const Tensor bt = left ? b : b.transpose(-2, -1);
+    const Tensor at = left ? a : a.transpose(-2, -1);
+    const bool solve_upper = left ? upper : !upper;
+    AclArgs args;
+    const AclTensorRef br = args.tensor(bt);
+    const AclTensorRef ar = args.tensor(at);
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef wr = args.tensor(work);
+    api.run(index, br, ar, solve_upper, false, unitriangular, xr, wr);
+    const Tensor out = left ? x : x.transpose(-2, -1);
+    return out.device().is_privateuse1() ? out : host();
+}
+
+// -- matrix chain products ---------------------------------------------------
+
+// The product of a chain of matrices, associated by the cheapest pairwise
+// order so the intermediate extents stay small.  A leading or trailing vector
+// enters as a row or a column and the result returns to rank zero when both
+// ends are vectors.
+Tensor multi_dot_kernel(const std::vector<Tensor>& tensors) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"linalg_multi_dot", sig::linalg_multi_dot>::call(tensors);
+    };
+    const size_t count = tensors.size();
+    if (count < 2) return host();
+    const Tensor& first = tensors.front();
+    const Tensor& last = tensors.back();
+    if (!first.defined() || !last.defined()) return host();
+    const bool first_vector = first.dim() == 1;
+    const bool last_vector = last.dim() == 1;
+    if ((!first_vector && first.dim() != 2) || (!last_vector && last.dim() != 2)) return host();
+    for (size_t i = 0; i < count; ++i) {
+        const Tensor& t = tensors[i];
+        if (!t.defined() || !t.device().is_privateuse1() || t.dtype() != first.dtype() ||
+            !is_native_float(t.dtype()) || has_negative_stride(t)) {
+            return host();
+        }
+        if (i > 0 && i + 1 < count && t.dim() != 2) return host();
+    }
+    std::vector<Tensor> matrices(count);
+    std::vector<int64_t> output_shape;
+    matrices[0] = first_vector ? first.unsqueeze(0) : first;
+    matrices[count - 1] = last_vector ? last.unsqueeze(-1) : last;
+    if (!first_vector) output_shape.push_back(first.sizes()[0]);
+    if (!last_vector) output_shape.push_back(last.sizes()[last.dim() - 1]);
+    for (size_t i = 1; i + 1 < count; ++i) matrices[i] = tensors[i];
+    for (size_t i = 1; i < count; ++i) {
+        if (matrices[i - 1].sizes()[1] != matrices[i].sizes()[0]) {
+            return cpu_fallback::Kernel<"linalg_multi_dot", sig::linalg_multi_dot>::call(
+                tensors);
+        }
+    }
+    std::vector<int64_t> dimensions(count + 1);
+    dimensions[0] = matrices[0].sizes()[0];
+    for (size_t i = 0; i < count; ++i) dimensions[i + 1] = matrices[i].sizes()[1];
+    std::vector<std::vector<int64_t>> costs(count, std::vector<int64_t>(count, 0));
+    std::vector<std::vector<size_t>> splits(count, std::vector<size_t>(count, 0));
+    for (size_t length = 2; length <= count; ++length) {
+        for (size_t start = 0; start + length <= count; ++start) {
+            const size_t end = start + length - 1;
+            int64_t best = std::numeric_limits<int64_t>::max();
+            for (size_t middle = start; middle < end; ++middle) {
+                const int64_t candidate =
+                    costs[start][middle] + costs[middle + 1][end] +
+                    dimensions[start] * dimensions[middle + 1] * dimensions[end + 1];
+                if (candidate < best) {
+                    best = candidate;
+                    splits[start][end] = middle;
+                }
+            }
+            costs[start][end] = best;
+        }
+    }
+    std::function<Tensor(size_t, size_t)> multiply = [&](size_t start, size_t end) -> Tensor {
+        if (start == end) return matrices[start];
+        const size_t middle = splits[start][end];
+        return matmul_kernel(multiply(start, middle), multiply(middle + 1, end));
+    };
+    const Tensor result = multiply(0, count - 1);
+    if (!result.device().is_privateuse1()) return host();
+    return result.reshape(output_shape);
 }
 
 } // namespace
@@ -1204,6 +1336,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("outer", static_cast<sig::outer*>(&outer_kernel));
     m.impl("inner", static_cast<sig::inner*>(&inner_kernel));
     m.impl("kron", static_cast<sig::kron*>(&kron_kernel));
+    m.impl("linalg_solve_triangular",
+           static_cast<sig::linalg_solve_triangular*>(&solve_triangular_kernel));
+    m.impl("linalg_multi_dot", static_cast<sig::linalg_multi_dot*>(&multi_dot_kernel));
     m.impl("cross", static_cast<sig::cross*>(&cross_kernel));
     m.impl("linalg_qr", static_cast<sig::linalg_qr*>(&linalg_qr_kernel));
     m.impl("svd", static_cast<sig::svd*>(&svd_kernel));

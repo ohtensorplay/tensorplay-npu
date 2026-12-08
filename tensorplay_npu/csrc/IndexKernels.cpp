@@ -3,6 +3,7 @@
 // Ascend operator library.
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -264,6 +265,54 @@ std::tuple<Tensor, Tensor> cummax_kernel(const Tensor& self, int64_t dim) {
 std::tuple<Tensor, Tensor> cummin_kernel(const Tensor& self, int64_t dim) {
     static const OpApi api("aclnnCummin");
     return cum_extreme(self, dim, api, false);
+}
+
+// The logarithm of the sum of two exponentials, kept stable by factoring out
+// the larger one: log(e^a + e^b) = max(a, b) + log1p(exp(-|a - b|)).  A pair
+// that is minus infinity on both sides has no difference, so it keeps the
+// maximum directly.
+Tensor logaddexp_operand(const Tensor& a, const Tensor& b) {
+    const Tensor top = Tensor::maximum(a, b);
+    if (!top.device().is_privateuse1()) return Tensor();
+    const Tensor merged = top.add(a.sub(b).abs().neg().exp().log1p());
+    if (!merged.device().is_privateuse1()) return Tensor();
+    return Tensor::where(top.eq(Scalar(-std::numeric_limits<double>::infinity())), top, merged);
+}
+
+// The logarithm of the running sum of exponentials, built as an inclusive
+// scan of the stable log-sum-exp combine.  Each doubling step folds a
+// distance ``step`` to the left into every position, so a run of length w
+// needs ceil(log2(w)) passes whatever the axis position.
+Tensor logcumsumexp_kernel(const Tensor& self, int64_t dim, std::optional<DType> dtype) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"logcumsumexp", sig::logcumsumexp>::call(self, dim, dtype);
+    };
+    const DType requested = (dtype.has_value() && dtype.value() != DType::Undefined)
+                                ? dtype.value()
+                                : self.dtype();
+    const bool floating = requested == DType::Float32 || requested == DType::Float64 ||
+                          requested == DType::Float16 || requested == DType::BFloat16;
+    if (!on_device(self) || !floating || self.dim() == 0 || self.numel() == 0 ||
+        isComplexType(self.dtype())) {
+        return host();
+    }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) return host();
+    const Tensor src = self.dtype() == requested ? self : cast_on_device(self, requested);
+    if (!src.device().is_privateuse1()) return host();
+    const DType compute = requested == DType::Float64 ? DType::Float64 : DType::Float32;
+    Tensor out = compute_operand(src, compute);
+    if (!out.device().is_privateuse1()) return host();
+    const int64_t width = out.sizes()[axis];
+    for (int64_t step = 1; step < width; step <<= 1) {
+        const Tensor head = out.narrow(axis, 0, width - step);
+        const Tensor tail = out.narrow(axis, step, width - step);
+        const Tensor merged = logaddexp_operand(tail, head);
+        if (!merged.device().is_privateuse1()) return host();
+        out = Tensor::cat({out.narrow(axis, 0, step), merged}, axis);
+        if (!out.device().is_privateuse1()) return host();
+    }
+    return out.dtype() == requested ? out : cast_on_device(out, requested);
 }
 
 // The writing forms hand the running extreme and its position to buffers the
@@ -1213,6 +1262,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
     m.impl("cumprod_", static_cast<sig::cumprod_*>(&cumprod__kernel));
     m.impl("cummax", static_cast<sig::cummax*>(&cummax_kernel));
     m.impl("cummin", static_cast<sig::cummin*>(&cummin_kernel));
+    m.impl("logcumsumexp", static_cast<sig::logcumsumexp*>(&logcumsumexp_kernel));
     m.impl("_cummax_helper", static_cast<sig::_cummax_helper*>(&cummax_helper_kernel));
     m.impl("_cummin_helper", static_cast<sig::_cummin_helper*>(&cummin_helper_kernel));
     m.impl("gather", static_cast<sig::gather*>(&gather_kernel));

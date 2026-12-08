@@ -835,6 +835,17 @@ Tensor norm_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, doub
     return cpu_fallback::Kernel<"norm.dim", sig::norm__dim>::call(self, dim, p, keepdim);
 }
 
+// The Frobenius spelling is the second-order vector norm over at most two
+// axes.
+Tensor frobenius_norm_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim,
+                                 bool keepdim) {
+    if (dim.size() > 2) {
+        TP_THROW(ValueError, "frobenius_norm: Expected at most 2 dimensions, but got ",
+                 dim.size(), " dimensions instead");
+    }
+    return norm_dim_kernel(self, dim, 2.0, keepdim);
+}
+
 // A requested accumulation type wins over the operand's own type.
 DType norm_out_dtype(const Tensor& self, DType dtype) {
     return dtype == DType::Undefined ? self.dtype() : dtype;
@@ -1062,6 +1073,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
     m.impl("logsumexp", static_cast<sig::logsumexp*>(&logsumexp_kernel));
     m.impl("norm", static_cast<sig::norm*>(&norm_kernel));
     m.impl("norm.dim", static_cast<sig::norm__dim*>(&norm_dim_kernel));
+    m.impl("frobenius_norm.dim",
+           static_cast<sig::frobenius_norm__dim*>(&frobenius_norm_dim_kernel));
     m.impl("linalg_vector_norm",
            static_cast<sig::linalg_vector_norm*>(&linalg_vector_norm_kernel));
     m.impl("dist", static_cast<sig::dist*>(&dist_kernel));
