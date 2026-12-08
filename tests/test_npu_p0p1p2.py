@@ -4823,3 +4823,141 @@ def test_forward_mm():
     want = tp._C.forward_mm(a, da, b, db)
     close(got[0], want[0], 1e-4, "forward_mm primal")
     close(got[1], want[1], 1e-4, "forward_mm tangent")
+
+
+# -- P81: slope backward, exponential draws, dropout, packed constants --------
+
+def test_prelu_kernel_backward():
+    # The slope sits on the middle axis and reaches the batch through a
+    # broadcast, which is the shape the operator reports both answers at.
+    grad = rand(4, 3, seed=151).add(-0.5)
+    x = rand(4, 3, seed=152).add(-0.5)
+    slope = rand(1, 3, seed=153).add(0.1)
+    got = tp._C._prelu_kernel_backward(grad.to("npu"), x.to("npu"), slope.to("npu"))
+    want = tp._C._prelu_kernel_backward(grad, x, slope)
+    close(got[0], want[0], 1e-6, "_prelu_kernel_backward grad_self")
+    close(got[1], want[1], 1e-6, "_prelu_kernel_backward grad_slope")
+
+
+@pytest.mark.parametrize("repeats", [[2, 0, 3], [1, 1, 1], [5], [3, 2, 1, 0, 4]])
+def test_repeat_interleave_tensor(repeats):
+    counts = tp.tensor(repeats, dtype=tp.int64)
+    got = tp.repeat_interleave(counts.to("npu"))
+    want = tp.repeat_interleave(counts)
+    assert got.dtype == want.dtype
+    close(got, want, 0.0, f"repeat_interleave {repeats}")
+
+
+def test_repeat_interleave_tensor_keeps_width():
+    counts = tp.tensor([2, 1, 3], dtype=tp.int32)
+    got = tp.repeat_interleave(counts.to("npu"))
+    assert got.dtype == tp.int32
+    close(got, tp.repeat_interleave(counts), 0.0, "repeat_interleave int32")
+
+
+@pytest.mark.parametrize("name", ["addcmul", "addcdiv"])
+def test_foreach_packed_constants(name):
+    self = [rand(3, 4, seed=154), rand(5, seed=155)]
+    first = [rand(3, 4, seed=156), rand(5, seed=157)]
+    second = [rand(3, 4, seed=158), rand(5, seed=159)]
+    constants = tp.tensor([0.5, -1.5], dtype=tp.float32)
+    got = getattr(tp._C, f"_foreach_{name}")(
+        [t.to("npu") for t in self], [t.to("npu") for t in first],
+        [t.to("npu") for t in second], constants.to("npu"))
+    want = getattr(tp._C, f"_foreach_{name}")(self, first, second, constants)
+    for i, (g, w) in enumerate(zip(got, want)):
+        close(g, w, 1e-6, f"_foreach_{name}.Tensor[{i}]")
+
+
+@pytest.mark.parametrize("name", ["addcmul", "addcdiv"])
+def test_foreach_packed_constants_inplace(name):
+    self = [rand(3, 4, seed=160), rand(5, seed=161)]
+    first = [rand(3, 4, seed=162), rand(5, seed=163)]
+    second = [rand(3, 4, seed=164), rand(5, seed=165)]
+    constants = tp.tensor([0.5, -1.5], dtype=tp.float32)
+    want = [t.clone() for t in self]
+    getattr(tp._C, f"_foreach_{name}_")(want, first, second, constants)
+    got = [t.to("npu") for t in self]
+    getattr(tp._C, f"_foreach_{name}_")(got, [t.to("npu") for t in first],
+                                       [t.to("npu") for t in second],
+                                       constants.to("npu"))
+    for i, (g, w) in enumerate(zip(got, want)):
+        close(g, w, 1e-6, f"_foreach_{name}_.Tensor[{i}]")
+
+
+def test_linalg_svd_buffers():
+    # The singled-out buffers keep their identity and take the extent of the
+    # answer, which is smaller than the placeholder they start at.
+    a = rand(5, 3, seed=166)
+    left = tp.empty(1, 1).to("npu")
+    values = tp.empty(1).to("npu")
+    right = tp.empty(1, 1).to("npu")
+    got = tp._C._linalg_svd(a.to("npu"), False, True, driver=None,
+                            U=left, S=values, Vh=right)
+    want = tp._C._linalg_svd(a, False, True, driver=None, U=tp.empty(1, 1),
+                             S=tp.empty(1), Vh=tp.empty(1, 1))
+    close(got[0], want[0], 1e-4, "_linalg_svd.U left")
+    close(got[1], want[1], 1e-4, "_linalg_svd.U values")
+    close(got[2], want[2], 1e-4, "_linalg_svd.U right")
+    # The buffers the caller handed over carry the answer afterwards.
+    close(left, want[0], 1e-4, "_linalg_svd.U left buffer")
+    close(values, want[1], 1e-4, "_linalg_svd.U values buffer")
+    close(right, want[2], 1e-4, "_linalg_svd.U right buffer")
+    assert tuple(left.shape) == (5, 3)
+
+
+def test_convolution_backward_overrideable():
+    grad = rand(2, 4, 3, 3, seed=167)
+    x = rand(2, 3, 5, 5, seed=168)
+    weight = rand(4, 3, 3, 3, seed=169)
+    args = ([1, 1], [0, 0], [1, 1], False, [0, 0], 1, [True, True, True])
+    got = tp._C.convolution_backward_overrideable(
+        grad.to("npu"), x.to("npu"), weight.to("npu"), *args)
+    want = tp._C.convolution_backward_overrideable(grad, x, weight, *args)
+    for i, (g, w) in enumerate(zip(got, want)):
+        close(g, w, 1e-5, f"convolution_backward_overrideable[{i}]")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 0.02), (tp.float16, 0.05)])
+def test_exponential_inplace(dtype, tol):
+    value = tp.empty(100000, dtype=dtype).to("npu")
+    value.exponential_(2.0)
+    host = value.cpu().to(tp.float32)
+    assert float(host.min()) >= 0.0
+    assert abs(float(host.mean()) - 0.5) < tol
+    # An unbounded rate collapses every lane to zero.
+    flat = tp.empty(1000, dtype=dtype).to("npu")
+    flat.exponential_(float("inf"))
+    assert float(tp.abs(flat.cpu().to(tp.float32)).sum()) == 0.0
+
+
+def test_exponential_rejects_nonpositive_rate():
+    with pytest.raises(RuntimeError):
+        tp.empty(4).to("npu").exponential_(0.0)
+
+
+def test_native_dropout():
+    x = rand(2000, 500, seed=170)
+    keep = 0.75
+    y, mask = tp.native_dropout(x.to("npu"), 1.0 - keep, True)
+    assert mask.dtype == tp.bool
+    assert mask.device.type == "npu"
+    host_mask = mask.cpu()
+    rate = float(host_mask.to(tp.float32).mean())
+    assert abs(rate - keep) < 0.02, rate
+    dropped = host_mask == False  # noqa: E712
+    assert float(tp.abs(y.cpu())[dropped].sum()) == 0.0
+    close(y, x * host_mask.to(tp.float32) * (1.0 / keep), 1e-5, "dropout")
+    grad = rand(2000, 500, seed=171)
+    back = tp.native_dropout_backward(grad.to("npu"), mask, 1.0 / keep)
+    close(back, grad * host_mask.to(tp.float32) * (1.0 / keep), 1e-5, "dropout backward")
+
+
+def test_native_dropout_edges():
+    x = rand(64, 32, seed=172)
+    y, mask = tp.native_dropout(x.to("npu"), 0.5, False)
+    close(y, x, 1e-6, "dropout evaluation keeps the input")
+    assert bool(mask.cpu().all())
+    y, mask = tp.native_dropout(x.to("npu"), 1.0, True)
+    assert float(tp.abs(y.cpu()).sum()) == 0.0
+    assert float(mask.cpu().to(tp.float32).sum()) == 0.0

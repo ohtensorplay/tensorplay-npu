@@ -1243,6 +1243,41 @@ def main():
     cpu_ms, _ = bench(tp._C.forward_mm, *fmm)
     report("forward_mm(512x512)", npu_ms, cpu_ms)
 
+    pb_grad = tp.randn(1024, 1024, device="npu")
+    pb_x = tp.randn(1024, 1024, device="npu")
+    pb_w = tp.randn(1, 1024, device="npu")
+    pb = (pb_grad.cpu(), pb_x.cpu(), pb_w.cpu())
+    npu_ms, _ = bench(tp._C._prelu_kernel_backward, pb_grad, pb_x, pb_w)
+    cpu_ms, _ = bench(tp._C._prelu_kernel_backward, *pb)
+    report("_prelu_kernel_backward(1024x1024)", npu_ms, cpu_ms)
+
+    ri_counts = tp.randint(0, 4, (1 << 20,), device="npu")
+    ri_counts_cpu = ri_counts.cpu()
+    npu_ms, _ = bench(tp.repeat_interleave, ri_counts)
+    cpu_ms, _ = bench(tp.repeat_interleave, ri_counts_cpu)
+    report("repeat_interleave.Tensor(1M)", npu_ms, cpu_ms)
+
+    do_x = tp.randn(4096, 1024, device="npu")
+    do_x_cpu = do_x.cpu()
+    npu_ms, _ = bench(lambda: tp.native_dropout(do_x, 0.3, True))
+    cpu_ms, _ = bench(lambda: tp.native_dropout(do_x_cpu, 0.3, True))
+    report("native_dropout(4096x1024)", npu_ms, cpu_ms)
+
+    ex_a = tp.empty(1 << 22, device="npu")
+    ex_a_cpu = tp.empty(1 << 22)
+    npu_ms, _ = bench(lambda: ex_a.exponential_(1.0))
+    cpu_ms, _ = bench(lambda: ex_a_cpu.exponential_(1.0))
+    report("exponential_(4M)", npu_ms, cpu_ms)
+
+    svd_a = tp.randn(512, 512, device="npu")
+    svd_a_cpu = svd_a.cpu()
+    npu_ms, _ = bench(tp._C._linalg_svd, svd_a, False, True,
+                      driver=None, U=tp.empty(1, 1, device="npu"),
+                      S=tp.empty(1, device="npu"), Vh=tp.empty(1, 1, device="npu"))
+    cpu_ms, _ = bench(tp._C._linalg_svd, svd_a_cpu, False, True,
+                      driver=None, U=tp.empty(1, 1), S=tp.empty(1), Vh=tp.empty(1, 1))
+    report("_linalg_svd.U(512x512)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
