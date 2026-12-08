@@ -989,6 +989,35 @@ Tensor clamp_tensor_kernel(const Tensor& self, const std::optional<Tensor>& min,
     return out;
 }
 
+// The gradient passes through wherever the operand was inside the bounds and
+// is zero where a clamp moved it.
+Tensor clamp_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                             const std::optional<Scalar>& min,
+                             const std::optional<Scalar>& max) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"clamp_backward", sig::clamp_backward>::call(
+            grad_output, self, min, max);
+    };
+    if (!clampable(self) || !clampable(grad_output) ||
+        self.sizes().vec() != grad_output.sizes().vec() ||
+        self.dtype() != grad_output.dtype()) {
+        return host();
+    }
+    Tensor inside;
+    if (min.has_value() && max.has_value()) {
+        inside = self.ge(min.value()).logical_and(self.le(max.value()));
+    } else if (min.has_value()) {
+        inside = self.ge(min.value());
+    } else if (max.has_value()) {
+        inside = self.le(max.value());
+    } else {
+        return grad_output;
+    }
+    if (!inside.device().is_privateuse1()) return host();
+    Tensor out = Tensor::where(inside, grad_output, Tensor::zeros_like(grad_output));
+    return out.device().is_privateuse1() ? out : host();
+}
+
 // A writing clamp keeps its result in the operand when the operand is packed;
 // otherwise the result is computed and copied back over it.
 Tensor& clamp__kernel(Tensor& self, const std::optional<Scalar>& min,
@@ -2226,6 +2255,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("fmin", static_cast<sig::fmin*>(&fmin_kernel));
     m.impl("minimum", static_cast<sig::minimum*>(&minimum_kernel));
     m.impl("clamp", static_cast<sig::clamp*>(&clamp_kernel));
+    m.impl("clamp_backward", static_cast<sig::clamp_backward*>(&clamp_backward_kernel));
     m.impl("clamp_min", static_cast<sig::clamp_min*>(&clamp_min_kernel));
     m.impl("clamp_max", static_cast<sig::clamp_max*>(&clamp_max_kernel));
     m.impl("clamp_min.Tensor", static_cast<sig::clamp_min__Tensor*>(&clamp_min_tensor_kernel));

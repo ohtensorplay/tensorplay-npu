@@ -356,6 +356,25 @@ Tensor constant_pad_nd_kernel(const Tensor& self, const std::vector<int64_t>& pa
     return out;
 }
 
+// The adjoint of a constant pad reuses the pad with the opposite sign: the
+// region the forward copied maps back to the same indexes, positive widths
+// crop and negative widths zero-fill.
+Tensor constant_pad_nd_backward_kernel(const Tensor& grad_output,
+                                       const std::vector<int64_t>& pad) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"constant_pad_nd_backward",
+                                    sig::constant_pad_nd_backward>::call(grad_output, pad);
+    };
+    if (!on_device(grad_output) || pad.size() % 2 != 0 ||
+        static_cast<int64_t>(pad.size()) / 2 > grad_output.dim()) {
+        return host();
+    }
+    std::vector<int64_t> opposite(pad.size());
+    for (size_t i = 0; i < pad.size(); ++i) opposite[i] = -pad[i];
+    Tensor out = constant_pad_nd_kernel(grad_output, opposite, Scalar(0));
+    return out.device().is_privateuse1() ? out : host();
+}
+
 // -- replication and reflection padding -------------------------------------
 
 // The last ``spatial`` axes grow by the two-sided widths the padding list
@@ -1404,6 +1423,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("roll", static_cast<sig::roll*>(&roll_kernel));
     m.impl("repeat", static_cast<sig::repeat*>(&repeat_kernel));
     m.impl("constant_pad_nd", static_cast<sig::constant_pad_nd*>(&constant_pad_nd_kernel));
+    m.impl("constant_pad_nd_backward",
+           static_cast<sig::constant_pad_nd_backward*>(&constant_pad_nd_backward_kernel));
     m.impl("replication_pad1d",
            static_cast<sig::replication_pad1d*>(&replication_pad1d_kernel));
     m.impl("replication_pad1d_backward",

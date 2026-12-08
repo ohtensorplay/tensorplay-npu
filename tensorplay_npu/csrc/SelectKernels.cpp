@@ -477,6 +477,89 @@ std::tuple<Tensor, Tensor> unique_dimless_kernel(const Tensor& self, bool sorted
     return cpu_fallback::Kernel<"_unique", sig::_unique>::call(self, sorted, return_inverse);
 }
 
+// Distinct slices along one axis, with the inverse giving one group number per
+// position on that axis.  The value and count outputs are dynamic, so their
+// real extents are read back from the descriptors after the launch.
+std::optional<std::tuple<Tensor, Tensor, Tensor>> unique_dim_on_device(
+    const Tensor& self, int64_t dim, bool sorted, bool return_inverse, bool return_counts) {
+    static const OpApi api("aclnnUniqueDim");
+    if (!on_device(self) || !api.valid() || self.dim() == 0 || self.dim() > kMaxAclDims ||
+        self.numel() == 0) {
+        return std::nullopt;
+    }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) return std::nullopt;
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const int64_t along = x.sizes()[axis];
+    Tensor values = empty_on(x.sizes().vec(), self.dtype(), index);
+    Tensor inverse_buf = return_inverse ? empty_on({along}, DType::Int64, index)
+                                        : empty_on({0}, DType::Int64, index);
+    Tensor counts_buf = empty_on({along}, DType::Int64, index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef vr = args.tensor(values);
+    const AclTensorRef ir = args.tensor(inverse_buf);
+    const AclTensorRef cr = args.tensor(counts_buf);
+    api.run_dynamic(index, xr, sorted, return_inverse, axis, vr, ir, cr);
+    Tensor out_values = reshaped(values, view_shape_of(vr.ptr));
+    Tensor out_inverse = return_inverse ? inverse_buf : empty_on({0}, DType::Int64, index);
+    Tensor out_counts = return_counts ? reshaped(counts_buf, view_shape_of(cr.ptr))
+                                      : empty_on({0}, DType::Int64, index);
+    return std::make_tuple(out_values, out_inverse, out_counts);
+}
+
+std::tuple<Tensor, Tensor, Tensor> unique_dim_kernel(const Tensor& self, int64_t dim,
+                                                     bool sorted, bool return_inverse,
+                                                     bool return_counts) {
+    if (auto result = unique_dim_on_device(self, dim, sorted, return_inverse, return_counts)) {
+        return *result;
+    }
+    return cpu_fallback::Kernel<"unique_dim", sig::unique_dim>::call(
+        self, dim, sorted, return_inverse, return_counts);
+}
+
+// The consecutive variant keeps the first slice of every run instead of the
+// first slice of every distinct value.
+std::optional<std::tuple<Tensor, Tensor, Tensor>> unique_dim_consecutive_on_device(
+    const Tensor& self, int64_t dim, bool return_inverse, bool return_counts) {
+    static const OpApi api("aclnnUniqueConsecutive");
+    if (!on_device(self) || !api.valid() || self.dim() == 0 || self.dim() > kMaxAclDims ||
+        self.numel() == 0) {
+        return std::nullopt;
+    }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) return std::nullopt;
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const int64_t along = x.sizes()[axis];
+    Tensor values = empty_on(x.sizes().vec(), self.dtype(), index);
+    Tensor inverse_buf = return_inverse ? empty_on({along}, DType::Int64, index)
+                                        : empty_on({0}, DType::Int64, index);
+    Tensor counts_buf = return_counts ? empty_on({along}, DType::Int64, index)
+                                      : empty_on({0}, DType::Int64, index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef vr = args.tensor(values);
+    const AclTensorRef ir = args.tensor(inverse_buf);
+    const AclTensorRef cr = args.tensor(counts_buf);
+    api.run_dynamic(index, xr, return_inverse, return_counts, axis, vr, ir, cr);
+    Tensor out_values = reshaped(values, view_shape_of(vr.ptr));
+    Tensor out_inverse = return_inverse ? inverse_buf : empty_on({0}, DType::Int64, index);
+    Tensor out_counts = return_counts ? reshaped(counts_buf, view_shape_of(cr.ptr))
+                                      : empty_on({0}, DType::Int64, index);
+    return std::make_tuple(out_values, out_inverse, out_counts);
+}
+
+std::tuple<Tensor, Tensor, Tensor> unique_dim_consecutive_kernel(
+    const Tensor& self, int64_t dim, bool return_inverse, bool return_counts) {
+    if (auto result = unique_dim_consecutive_on_device(self, dim, return_inverse, return_counts)) {
+        return *result;
+    }
+    return cpu_fallback::Kernel<"unique_dim_consecutive", sig::unique_dim_consecutive>::call(
+        self, dim, return_inverse, return_counts);
+}
+
 // -- kthvalue ----------------------------------------------------------------
 
 // The k-th smallest value along ``dim`` together with its position.  Both
@@ -530,6 +613,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUSelectKernels) {
            static_cast<sig::nanmedian__dim_values*>(&nanmedian_dim_values_kernel));
     m.impl("_unique2", static_cast<sig::_unique2*>(&unique2_kernel));
     m.impl("_unique", static_cast<sig::_unique*>(&unique_dimless_kernel));
+    m.impl("unique_dim", static_cast<sig::unique_dim*>(&unique_dim_kernel));
+    m.impl("unique_dim_consecutive",
+           static_cast<sig::unique_dim_consecutive*>(&unique_dim_consecutive_kernel));
     m.impl("kthvalue", static_cast<sig::kthvalue*>(&kthvalue_kernel));
 }
 

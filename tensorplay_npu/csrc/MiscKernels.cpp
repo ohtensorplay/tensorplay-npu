@@ -1,5 +1,6 @@
 // Miscellaneous operators through the Ascend operator library: mse_loss,
-// arange, eye, linspace, trapezoid and the realness predicate.
+// arange, eye, linspace, trapezoid and its running sum, box overlap and the
+// realness predicate.
 
 #include <optional>
 #include <string>
@@ -19,6 +20,8 @@ namespace npu {
 namespace {
 
 namespace sig = kernel_signatures;
+
+Tensor dense(const Tensor& t) { return t.is_contiguous() ? t : contiguous_on_device(t); }
 
 // -- mse_loss ----------------------------------------------------------------
 
@@ -258,6 +261,117 @@ Tensor trapezoid_kernel(const Tensor& y, const std::optional<Tensor>& x, const S
     return result.device().is_privateuse1() ? result : host();
 }
 
+// -- cumulative trapezoid ----------------------------------------------------
+
+// The running sum of the trapezoid increments: the same mean of neighbouring
+// samples along the axis, accumulated rather than reduced.  The mean keeps the
+// half factor in the spacing so one multiply folds it in.
+Tensor cumulative_trapezoid_kernel(const Tensor& y, const std::optional<Tensor>& x,
+                                   const Scalar& dx, int64_t dim) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"cumulative_trapezoid", sig::cumulative_trapezoid>::call(
+            y, x, dx, dim);
+    };
+    if (!y.device().is_privateuse1() || !is_native_float(y.dtype()) || y.dim() == 0 ||
+        y.numel() == 0 || has_negative_stride(y)) {
+        return host();
+    }
+    const int64_t axis = dim < 0 ? dim + y.dim() : dim;
+    if (axis < 0 || axis >= y.dim()) return host();
+    const int64_t n = y.size(axis);
+    if (n < 2) return y.narrow(axis, 0, 0);
+    DType out = y.dtype();
+    if (x.has_value()) {
+        const Tensor& xs = *x;
+        if (!xs.device().is_privateuse1() || xs.dim() == 0 || has_negative_stride(xs)) {
+            return host();
+        }
+        if (xs.dim() == 1 && y.dim() > 1) {
+            if (xs.size(0) != n) return host();
+        } else if (xs.sizes().vec() != y.sizes().vec()) {
+            return host();
+        }
+        out = promoteTypes(out, xs.dtype());
+    }
+    if (!is_native_float(out)) return host();
+    Tensor avg = y.narrow(axis, 0, n - 1).add(y.narrow(axis, 1, n - 1));
+    if (x.has_value()) {
+        Tensor xb = *x;
+        if (xb.dim() == 1 && y.dim() > 1) {
+            std::vector<int64_t> view(static_cast<size_t>(y.dim()), 1);
+            view[static_cast<size_t>(axis)] = xb.size(0);
+            xb = xb.reshape(view).expand(y.sizes().vec());
+            if (!xb.device().is_privateuse1()) return host();
+        }
+        const Tensor spacing =
+            xb.narrow(axis, 1, n - 1).sub(xb.narrow(axis, 0, n - 1)).mul(Scalar(0.5));
+        avg = avg.mul(spacing);
+    } else {
+        avg = avg.mul(dx.toDouble() * 0.5);
+    }
+    Tensor result = avg.cumsum(axis);
+    return result.device().is_privateuse1() ? result : host();
+}
+
+// The adjoint accumulates the incoming gradient from the axis end, so each
+// output sample receives the segments on either side of it, each with half its
+// width.
+Tensor cumulative_trapezoid_backward_kernel(const Tensor& grad,
+                                            const std::optional<Tensor>& x,
+                                            const Scalar& dx, int64_t dim) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"_cumulative_trapezoid_backward",
+                                    sig::_cumulative_trapezoid_backward>::call(grad, x, dx,
+                                                                               dim);
+    };
+    if (!grad.device().is_privateuse1() || !is_native_float(grad.dtype()) ||
+        grad.dim() == 0 || has_negative_stride(grad)) {
+        return host();
+    }
+    const int64_t axis = dim < 0 ? dim + grad.dim() : dim;
+    if (axis < 0 || axis >= grad.dim()) return host();
+    const int64_t m = grad.size(axis);
+    if (m == 0) {
+        std::vector<int64_t> shape = grad.sizes().vec();
+        if (x.has_value()) {
+            if (!x->device().is_privateuse1()) return host();
+            shape[static_cast<size_t>(axis)] = x->dim() == 1 ? x->numel() : x->size(axis);
+        } else {
+            shape[static_cast<size_t>(axis)] = 1;
+        }
+        return Tensor::zeros(shape, grad.dtype(), grad.device());
+    }
+    if (x.has_value()) {
+        const Tensor& xs = *x;
+        if (!xs.device().is_privateuse1() || xs.dim() == 0 || has_negative_stride(xs)) {
+            return host();
+        }
+        const int64_t d = xs.dim() == 1 ? 0 : axis;
+        if (xs.size(d) != m) return host();
+    }
+    const std::vector<int64_t> axes{axis};
+    Tensor acc = Tensor::flip(Tensor::flip(grad, axes).cumsum(axis), axes);
+    Tensor seg;
+    if (x.has_value()) {
+        const Tensor& xs = *x;
+        const int64_t d = xs.dim() == 1 ? 0 : axis;
+        seg = xs.narrow(d, 1, m - 1).sub(xs.narrow(d, 0, m - 1));
+    } else {
+        seg = Tensor::full({m}, dx, grad.dtype(), grad.device());
+    }
+    std::vector<int64_t> wview(static_cast<size_t>(grad.dim()), 1);
+    wview[static_cast<size_t>(axis)] = m;
+    Tensor ws = (x.has_value() && x->dim() != 1) ? acc.mul(seg) : acc.mul(seg.reshape(wview));
+    if (!ws.device().is_privateuse1()) return host();
+    std::vector<int64_t> tail_shape = ws.sizes().vec();
+    tail_shape[static_cast<size_t>(axis)] = 1;
+    const Tensor zero_tail = Tensor::zeros(tail_shape, grad.dtype(), grad.device());
+    const Tensor term_a = Tensor::cat({ws, zero_tail}, axis);
+    const Tensor term_b = Tensor::cat({zero_tail, ws}, axis);
+    Tensor result = term_a.add(term_b).mul(Scalar(0.5));
+    return result.device().is_privateuse1() ? result : host();
+}
+
 // -- isreal ------------------------------------------------------------------
 
 // A real operand is trivially real; every element answers true.
@@ -266,6 +380,46 @@ Tensor isreal_kernel(const Tensor& self) {
         return cpu_fallback::Kernel<"isreal", sig::isreal>::call(self);
     }
     return Tensor::ones(self.sizes().vec(), DType::Bool, self.device(), false);
+}
+
+// -- box_iou ----------------------------------------------------------------
+
+// Overlap over union of every pair of axis-aligned boxes.  The two box lists
+// broadcast into a rows-by-cols grid: coordinates come from a column view of
+// one list and a row view of the other, the intersection is clipped at zero,
+// and a non-positive union has no ratio.
+Tensor box_iou_kernel(const Tensor& boxes1, const Tensor& boxes2) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"box_iou", sig::box_iou>::call(boxes1, boxes2);
+    };
+    if (!boxes1.device().is_privateuse1() || !boxes2.device().is_privateuse1() ||
+        boxes1.dim() != 2 || boxes2.dim() != 2 || boxes1.sizes()[1] != 4 ||
+        boxes2.sizes()[1] != 4 || boxes1.dtype() != boxes2.dtype() ||
+        !is_native_float(boxes1.dtype()) || has_negative_stride(boxes1) ||
+        has_negative_stride(boxes2)) {
+        return host();
+    }
+    const int index = index_of(boxes1.device());
+    const int64_t rows = boxes1.sizes()[0];
+    const int64_t cols = boxes2.sizes()[0];
+    if (rows == 0 || cols == 0) return empty_on({rows, cols}, boxes1.dtype(), index);
+    const Tensor a = dense(boxes1);
+    const Tensor b = dense(boxes2);
+    auto down = [](const Tensor& t, int64_t i) { return t.narrow(1, i, 1); };
+    auto across = [](const Tensor& t, int64_t i) { return t.narrow(1, i, 1).transpose(0, 1); };
+    const Tensor left = Tensor::maximum(down(a, 0), across(b, 0));
+    const Tensor top = Tensor::maximum(down(a, 1), across(b, 1));
+    const Tensor right = Tensor::minimum(down(a, 2), across(b, 2));
+    const Tensor bottom = Tensor::minimum(down(a, 3), across(b, 3));
+    const Tensor width = right.sub(left).clamp_min(Scalar(0.0));
+    const Tensor height = bottom.sub(top).clamp_min(Scalar(0.0));
+    const Tensor inter = width.mul(height);
+    const Tensor area_a = down(a, 2).sub(down(a, 0)).mul(down(a, 3).sub(down(a, 1)));
+    const Tensor area_b = across(b, 2).sub(across(b, 0)).mul(across(b, 3).sub(across(b, 1)));
+    const Tensor union_area = area_a.add(area_b).sub(inter);
+    const Tensor ratio = inter.div(union_area);
+    const Tensor out = Tensor::where(union_area.le(Scalar(0.0)), Scalar(0.0), ratio);
+    return out.device().is_privateuse1() ? out : host();
 }
 
 } // namespace
@@ -278,6 +432,12 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMiscKernels) {
     m.impl("linspace", static_cast<sig::linspace*>(&linspace_kernel));
     m.impl("logspace", static_cast<sig::logspace*>(&logspace_kernel));
     m.impl("trapezoid", static_cast<sig::trapezoid*>(&trapezoid_kernel));
+    m.impl("cumulative_trapezoid",
+           static_cast<sig::cumulative_trapezoid*>(&cumulative_trapezoid_kernel));
+    m.impl("_cumulative_trapezoid_backward",
+           static_cast<sig::_cumulative_trapezoid_backward*>(
+               &cumulative_trapezoid_backward_kernel));
+    m.impl("box_iou", static_cast<sig::box_iou*>(&box_iou_kernel));
     m.impl("isreal", static_cast<sig::isreal*>(&isreal_kernel));
 }
 
