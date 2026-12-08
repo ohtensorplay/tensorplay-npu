@@ -1016,6 +1016,29 @@ Tensor max_pool3d_with_indices_backward_kernel(
     api.run(index, dyr, xr, idxr, kr, strr, padr, dilr, ceil_mode, dxr);
     return dx;
 }
+
+// The no-index backward recomputes the window winners and scatters the
+// gradient onto them through the argument-maximum path.
+Tensor max_pool3d_backward_kernel(const Tensor& grad_output, const Tensor& input,
+                                  const std::vector<int64_t>& kernel_size,
+                                  const std::vector<int64_t>& stride,
+                                  const std::vector<int64_t>& padding,
+                                  const std::vector<int64_t>& dilation, bool ceil_mode) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"max_pool3d_backward", sig::max_pool3d_backward>::call(
+            grad_output, input, kernel_size, stride, padding, dilation, ceil_mode);
+    };
+    if (!input.device().is_privateuse1() || input.dim() != 5 || !is_native_float(input.dtype())) {
+        return host();
+    }
+    const auto [values, indices] =
+        max_pool3d_indices_kernel(input, kernel_size, stride, padding, dilation, ceil_mode);
+    if (!values.device().is_privateuse1()) return host();
+    Tensor grad = max_pool3d_with_indices_backward_kernel(
+        grad_output, input, kernel_size, stride, padding, dilation, ceil_mode, indices);
+    return grad.device().is_privateuse1() ? grad : host();
+}
+
 // -- adaptive pooling -------------------------------------------------------
 
 // ``output_size`` names the spatial size of the result; a zero stands for the
@@ -2369,6 +2392,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("max_pool3d_with_indices_backward",
            static_cast<sig::max_pool3d_with_indices_backward*>(
                &max_pool3d_with_indices_backward_kernel));
+    m.impl("max_pool3d_backward",
+           static_cast<sig::max_pool3d_backward*>(&max_pool3d_backward_kernel));
     m.impl("avg_pool1d", static_cast<sig::avg_pool1d*>(&avg_pool1d_kernel));
     m.impl("max_pool1d", static_cast<sig::max_pool1d*>(&max_pool1d_kernel));
     m.impl("max_pool1d_with_indices",
