@@ -389,6 +389,33 @@ std::tuple<Tensor, Tensor> native_dropout_kernel(const Tensor& input, double p,
     return {out, mask};
 }
 
+// -- feature dropout --------------------------------------------------------
+
+// One draw per sample and channel: the probability tensor carries a single
+// spatial entry per map, so the drawn mask broadcasts over the whole map and
+// an entire feature map is either kept or dropped together.
+std::tuple<Tensor, Tensor> native_feature_dropout_kernel(const Tensor& input, double p) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"native_feature_dropout",
+                                    sig::native_feature_dropout>::call(input, p);
+    };
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) ||
+        input.dim() < 2 || p < 0.0 || p >= 1.0 || !bernoulli_tensor_api().valid()) {
+        return host();
+    }
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    std::vector<int64_t> mask_shape = input.sizes().vec();
+    for (size_t dim = 2; dim < mask_shape.size(); ++dim) mask_shape[dim] = 1;
+    const Tensor probs = Tensor::full(mask_shape, 1.0 - p, DType::Float32,
+                                      Device(DeviceType::PrivateUse1, index));
+    const Tensor mask = bernoulli_kernel(probs, std::nullopt);
+    if (!mask.device().is_privateuse1()) return host();
+    const Tensor out = input.mul(mask.to(dtype)).div(1.0 - p);
+    if (!out.device().is_privateuse1()) return host();
+    return {out, mask};
+}
+
 // Multiplying by the kept mask and the same rescale is what the backward pass
 // of a drop layer does; that product is linear in the incoming gradient.
 Tensor native_dropout_backward_kernel(const Tensor& grad_output, const Tensor& mask,
@@ -447,6 +474,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPURandomKernels) {
     m.impl("random_", static_cast<sig::random_*>(&random___kernel));
     m.impl("exponential_", static_cast<sig::exponential_*>(&exponential_kernel));
     m.impl("native_dropout", static_cast<sig::native_dropout*>(&native_dropout_kernel));
+    m.impl("native_feature_dropout",
+           static_cast<sig::native_feature_dropout*>(&native_feature_dropout_kernel));
     m.impl("native_dropout_backward",
            static_cast<sig::native_dropout_backward*>(&native_dropout_backward_kernel));
     m.impl("native_dropout_double_backward",
