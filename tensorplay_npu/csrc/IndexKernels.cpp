@@ -915,7 +915,8 @@ Tensor as_device(const Tensor& t, int index) {
 }
 
 bool launch_index_put(Tensor& self, const std::vector<std::optional<Tensor>>& indices,
-                      const Tensor& values, bool accumulate, const OpApi& api) {
+                      const Tensor& values, bool accumulate, const OpApi& api,
+                      bool unsafe = false) {
     const int index = index_of(self.device());
     std::vector<Tensor> operands;
     operands.reserve(indices.size());
@@ -937,7 +938,7 @@ bool launch_index_put(Tensor& self, const std::vector<std::optional<Tensor>>& in
     const AclTensorRef selfr = args.tensor(self);
     const AclTensorListRef list = args.tensor_list(operands);
     const AclTensorRef valr = args.tensor(value);
-    api.run(index, selfr, list, valr, accumulate, false);
+    api.run(index, selfr, list, valr, accumulate, unsafe);
     return true;
 }
 
@@ -975,6 +976,26 @@ Tensor& index_put__kernel(Tensor& self, const std::vector<std::optional<Tensor>>
         return cpu_fallback::Kernel<"index_put_", sig::index_put_>::call(self, indices, values,
                                                                          accumulate);
     }
+    strided_copy(self, out);
+    return self;
+}
+
+// The same write-through, with the caller stating that every index is already
+// inside its bounds; the flag only selects the unchecked path.
+Tensor& index_put_impl__kernel(Tensor& self, const std::vector<std::optional<Tensor>>& indices,
+                               const Tensor& values, bool accumulate, bool unsafe) {
+    static const OpApi api("aclnnIndexPutImpl");
+    if (!index_put_operands(self, indices, values) || !api.valid()) {
+        return cpu_fallback::Kernel<"_index_put_impl_", sig::_index_put_impl_>::call(
+            self, indices, values, accumulate, unsafe);
+    }
+    if (self.is_contiguous()) {
+        launch_index_put(self, indices, values, accumulate, api, unsafe);
+        return self;
+    }
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index_of(self.device()));
+    strided_copy(out, self);
+    launch_index_put(out, indices, values, accumulate, api, unsafe);
     strided_copy(self, out);
     return self;
 }
@@ -1243,6 +1264,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
     m.impl("index_copy_", static_cast<sig::index_copy_*>(&index_copy__kernel));
     m.impl("index_put", static_cast<sig::index_put*>(&index_put_kernel));
     m.impl("index_put_", static_cast<sig::index_put_*>(&index_put__kernel));
+    m.impl("_index_put_impl_", static_cast<sig::_index_put_impl_*>(&index_put_impl__kernel));
 }
 
 } // namespace npu

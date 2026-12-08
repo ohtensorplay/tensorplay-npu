@@ -573,6 +573,28 @@ std::tuple<Tensor, Tensor, Tensor> svd_kernel(const Tensor& self, bool some, boo
     return std::make_tuple(u, s_out, v);
 }
 
+// The singular-value decomposition behind the named-argument entry points.
+// The driver only picks a strategy on the host, so a named driver defers to
+// the host implementation instead of being silently ignored.
+std::tuple<Tensor, Tensor, Tensor> linalg_svd_kernel(
+    const Tensor& A, bool full_matrices, bool compute_uv,
+    const std::optional<std::string>& driver) {
+    if (driver.has_value()) {
+        return cpu_fallback::Kernel<"_linalg_svd", sig::_linalg_svd>::call(
+            A, full_matrices, compute_uv, driver);
+    }
+    std::tuple<Tensor, Tensor, Tensor> result =
+        svd_kernel(A, !full_matrices, compute_uv);
+    if (!compute_uv) {
+        // The named form reports the factors as empty when it is asked only
+        // for the values, so the buffers the operator filled are narrowed
+        // away rather than handed back at their full extent.
+        std::get<0>(result) = std::get<0>(result).narrow(-1, 0, 0);
+        std::get<2>(result) = std::get<2>(result).narrow(-2, 0, 0);
+    }
+    return result;
+}
+
 // -- triangular_solve ---------------------------------------------------------
 
 // Solving against a triangular operand returns the solution and the
@@ -662,6 +684,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("linalg_cholesky", static_cast<sig::linalg_cholesky*>(&linalg_cholesky_kernel));
     m.impl("linalg_qr", static_cast<sig::linalg_qr*>(&linalg_qr_kernel));
     m.impl("svd", static_cast<sig::svd*>(&svd_kernel));
+    m.impl("_linalg_svd", static_cast<sig::_linalg_svd*>(&linalg_svd_kernel));
     m.impl("triangular_solve",
            static_cast<sig::triangular_solve*>(&triangular_solve_kernel));
     m.impl("mv", static_cast<sig::mv*>(&mv_kernel));

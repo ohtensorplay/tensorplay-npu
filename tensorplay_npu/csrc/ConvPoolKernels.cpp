@@ -508,6 +508,17 @@ Tensor convolution_kernel(const Tensor& input, const Tensor& weight,
     return conv3d_kernel(input, weight, b, stride, padding, dilation, groups);
 }
 
+// The backend-override spelling of the rank-agnostic entry: it carries no
+// layout of its own either, so the same launch serves it.
+Tensor convolution_overrideable_kernel(
+    const Tensor& input, const Tensor& weight, const std::optional<Tensor>& bias,
+    const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation, bool transposed,
+    const std::vector<int64_t>& output_padding, int64_t groups) {
+    return convolution_kernel(input, weight, bias, stride, padding, dilation, transposed,
+                              output_padding, groups);
+}
+
 // -- max_pool2d -------------------------------------------------------------
 
 const OpApi& max_pool2d_api() {
@@ -2193,6 +2204,8 @@ Tensor upsample_bicubic2d_backward_kernel(const Tensor& grad_output,
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("conv1d", static_cast<sig::conv1d*>(&conv1d_kernel));
     m.impl("convolution", static_cast<sig::convolution*>(&convolution_kernel));
+    m.impl("convolution_overrideable",
+           static_cast<sig::convolution_overrideable*>(&convolution_overrideable_kernel));
     m.impl("conv_transpose1d", static_cast<sig::conv_transpose1d*>(&conv_transpose1d_kernel));
     m.impl("conv_transpose2d", static_cast<sig::conv_transpose2d*>(&conv_transpose2d_kernel));
     m.impl("conv_transpose3d", static_cast<sig::conv_transpose3d*>(&conv_transpose3d_kernel));
