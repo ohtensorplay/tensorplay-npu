@@ -78,10 +78,16 @@ Tensor view_as_complex(const Tensor& self);
 Tensor as_strided(const Tensor& self, const std::vector<int64_t>& size,
                   const std::vector<int64_t>& stride, std::optional<int64_t> storage_offset);
 Tensor reflection_pad1d(const Tensor& self, const std::vector<int64_t>& padding);
+Tensor reflection_pad1d_backward(const Tensor& grad_output, const Tensor& self,
+                                 const std::vector<int64_t>& padding);
 Tensor constant_pad_nd(const Tensor& self, const std::vector<int64_t>& pad, Scalar value);
+Tensor constant_pad_nd_backward(const Tensor& grad_output, const std::vector<int64_t>& pad);
+Tensor unfold_backward(const Tensor& grad_output, const std::vector<int64_t>& input_sizes,
+                       int64_t dim, int64_t size, int64_t step);
 Tensor dropout(const Tensor& input, double p, bool train);
 Tensor tril(const Tensor& self, int64_t diagonal);
 Tensor fft_rfft(const Tensor& self, int64_t n, int64_t dim, std::string norm);
+Tensor fft_irfft(const Tensor& self, int64_t n, int64_t dim, std::string norm);
 Tensor clamp_min(const Tensor& self, Scalar min);
 Tensor sum(const Tensor& self, DType dtype);
 Tensor sum(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim, DType dtype);

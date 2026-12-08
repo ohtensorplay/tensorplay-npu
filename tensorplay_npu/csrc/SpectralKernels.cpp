@@ -1,6 +1,7 @@
 // Spectral transforms: the real-input FFT through the Ascend operator library
 // and the short-time transform as a device composition over that FFT.
 
+#include <algorithm>
 #include <cmath>
 #include <optional>
 #include <string>
@@ -666,8 +667,8 @@ Tensor fft_rfft2_backward_kernel(const Tensor& grad_output, const Tensor& self,
     re = resize_dim(re, d1, sz.n1);
     Tensor im = resize_dim(parts.second.contiguous(), d0, sz.n0);
     im = resize_dim(im, d1, sz.n1);
-    auto step0 = c2c_dim(re, im, d0, sz.n0, false);
-    auto out = c2c_dim(step0.first, step0.second, d1, sz.n1, false);
+    auto step0 = c2c_dim(re, im, d0, sz.n0, /*inverse=*/true);
+    auto out = c2c_dim(step0.first, step0.second, d1, sz.n1, /*inverse=*/true);
     apply_scale(out.first, out.second, norm_scale(norm, sz.n0 * sz.n1, false));
     Tensor t = resize_dim(out.first, d0, self.size(d0));
     t = resize_dim(t, d1, self.size(d1));
@@ -710,6 +711,168 @@ Tensor fft_irfft2_backward_kernel(const Tensor& grad_output, const Tensor& self,
     return join_complex(re, im);
 }
 
+// -- short-time reconstruction ----------------------------------------------
+//
+// The forward frames the (optionally padded) signal into overlapping windows
+// and transforms each one.  Its adjoint transforms the gradient back into a
+// time frame per window, weighs each frame by the window, and folds the frames
+// over the signal positions -- the inverse of the same framing, available on
+// the device as the fold behind the sliding-window extraction.
+
+// The window over the whole transform length, centred; a rectangle of the
+// given length stands in for an absent window.
+Tensor window_full(const Tensor& input, const std::optional<Tensor>& window, int64_t win,
+                   int64_t n_fft) {
+    const int64_t left = (n_fft - win) / 2;
+    const int64_t right = n_fft - win - left;
+    Tensor base = (window.has_value() && window->defined())
+                      ? window->contiguous()
+                      : Tensor::ones({win}, DType::Float32, input.device(), false);
+    if (left == 0 && right == 0) return base;
+    return ops::constant_pad_nd(base, {left, right}, Scalar(0));
+}
+
+// Fold windowed frames of size ``n_fft`` advancing by ``hop`` back onto a
+// signal of ``length`` samples per batch row.
+Tensor fold_frames(const Tensor& frames, int64_t batch, int64_t length, int64_t n_fft,
+                   int64_t hop) {
+    return ops::unfold_backward(frames, {batch, length}, 1, n_fft, hop);
+}
+
+Tensor istft_kernel(const Tensor& input, int64_t n_fft, std::optional<int64_t> hop_length,
+                    std::optional<int64_t> win_length, const std::optional<Tensor>& window,
+                    bool center, bool normalized, bool onesided, std::optional<int64_t> length,
+                    bool return_complex) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"istft", sig::istft>::call(
+            input, n_fft, hop_length, win_length, window, center, normalized, onesided,
+            length, return_complex);
+    };
+    if (!complex_input(input) || return_complex || !onesided) return host();
+    const int64_t ndim = input.dim();
+    if (ndim != 2 && ndim != 3) return host();
+    const int64_t hop = hop_length.value_or(n_fft >> 2);
+    const int64_t win = win_length.value_or(n_fft);
+    if (hop <= 0 || hop > win || win <= 0 || win > n_fft || n_fft < 2) return host();
+    if (n_fft % 2 != 0) return host();
+    const int64_t freq = input.size(ndim - 2);
+    const int64_t frames = input.size(ndim - 1);
+    if (freq != n_fft / 2 + 1 || frames < 1) return host();
+    if (window.has_value() && window->defined() &&
+        (window->dim() != 1 || window->size(0) != win || window->dtype() != DType::Float32)) {
+        return host();
+    }
+    const bool was_2d = ndim == 2;
+    const int64_t batch = was_2d ? 1 : input.size(0);
+    const int64_t full_len = n_fft + hop * (frames - 1);
+    if (full_len > kFftMaxLength) return host();
+
+    // Each column is one window's spectrum; reshape so the transform runs over
+    // the packed (frame, frequency) rows.
+    Tensor permuted =
+        was_2d ? ops::transpose(input, 0, 1) : ops::transpose(input, 1, 2);
+    Tensor cols = ops::reshape(permuted, {batch * frames, freq}).contiguous();
+    const std::string norm = normalized ? "ortho" : "backward";
+    Tensor time = ops::fft_irfft(cols, n_fft, -1, norm);
+    Tensor frame3 = ops::reshape(time, {batch, frames, n_fft});
+
+    Tensor wf = window_full(input, window, win, n_fft);
+    Tensor windowed = ops::mul(frame3, wf);
+    Tensor folded = fold_frames(windowed, batch, full_len, n_fft, hop);
+
+    // The overlap envelope is the same fold over the squared window.
+    Tensor win2 = ops::mul(wf, wf);
+    Tensor env_frames = ops::mul(
+        Tensor::ones({frames, n_fft}, DType::Float32, input.device(), false), win2);
+    env_frames = ops::unsqueeze(env_frames, 0);
+    Tensor env = fold_frames(env_frames, 1, full_len, n_fft, hop);
+    env = ops::reshape(env, {full_len});
+
+    const int64_t start = center ? n_fft / 2 : 0;
+    int64_t end;
+    if (length.has_value()) end = start + *length;
+    else if (center) end = full_len - n_fft / 2;
+    else end = full_len;
+    end = std::min(end, full_len);
+    if (end <= start) return host();
+
+    Tensor yc = ops::narrow(folded, 1, start, end - start);
+    Tensor ec = ops::reshape(ops::narrow(env, 0, start, end - start), {1, end - start});
+    ec = ops::clamp_min(ec, Scalar(1e-11));
+    Tensor out = ops::div(yc, ec);
+    if (was_2d) out = ops::squeeze(out, 0);
+    return out;
+}
+
+Tensor stft_backward_kernel(const Tensor& grad_output, const Tensor& self, int64_t n_fft,
+                            std::optional<int64_t> hop_length,
+                            std::optional<int64_t> win_length,
+                            const std::optional<Tensor>& window, bool center,
+                            const std::string& pad_mode, bool normalized, bool onesided) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"stft_backward", sig::stft_backward>::call(
+            grad_output, self, n_fft, hop_length, win_length, window, center, pad_mode,
+            normalized, onesided);
+    };
+    if (!real_input(self) || grad_output.dtype() != DType::ComplexFloat) return host();
+    if (!grad_output.device().is_privateuse1() || !grad_output.is_contiguous() ||
+        !onesided) {
+        return host();
+    }
+    if (center && pad_mode != "constant" && pad_mode != "reflect") return host();
+    const int64_t ndim = self.dim();
+    if (ndim != 1 && ndim != 2) return host();
+    const int64_t hop = hop_length.value_or(n_fft >> 2);
+    const int64_t win = win_length.value_or(n_fft);
+    if (hop <= 0 || hop > win || win <= 0 || win > n_fft || n_fft < 2) return host();
+    if (n_fft % 2 != 0) return host();
+    const int64_t n_freq = n_fft / 2 + 1;
+    const int64_t gdim = grad_output.dim();
+    if (gdim != 2 && gdim != 3) return host();
+    const bool was_1d = gdim == 2;
+    const int64_t frames = grad_output.size(gdim - 1);
+    if (grad_output.size(gdim - 2) != n_freq || frames < 1) return host();
+    const int64_t batch = was_1d ? 1 : grad_output.size(0);
+    if (!was_1d && batch != self.size(0)) return host();
+    const int64_t orig_len = self.size(ndim - 1);
+    const int64_t pad = center ? n_fft / 2 : 0;
+    const int64_t padded_len = orig_len + 2 * pad;
+    const int64_t full_len = n_fft + hop * (frames - 1);
+    if (full_len != padded_len || padded_len > kFftMaxLength) return host();
+    if (pad_mode == "reflect" && (orig_len < 2 || pad >= orig_len)) return host();
+    if (window.has_value() && window->defined() &&
+        (window->dim() != 1 || window->size(0) != win || window->dtype() != DType::Float32)) {
+        return host();
+    }
+    Tensor selfc = self.contiguous();
+
+    Tensor permuted =
+        was_1d ? ops::transpose(grad_output, 0, 1) : ops::transpose(grad_output, 1, 2);
+    Tensor cols = ops::reshape(permuted, {batch * frames, n_freq}).contiguous();
+    auto parts = split_complex(cols);
+    Tensor re = resize_dim(parts.first.contiguous(), 1, n_fft);
+    Tensor im = resize_dim(parts.second.contiguous(), 1, n_fft);
+    auto spectrum = c2c_dim(re, im, 1, n_fft, /*inverse=*/true);
+    const double forward_scale =
+        normalized ? 1.0 / std::sqrt(static_cast<double>(n_fft)) : 1.0;
+    apply_scale(spectrum.first, spectrum.second, forward_scale);
+    Tensor frame3 = ops::reshape(spectrum.first, {batch, frames, n_fft});
+
+    Tensor wf = window_full(selfc, window, win, n_fft);
+    Tensor windowed = ops::mul(frame3, wf);
+    Tensor folded = fold_frames(windowed, batch, padded_len, n_fft, hop);
+
+    if (!center) {
+        return was_1d ? ops::squeeze(folded, 0) : folded;
+    }
+    if (pad_mode == "constant") {
+        Tensor grad = was_1d ? ops::squeeze(folded, 0) : folded;
+        return ops::constant_pad_nd_backward(grad, {pad, pad});
+    }
+    Tensor grad = was_1d ? ops::squeeze(folded, 0) : folded;
+    return ops::reflection_pad1d_backward(grad, selfc, {pad, pad});
+}
+
 }  // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUSpectralKernels) {
@@ -730,6 +893,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUSpectralKernels) {
     m.impl("fft_rfft2_backward", static_cast<sig::fft_rfft2_backward*>(&fft_rfft2_backward_kernel));
     m.impl("fft_irfft2_backward", static_cast<sig::fft_irfft2_backward*>(&fft_irfft2_backward_kernel));
     m.impl("stft", static_cast<sig::stft*>(&stft_kernel));
+    m.impl("istft", static_cast<sig::istft*>(&istft_kernel));
+    m.impl("stft_backward", static_cast<sig::stft_backward*>(&stft_backward_kernel));
 }
 
 }  // namespace npu
