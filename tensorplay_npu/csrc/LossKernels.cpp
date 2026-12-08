@@ -353,6 +353,54 @@ Tensor smooth_l1_loss_backward_kernel(const Tensor& grad_output, const Tensor& s
     return out;
 }
 
+// -- multilabel margin loss --------------------------------------------------
+
+// Each row scores one listed class against the rest; the operator also
+// reports, in the input type, which entries of the target list were consumed.
+std::tuple<Tensor, Tensor> multilabel_margin_loss_forward_kernel(
+    const Tensor& self, const Tensor& target, int64_t reduction) {
+    static const OpApi api("aclnnMultilabelMarginLoss");
+    const int64_t self_dim = self.dim();
+    const int64_t target_dim = target.dim();
+    const bool self_shape = (self_dim == 2 && self.size(1) != 0) ||
+                            (self_dim == 1 && self.size(0) != 0) || self_dim == 0;
+    const bool target_shape =
+        self_dim <= 1
+            ? target_dim <= 1 && target.numel() == (self_dim == 0 ? 1 : self.size(0))
+            : target_dim == 2 && target.size(0) == self.size(0) &&
+                  target.size(1) == self.size(1);
+    const bool target_dtype =
+        target.dtype() == DType::Int64 || target.dtype() == DType::Int32;
+    const bool native = self.device().is_privateuse1() &&
+                        target.device().is_privateuse1() &&
+                        is_native_float(self.dtype()) && target_dtype &&
+                        loss_reduction(reduction) && self_shape && target_shape &&
+                        self_dim <= kMaxAclDims && target_dim <= kMaxAclDims &&
+                        self.numel() > 0 && !has_negative_stride(self) &&
+                        !has_negative_stride(target) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"multilabel_margin_loss_forward",
+                                    sig::multilabel_margin_loss_forward>::call(
+            self, target, reduction);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    const bool scalar = reduction != 0 || target_dim <= 1;
+    Tensor out = scalar ? empty_on({}, dtype, index)
+                        : empty_on({self.size(0)}, dtype, index);
+    Tensor is_target = empty_on(target.sizes().vec(), dtype, index);
+    const Tensor x = self.is_contiguous() ? self : contiguous_on_device(self);
+    const Tensor t = compute_operand(
+        target.is_contiguous() ? target : contiguous_on_device(target), DType::Int64);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef tr = args.tensor(t);
+    const AclTensorRef outr = scalar ? args.tensor_0d(out) : args.tensor(out);
+    const AclTensorRef isr = args.tensor(is_target);
+    api.run(index, xr, tr, reduction, outr, isr);
+    return {out, is_target};
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
@@ -377,6 +425,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
            static_cast<sig::mse_loss_backward*>(&mse_loss_backward_kernel));
     m.impl("smooth_l1_loss_backward",
            static_cast<sig::smooth_l1_loss_backward*>(&smooth_l1_loss_backward_kernel));
+    m.impl("multilabel_margin_loss_forward",
+           static_cast<sig::multilabel_margin_loss_forward*>(
+               &multilabel_margin_loss_forward_kernel));
 }
 
 } // namespace npu

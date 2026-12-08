@@ -589,6 +589,36 @@ Tensor col2im_kernel(const Tensor& self, const std::vector<int64_t>& output_size
     return out;
 }
 
+// -- unfold backward ---------------------------------------------------------
+
+// The adjoint of the unfold gather: the window gradients fold back onto
+// ``dim``, summing where the windows overlap (``step`` below ``size``).
+Tensor unfold_backward_kernel(const Tensor& grad_output,
+                              const std::vector<int64_t>& input_sizes, int64_t dim,
+                              int64_t size, int64_t step) {
+    static const OpApi api("aclnnUnfoldGrad");
+    const int64_t rank = static_cast<int64_t>(input_sizes.size());
+    const bool native = on_device(grad_output) && is_native_float(grad_output.dtype()) &&
+                        rank >= 1 && rank <= kMaxAclDims - 1 &&
+                        grad_output.dim() == rank + 1 && dim >= 0 &&
+                        dim < grad_output.dim() - 1 && size > 0 && step > 0 &&
+                        !has_negative_stride(grad_output) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"unfold_backward", sig::unfold_backward>::call(
+            grad_output, input_sizes, dim, size, step);
+    }
+    const int index = index_of(grad_output.device());
+    Tensor out = empty_on(input_sizes, grad_output.dtype(), index);
+    if (out.numel() == 0) return out;
+    const Tensor g = dense(grad_output);
+    AclArgs args;
+    const AclTensorRef gr = args.tensor(g);
+    const AclIntArrayRef sr = args.ints(input_sizes);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, gr, sr, dim, size, step, outr);
+    return out;
+}
+
 // -- diag / trace -----------------------------------------------------------
 
 Tensor diag_kernel(const Tensor& self, int64_t diagonal) {
@@ -1007,6 +1037,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("triu_", static_cast<sig::triu_*>(&triu__kernel));
     m.impl("fill_diagonal_", static_cast<sig::fill_diagonal_*>(&fill_diagonal__kernel));
     m.impl("col2im", static_cast<sig::col2im*>(&col2im_kernel));
+    m.impl("unfold_backward", static_cast<sig::unfold_backward*>(&unfold_backward_kernel));
     m.impl("dim", static_cast<sig::dim*>(&dim_kernel));
     m.impl("numel", static_cast<sig::numel*>(&numel_kernel));
     m.impl("size", static_cast<sig::size*>(&size_kernel));
