@@ -144,3 +144,16 @@ def test_empty_quantized():
     assert tuple(dev.shape) == (2, 3)
     assert tp.q_scale(dev) == pytest.approx(tp.q_scale(src))
     assert tp.q_zero_point(dev) == tp.q_zero_point(src)
+
+
+def test_quantize_per_tensor_dynamic():
+    x = randn(4, 6, seed=9)
+    for dtype in (tp.qint8, tp.quint8):
+        for reduce_range in (False, True):
+            got = tp.quantize_per_tensor_dynamic(x.to("npu"), dtype, reduce_range)
+            want = tp.quantize_per_tensor_dynamic(x, dtype, reduce_range)
+            assert got.dtype == want.dtype, got.dtype
+            name = f"dynamic {dtype} reduce={reduce_range}"
+            assert tp.q_scale(got) == pytest.approx(tp.q_scale(want)), name
+            assert tp.q_zero_point(got) == tp.q_zero_point(want), name
+            close(tp.dequantize(got).cpu(), tp.dequantize(want), 1e-6, name)
