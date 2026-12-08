@@ -4534,3 +4534,94 @@ def test_im2col_adjoints(dtype, tol):
                              [0, 0], [1, 1]),
           tp.im2col(gg, (2, 2), (1, 1), (0, 0), (1, 1)), tol,
           "col2im_backward")
+
+
+# -- P76: selection summaries, running quadrature and box overlap -------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_unique_dim(dtype, tol):
+    tp.manual_seed(101)
+    x = tp.tensor([[1.0, 2.0], [1.0, 2.0], [3.0, 4.0], [3.0, 4.0], [5.0, 6.0]]).to(dtype)
+    for dim in (0, -2):
+        got = tp.unique_dim(x.to("npu"), dim, True, True, True)
+        want = tp.unique_dim(x, dim, True, True, True)
+        for name, a, b in zip(("values", "inverse", "counts"), got, want):
+            close(a, b, tol, f"unique_dim {name} dim={dim}")
+    got = tp.unique_dim(x.to("npu"), 1, True, False, False)
+    want = tp.unique_dim(x, 1, True, False, False)
+    close(got[0], want[0], tol, "unique_dim values no inverse")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_unique_dim_consecutive(dtype, tol):
+    tp.manual_seed(102)
+    x = tp.tensor([[1.0, 2.0], [1.0, 2.0], [3.0, 4.0], [1.0, 2.0], [1.0, 2.0]]).to(dtype)
+    got = tp.unique_dim_consecutive(x.to("npu"), 0, True, True)
+    want = tp.unique_dim_consecutive(x, 0, True, True)
+    for name, a, b in zip(("values", "inverse", "counts"), got, want):
+        close(a, b, tol, f"unique_dim_consecutive {name}")
+    flat = tp.tensor([1.0, 1.0, 2.0, 2.0, 1.0, 3.0]).to(dtype)
+    close(tp.unique_dim_consecutive(flat.to("npu"), 0, False, False)[0],
+          tp.unique_dim_consecutive(flat, 0, False, False)[0], tol,
+          "unique_dim_consecutive flat")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_cumulative_trapezoid(dtype, tol):
+    tp.manual_seed(103)
+    y = rand(3, 6, 4, seed=103, dtype=dtype)
+    d = y.to("npu")
+    for dim in (1, -2):
+        close(tp.cumulative_trapezoid(d, dim=dim), tp.cumulative_trapezoid(y, dim=dim),
+              tol, f"cumulative_trapezoid dim={dim}")
+        close(tp.cumulative_trapezoid(d, dx=0.3, dim=dim),
+              tp.cumulative_trapezoid(y, dx=0.3, dim=dim), tol,
+              f"cumulative_trapezoid dx dim={dim}")
+        grid = rand(6, seed=104, dtype=dtype)
+        close(tp.cumulative_trapezoid(d, grid.to("npu"), dim=dim),
+              tp.cumulative_trapezoid(y, grid, dim=dim), tol,
+              f"cumulative_trapezoid x dim={dim}")
+    line = rand(7, seed=105, dtype=dtype)
+    close(tp.cumulative_trapezoid(line.to("npu")),
+          tp.cumulative_trapezoid(line), tol, "cumulative_trapezoid rank-one")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_box_iou(dtype, tol):
+    tp.manual_seed(106)
+    a = tp.rand(6, 4).to(dtype)
+    b = tp.rand(4, 4).to(dtype)
+    a = tp.stack([a[:, 0] * 0.4, a[:, 1] * 0.4, a[:, 0] * 0.4 + 0.5,
+                  a[:, 1] * 0.4 + 0.5], 1)
+    b = tp.stack([b[:, 0] * 0.4, b[:, 1] * 0.4, b[:, 0] * 0.4 + 0.5,
+                  b[:, 1] * 0.4 + 0.5], 1)
+    close(tp.box_iou(a.to("npu"), b.to("npu")), tp.box_iou(a, b), tol, "box_iou")
+    zero = tp.zeros(2, 4)
+    close(tp.box_iou(zero.to("npu"), b.to("npu")), tp.box_iou(zero, b), tol,
+          "box_iou empty")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("bounds", [(None, None), (-0.5, None), (None, 0.5), (-0.5, 0.5)])
+def test_clamp_backward(dtype, tol, bounds):
+    tp.manual_seed(107)
+    g = rand(4, 5, seed=107, dtype=dtype)
+    s = rand(4, 5, seed=108, dtype=dtype)
+    lo, hi = bounds
+    close(tp.clamp_backward(g.to("npu"), s.to("npu"), lo, hi),
+          tp.clamp_backward(g, s, lo, hi), tol, f"clamp_backward {bounds}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("input_shape,pad,grad_shape", [
+    ((2, 3), (1, 2, 0, 1), (5, 4)),
+    ((2, 3, 4), (-1, 2, 1, 0, 2, 1), (5, 4, 5)),
+    ((5,), (2, 3), (10,)),
+    ((2, 3), (0, 0, 0, 0), (2, 3)),
+])
+def test_constant_pad_nd_backward(dtype, tol, input_shape, pad, grad_shape):
+    tp.manual_seed(109)
+    g = rand(*grad_shape, seed=109, dtype=dtype)
+    close(tp.constant_pad_nd_backward(g.to("npu"), list(pad)),
+          tp.constant_pad_nd_backward(g, list(pad)), tol,
+          f"constant_pad_nd_backward {input_shape} {pad}")
