@@ -1547,6 +1547,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("linalg_cross", static_cast<sig::linalg_cross*>(&linalg_cross_kernel));
     m.impl("ger", static_cast<sig::ger*>(&ger_kernel));
     m.impl("slogdet", static_cast<sig::slogdet*>(&slogdet_kernel));
+    m.impl("linalg_slogdet",
+           static_cast<sig::linalg_slogdet*>(&slogdet_kernel));
     m.impl("linalg_cholesky", static_cast<sig::linalg_cholesky*>(&linalg_cholesky_kernel));
     m.impl("cholesky", static_cast<sig::cholesky*>(&cholesky_kernel));
     m.impl("linalg_cholesky_ex",
