@@ -3,6 +3,7 @@
 // owns the tiling and the cube configuration.
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -751,6 +752,50 @@ Tensor cholesky_inverse_kernel(const Tensor& self, bool upper) {
     return cpu_fallback::Kernel<"cholesky_inverse", sig::cholesky_inverse>::call(self, upper);
 }
 
+// -- matrix powers -----------------------------------------------------------
+
+// A square matrix raised to an exponent: a negative exponent inverts the
+// matrix first, and the exponent's binary digits drive the squaring.  The
+// zero exponent is the identity broadcast over the batch.
+Tensor matrix_power_kernel(const Tensor& self, int64_t n) {
+    const bool native = self.device().is_privateuse1() && self.dim() >= 2 &&
+                        self.dim() <= kMaxAclDims && is_native_float(self.dtype()) &&
+                        !has_negative_stride(self) && self.numel() > 0 &&
+                        self.sizes()[self.dim() - 1] == self.sizes()[self.dim() - 2];
+    if (!native || n == std::numeric_limits<int64_t>::min()) {
+        return cpu_fallback::Kernel<"matrix_power", sig::matrix_power>::call(self, n);
+    }
+    const int64_t exponent = n;
+    if (n == 0) {
+        const int64_t order = self.sizes()[self.dim() - 1];
+        Tensor eye = Tensor::eye(order, order, self.dtype(), self.device());
+        if (self.dim() == 2) return eye;
+        return eye.expand(self.sizes().vec()).clone();
+    }
+    if (n == 1) return self.clone();
+    Tensor base = self;
+    if (n < 0) {
+        base = inverse_kernel(self);
+        if (!base.device().is_privateuse1()) {
+            return cpu_fallback::Kernel<"matrix_power", sig::matrix_power>::call(self, exponent);
+        }
+        if (n == -1) return base;
+        n = -n;
+    }
+    Tensor square;
+    Tensor result;
+    while (n > 0) {
+        const int64_t bit = n % 2;
+        n /= 2;
+        square = square.defined() ? matmul_kernel(square, square) : base;
+        if (bit == 1) result = result.defined() ? matmul_kernel(result, square) : square;
+    }
+    if (!result.defined() || !result.device().is_privateuse1()) {
+        return cpu_fallback::Kernel<"matrix_power", sig::matrix_power>::call(self, exponent);
+    }
+    return result;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
@@ -772,6 +817,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
            static_cast<sig::linalg_cholesky_ex*>(&linalg_cholesky_ex_kernel));
     m.impl("cholesky_solve", static_cast<sig::cholesky_solve*>(&cholesky_solve_kernel));
     m.impl("cholesky_inverse", static_cast<sig::cholesky_inverse*>(&cholesky_inverse_kernel));
+    m.impl("matrix_power", static_cast<sig::matrix_power*>(&matrix_power_kernel));
+    m.impl("linalg_matrix_power",
+           static_cast<sig::linalg_matrix_power*>(&matrix_power_kernel));
     m.impl("cross", static_cast<sig::cross*>(&cross_kernel));
     m.impl("linalg_qr", static_cast<sig::linalg_qr*>(&linalg_qr_kernel));
     m.impl("svd", static_cast<sig::svd*>(&svd_kernel));
