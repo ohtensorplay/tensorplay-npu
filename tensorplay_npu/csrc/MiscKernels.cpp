@@ -1,5 +1,5 @@
-// Miscellaneous operators through the Ascend operator library:
-// mse_loss, arange, eye, linspace.
+// Miscellaneous operators through the Ascend operator library: mse_loss,
+// arange, eye, linspace, trapezoid and the realness predicate.
 
 #include <optional>
 #include <string>
@@ -9,6 +9,7 @@
 #include "AscendTensor.h"
 #include "CpuFallback.h"
 #include "Dispatcher.h"
+#include "TypePromotion.h"
 #include "Utils.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
@@ -213,6 +214,60 @@ Tensor logspace_kernel(const Scalar& start, const Scalar& end, int64_t steps, do
     return out;
 }
 
+// -- trapezoid ---------------------------------------------------------------
+
+// The mean of neighbouring samples weighted by the spacing along the axis,
+// summed over it.  An axis shorter than two samples contributes nothing, which
+// is left to the host.
+Tensor trapezoid_kernel(const Tensor& y, const std::optional<Tensor>& x, const Scalar& dx,
+                        int64_t dim) {
+    auto host = [&]() { return cpu_fallback::Kernel<"trapezoid", sig::trapezoid>::call(y, x, dx, dim); };
+    if (!y.device().is_privateuse1() || !is_native_float(y.dtype()) || y.dim() == 0 ||
+        y.numel() == 0 || has_negative_stride(y)) {
+        return host();
+    }
+    const int64_t axis = dim < 0 ? dim + y.dim() : dim;
+    if (axis < 0 || axis >= y.dim()) return host();
+    const int64_t n = y.size(axis);
+    if (n < 2) return host();
+    DType out = y.dtype();
+    if (x.has_value()) {
+        const Tensor& xs = *x;
+        if (!xs.device().is_privateuse1() || xs.dim() == 0 || has_negative_stride(xs)) return host();
+        if (xs.dim() == 1 && y.dim() > 1) {
+            if (xs.size(0) != n) return host();
+        } else if (xs.sizes().vec() != y.sizes().vec()) {
+            return host();
+        }
+        out = promoteTypes(out, xs.dtype());
+    }
+    if (!is_native_float(out)) return host();
+    Tensor avg = y.narrow(axis, 0, n - 1).add(y.narrow(axis, 1, n - 1)).mul(Scalar(0.5));
+    if (x.has_value()) {
+        Tensor xb = *x;
+        if (xb.dim() == 1 && y.dim() > 1) {
+            std::vector<int64_t> view(static_cast<size_t>(y.dim()), 1);
+            view[static_cast<size_t>(axis)] = xb.size(0);
+            xb = xb.reshape(view).expand(y.sizes().vec());
+        }
+        avg = avg.mul(xb.narrow(axis, 1, n - 1).sub(xb.narrow(axis, 0, n - 1)));
+    } else {
+        avg = avg.mul(dx);
+    }
+    Tensor result = avg.sum(std::vector<int64_t>{axis}, false);
+    return result.device().is_privateuse1() ? result : host();
+}
+
+// -- isreal ------------------------------------------------------------------
+
+// A real operand is trivially real; every element answers true.
+Tensor isreal_kernel(const Tensor& self) {
+    if (!self.device().is_privateuse1() || isComplexType(self.dtype())) {
+        return cpu_fallback::Kernel<"isreal", sig::isreal>::call(self);
+    }
+    return Tensor::ones(self.sizes().vec(), DType::Bool, self.device(), false);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMiscKernels) {
@@ -222,6 +277,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMiscKernels) {
     m.impl("eye", static_cast<sig::eye*>(&eye_kernel));
     m.impl("linspace", static_cast<sig::linspace*>(&linspace_kernel));
     m.impl("logspace", static_cast<sig::logspace*>(&logspace_kernel));
+    m.impl("trapezoid", static_cast<sig::trapezoid*>(&trapezoid_kernel));
+    m.impl("isreal", static_cast<sig::isreal*>(&isreal_kernel));
 }
 
 } // namespace npu

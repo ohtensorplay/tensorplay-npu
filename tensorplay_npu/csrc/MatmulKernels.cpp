@@ -596,6 +596,25 @@ std::tuple<Tensor, Tensor, Tensor> linalg_svd_kernel(
     return result;
 }
 
+// The sum of the singular values of the trailing matrix.
+Tensor nuclear_norm_kernel(const Tensor& self, bool keepdim) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"nuclear_norm", sig::nuclear_norm>::call(self, keepdim);
+    };
+    if (!self.device().is_privateuse1() || self.dtype() != DType::Float32 ||
+        self.dim() < 2 || self.numel() == 0 || has_negative_stride(self) ||
+        self.size(-2) == 0 || self.size(-1) == 0) {
+        return host();
+    }
+    const Tensor values = std::get<1>(svd_kernel(self, /*some=*/true, /*compute_uv=*/false));
+    if (!values.device().is_privateuse1()) return host();
+    Tensor result = values.sum(std::vector<int64_t>{-1}, keepdim);
+    // The reduced axis is the innermost of the trailing matrix pair, so a kept
+    // axis needs the second unit extent restored.
+    if (keepdim) result = result.unsqueeze(-1);
+    return result.device().is_privateuse1() ? result : host();
+}
+
 // -- triangular_solve ---------------------------------------------------------
 
 // Solving against a triangular operand returns the solution and the
@@ -912,6 +931,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("linalg_qr", static_cast<sig::linalg_qr*>(&linalg_qr_kernel));
     m.impl("svd", static_cast<sig::svd*>(&svd_kernel));
     m.impl("_linalg_svd", static_cast<sig::_linalg_svd*>(&linalg_svd_kernel));
+    m.impl("nuclear_norm", static_cast<sig::nuclear_norm*>(&nuclear_norm_kernel));
     m.impl("triangular_solve",
            static_cast<sig::triangular_solve*>(&triangular_solve_kernel));
     m.impl("mv", static_cast<sig::mv*>(&mv_kernel));

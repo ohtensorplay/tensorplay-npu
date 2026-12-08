@@ -250,12 +250,64 @@ Tensor sdpa_kernel(const Tensor& query, const Tensor& key, const Tensor& value,
     return reduce ? cast_on_device(out, origin) : out;
 }
 
+// -- SiLU gating -------------------------------------------------------------
+
+// silu(gate) * up.  The operands have to agree in shape and type, so a pair
+// that does not is handed to the host, which raises the matching error.
+Tensor silu_mul_kernel(const Tensor& gate, const Tensor& up) {
+    auto host = [&]() { return cpu_fallback::Kernel<"silu_mul", sig::silu_mul>::call(gate, up); };
+    if (!gate.device().is_privateuse1() || !up.device().is_privateuse1() ||
+        gate.dtype() != up.dtype() || !is_native_float(gate.dtype()) ||
+        gate.sizes().vec() != up.sizes().vec() || gate.numel() == 0) {
+        return host();
+    }
+    const Tensor gated = gate.silu();
+    const Tensor out = gated.mul(up);
+    return out.device().is_privateuse1() ? out : host();
+}
+
+// The gated product under the swiglu spelling.
+Tensor fused_swiglu_kernel(const Tensor& gate, const Tensor& up) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"fused_swiglu", sig::fused_swiglu>::call(gate, up);
+    };
+    if (!gate.device().is_privateuse1() || !up.device().is_privateuse1() ||
+        gate.dtype() != up.dtype() || !is_native_float(gate.dtype()) ||
+        gate.sizes().vec() != up.sizes().vec() || gate.numel() == 0) {
+        return host();
+    }
+    const Tensor out = gate.silu().mul(up);
+    return out.device().is_privateuse1() ? out : host();
+}
+
+// The last axis packs the gate half followed by the up half.
+Tensor silu_and_mul_kernel(const Tensor& input) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"silu_and_mul", sig::silu_and_mul>::call(input);
+    };
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) ||
+        input.dim() == 0) {
+        return host();
+    }
+    const int64_t axis = input.dim() - 1;
+    const int64_t width = input.size(axis);
+    if ((width & 1) != 0) return host();
+    const int64_t half = width / 2;
+    const Tensor gate = input.narrow(axis, 0, half);
+    const Tensor up = input.narrow(axis, half, half);
+    const Tensor out = gate.silu().mul(up);
+    return out.device().is_privateuse1() ? out : host();
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUFusionKernels) {
     m.impl("add_relu", static_cast<sig::add_relu*>(&add_relu_kernel));
     m.impl("scaled_dot_product_attention",
            static_cast<sig::scaled_dot_product_attention*>(&sdpa_kernel));
+    m.impl("silu_mul", static_cast<sig::silu_mul*>(&silu_mul_kernel));
+    m.impl("fused_swiglu", static_cast<sig::fused_swiglu*>(&fused_swiglu_kernel));
+    m.impl("silu_and_mul", static_cast<sig::silu_and_mul*>(&silu_and_mul_kernel));
 }
 
 } // namespace npu

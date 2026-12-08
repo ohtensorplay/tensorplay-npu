@@ -949,6 +949,82 @@ Tensor pdist_kernel(const Tensor& self, double p) {
     api.run(index, xr, exponent, outr);
     return out;
 }
+
+// -- pairwise distance -------------------------------------------------------
+
+// The distance over the trailing axis after the operands are offset by eps.
+Tensor pairwise_distance_kernel(const Tensor& x1, const Tensor& x2, double p, double eps,
+                                bool keepdim) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"pairwise_distance", sig::pairwise_distance>::call(
+            x1, x2, p, eps, keepdim);
+    };
+    if (!x1.device().is_privateuse1() || !x2.device().is_privateuse1()) return host();
+    std::optional<Tensor> shifted = broadcast_sub(x1, x2);
+    if (!shifted) return host();
+    Tensor diff = shifted->add(Scalar(eps));
+    if (diff.dim() == 0 || !diff.device().is_privateuse1()) return host();
+    const std::vector<int64_t> dim{diff.dim() - 1};
+    if (auto r = norm_on_device(diff, Scalar(p), dim, keepdim, diff.dtype(), norm_api(), false)) {
+        return *r;
+    }
+    return host();
+}
+
+// -- fused error reductions --------------------------------------------------
+
+// The accumulation type of a two-operand error reduction: a floating operand
+// carries the result, narrow floats widen to single precision, and integers
+// widen to 64 bits.
+DType error_reduce_dtype(const Tensor& a, const Tensor& b) {
+    const bool a_float = isFloatingType(a.dtype());
+    const bool b_float = isFloatingType(b.dtype());
+    DType out = (a_float || b_float)
+                    ? (a_float ? a.dtype() : b.dtype())
+                    : (isIntegralType(a.dtype(), true) ? DType::Int64 : a.dtype());
+    if (out == DType::Float16 || out == DType::BFloat16) out = DType::Float32;
+    return out;
+}
+
+// sum((a - b)^2) or sum(|a - b|) over the named axes, computed in one lane and
+// then reduced.
+std::optional<Tensor> dual_error(const Tensor& self, const Tensor& other,
+                                 const std::vector<int64_t>& dims, bool keepdim,
+                                 bool squared) {
+    const DType out = error_reduce_dtype(self, other);
+    if (!self.device().is_privateuse1() || !other.device().is_privateuse1() ||
+        !is_native_float(out) || self.dim() == 0 || self.dim() != other.dim() ||
+        self.sizes().vec() != other.sizes().vec() || self.numel() == 0 ||
+        self.dim() > kMaxAclDims || has_negative_stride(self) ||
+        has_negative_stride(other)) {
+        return std::nullopt;
+    }
+    for (int64_t d : dims) {
+        const int64_t axis = d < 0 ? d + self.dim() : d;
+        if (axis < 0 || axis >= self.dim()) return std::nullopt;
+    }
+    const Tensor a = compute_operand(self, out);
+    const Tensor b = compute_operand(other, out);
+    const Tensor diff = a.sub(b);
+    const Tensor value = squared ? diff.mul(diff) : diff.abs();
+    Tensor result = value.sum(dims, keepdim);
+    if (!result.device().is_privateuse1()) return std::nullopt;
+    return result;
+}
+
+Tensor sum_squared_error_kernel(const Tensor& self, const Tensor& other,
+                                const std::vector<int64_t>& dims, bool keepdim) {
+    if (auto r = dual_error(self, other, dims, keepdim, true)) return *r;
+    return cpu_fallback::Kernel<"sum_squared_error", sig::sum_squared_error>::call(
+        self, other, dims, keepdim);
+}
+
+Tensor sum_abs_error_kernel(const Tensor& self, const Tensor& other,
+                            const std::vector<int64_t>& dims, bool keepdim) {
+    if (auto r = dual_error(self, other, dims, keepdim, false)) return *r;
+    return cpu_fallback::Kernel<"sum_abs_error", sig::sum_abs_error>::call(
+        self, other, dims, keepdim);
+}
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
@@ -993,6 +1069,10 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
     m.impl("linalg_norm.ord_str",
            static_cast<sig::linalg_norm__ord_str*>(&linalg_norm_ord_str_kernel));
     m.impl("pdist", static_cast<sig::pdist*>(&pdist_kernel));
+    m.impl("pairwise_distance", static_cast<sig::pairwise_distance*>(&pairwise_distance_kernel));
+    m.impl("sum_squared_error",
+           static_cast<sig::sum_squared_error*>(&sum_squared_error_kernel));
+    m.impl("sum_abs_error", static_cast<sig::sum_abs_error*>(&sum_abs_error_kernel));
 }
 
 } // namespace npu

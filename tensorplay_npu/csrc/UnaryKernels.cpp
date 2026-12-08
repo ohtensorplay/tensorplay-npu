@@ -117,6 +117,18 @@ TP_NPU_UNARY(ndtri, "aclnnNdtri", ndtri)
 TP_NPU_UNARY(angle, "aclnnAngleV2", angle)
 #undef TP_NPU_UNARY
 
+// -- standard normal distribution -------------------------------------------
+
+// Phi(x) = 0.5 erfc(-x/sqrt(2)).  The complementary error function keeps the
+// whole left tail instead of cancelling (1 + erf(x/sqrt(2))) away.
+Tensor ndtr_kernel(const Tensor& self) {
+    auto host = [&]() { return cpu_fallback::Kernel<"ndtr", sig::ndtr>::call(self); };
+    if (!native_operand(self)) return host();
+    const Tensor shifted = self.mul(Scalar(-0.70710678118654752440));
+    const Tensor out = erfc_kernel(shifted).mul(Scalar(0.5));
+    return native_operand(out) ? out : host();
+}
+
 // -- reciprocals of the circular functions ----------------------------------
 
 // ``sec``, ``csc`` and ``cot`` are the reciprocals of the cosine, sine and
@@ -616,6 +628,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
     m.impl("csc", static_cast<sig::csc*>(&csc_kernel));
     m.impl("cot", static_cast<sig::cot*>(&cot_kernel));
     m.impl("entr", static_cast<sig::entr*>(&entr_kernel));
+    m.impl("ndtr", static_cast<sig::ndtr*>(&ndtr_kernel));
     // In-place forms of the same elementwise operators.
     m.impl("exp_", static_cast<sig::exp_*>(&exp__kernel));
     m.impl("log_", static_cast<sig::log_*>(&log__kernel));
