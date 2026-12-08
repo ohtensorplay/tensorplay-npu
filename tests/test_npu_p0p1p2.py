@@ -4658,3 +4658,47 @@ def test_cosine_embedding_loss_integer_labels(dtype, tol):
     close(tp.cosine_embedding_loss(x1.to("npu"), x2.to("npu"), labels.to("npu"), 0.5, 1),
           tp.cosine_embedding_loss(x1, x2, labels, 0.5, 1), tol,
           "cosine_embedding_loss integer labels")
+
+
+# -- P78: matrix utilities and compressed-layout row pointers ----------------
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float64, 1e-9)])
+@pytest.mark.parametrize("shape", [(3,), (3, 4), (3, 2, 5)])
+def test_compute_linear_combination(dtype, tol, shape):
+    tp.manual_seed(120)
+    rows = shape[0]
+    input = rand(*shape, seed=120, dtype=dtype)
+    coefficients = rand(4, rows, seed=121, dtype=dtype)
+    close(tp._C._compute_linear_combination(input.to("npu"), coefficients.to("npu")),
+          tp._C._compute_linear_combination(input, coefficients), tol,
+          f"_compute_linear_combination {shape}")
+
+
+@pytest.mark.parametrize("dtype", [tp.int32, tp.int64])
+@pytest.mark.parametrize("size", [3, 5, 8])
+@pytest.mark.parametrize("out_int32", [False, True])
+def test_convert_indices_from_coo_to_csr(dtype, size, out_int32):
+    data = [0, 0, 1, 1, 1, 3]
+    x = tp.tensor(data, dtype=dtype)
+    got = tp._C._convert_indices_from_coo_to_csr(x.to("npu"), size, out_int32=out_int32)
+    want = tp._C._convert_indices_from_coo_to_csr(x, size, out_int32=out_int32)
+    assert got.dtype == want.dtype
+    close(got, want, 0, f"coo_to_csr size={size} o32={out_int32}")
+
+
+def test_convert_indices_from_coo_to_csr_empty():
+    empty = tp.tensor([], dtype=tp.int64)
+    got = tp._C._convert_indices_from_coo_to_csr(empty.to("npu"), 5, out_int32=False)
+    want = tp._C._convert_indices_from_coo_to_csr(empty, 5, out_int32=False)
+    close(got, want, 0, "coo_to_csr empty")
+
+
+@pytest.mark.parametrize("upper", [False, True])
+def test_cholesky_solve_helper(upper):
+    a = rand(4, 4, seed=122, dtype=tp.float32)
+    factor = tp.linalg.cholesky(a @ a.T + tp.eye(4).mul(4.0))
+    rhs = rand(4, 3, seed=123, dtype=tp.float32)
+    triangle = factor if not upper else factor.T
+    close(tp._C._cholesky_solve_helper(rhs.to("npu"), triangle.to("npu"), upper),
+          tp._C._cholesky_solve_helper(rhs, triangle, upper), 1e-4,
+          f"_cholesky_solve_helper upper={upper}")

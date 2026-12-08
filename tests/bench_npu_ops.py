@@ -1180,6 +1180,19 @@ def main():
                       ce_lab_cpu, 0.5, 0)
     report("cosine_embedding_loss_backward(4096x256)", npu_ms, cpu_ms)
 
+    lc_in = tp.randn(256, 128, 64, device="npu")
+    lc_co = tp.randn(512, 256, device="npu")
+    lc_in_cpu, lc_co_cpu = lc_in.cpu(), lc_co.cpu()
+    npu_ms, _ = bench(tp._C._compute_linear_combination, lc_in, lc_co)
+    cpu_ms, _ = bench(tp._C._compute_linear_combination, lc_in_cpu, lc_co_cpu)
+    report("_compute_linear_combination(256x128x64, 512x256)", npu_ms, cpu_ms)
+
+    ci = tp.randint(0, 4096, (100000,), device="npu")
+    ci_cpu = ci.cpu()
+    npu_ms, _ = bench(tp._C._convert_indices_from_coo_to_csr, ci, 4096)
+    cpu_ms, _ = bench(tp._C._convert_indices_from_coo_to_csr, ci_cpu, 4096)
+    report("_convert_indices_from_coo_to_csr(100000, 4096)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
