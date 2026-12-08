@@ -878,6 +878,17 @@ def main():
     cpu_ms, _ = bench(tp.max_unpool2d_backward, mu_x_cpu, mu_idx_cpu, [56, 56])
     report("max_unpool2d_backward(8,32,56,56)", npu_ms, cpu_ms)
 
+    bn_x = tp.randn(16, 64, 32, 32, device="npu")
+    bn_x_cpu = bn_x.cpu()
+    bn_w = tp.rand(64, device="npu").add(0.5)
+    bn_w_cpu = bn_w.cpu()
+    bn_dy = tp.randn(16, 64, 32, 32, device="npu")
+    bn_dy_cpu = bn_dy.cpu()
+    npu_ms, _ = bench(tp.batch_norm_backward, bn_dy, bn_x, bn_w, None, None, True, 1e-5)
+    cpu_ms, _ = bench(tp.batch_norm_backward, bn_dy_cpu, bn_x_cpu, bn_w_cpu, None, None,
+                      True, 1e-5)
+    report("batch_norm_backward training(16,64,32,32)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

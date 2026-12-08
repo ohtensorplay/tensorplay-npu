@@ -3755,3 +3755,48 @@ def test_max_unpool3d_backward(dtype, tol):
     want = tp.max_unpool3d_backward(dy, indices, [5, 6, 7])
     got = tp.max_unpool3d_backward(dy.to("npu"), indices.to("npu"), [5, 6, 7])
     close(got, want, tol, "max_unpool3d_backward")
+
+
+# -- P61: the stateless batch-normalization gradient ------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("training", [True, False])
+def test_batch_norm_backward(dtype, tol, training):
+    x = rand(2, 4, 3, 5, seed=1, dtype=dtype)
+    weight = rand(4, seed=2, dtype=dtype)
+    running_mean = rand(4, seed=3, dtype=dtype)
+    running_var = rand(4, seed=4, dtype=dtype).abs().add(0.5)
+    dy = rand(2, 4, 3, 5, seed=5, dtype=dtype)
+    want = tp.batch_norm_backward(dy, x, weight, running_mean, running_var, training, 1e-5)
+    got = tp.batch_norm_backward(dy.to("npu"), x.to("npu"), weight.to("npu"),
+                                 running_mean.to("npu"), running_var.to("npu"),
+                                 training, 1e-5)
+    for i, name in enumerate(("grad_input", "grad_weight", "grad_bias")):
+        close(got[i], want[i], tol, f"batch_norm_backward {name} training={training}")
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_batch_norm_backward_without_weight(training):
+    x = rand(2, 3, 4, 4, seed=6)
+    running_mean = tp.zeros(3)
+    running_var = tp.ones(3)
+    dy = rand(2, 3, 4, 4, seed=7)
+    got = tp.batch_norm_backward(dy.to("npu"), x.to("npu"), None,
+                                 running_mean.to("npu"), running_var.to("npu"),
+                                 training, 1e-5)
+    assert got[0].device.type == "npu"
+    assert not got[1].defined() and not got[2].defined()
+    close(got[0], tp.batch_norm_backward(dy, x, None, running_mean, running_var,
+                                         training, 1e-5)[0], 1e-4,
+          "batch_norm_backward grad_input without weight")
+
+
+def test_batch_norm_backward_3d():
+    x = rand(2, 3, 9, 7, 5, seed=8)
+    weight = rand(3, seed=9)
+    dy = rand(2, 3, 9, 7, 5, seed=10)
+    want = tp.batch_norm_backward(dy, x, weight, None, None, True, 1e-5)
+    got = tp.batch_norm_backward(dy.to("npu"), x.to("npu"), weight.to("npu"),
+                                 None, None, True, 1e-5)
+    for i, name in enumerate(("grad_input", "grad_weight", "grad_bias")):
+        close(got[i], want[i], 1e-4, f"batch_norm_backward 5d {name}")
