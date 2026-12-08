@@ -13,6 +13,7 @@
 #include "TpxOps.h"
 #include "Utils.h"
 #include "tensorplay/ops/KernelSignatures.h"
+#include "tensorplay/ops/TensorRedispatchGenerated.h"
 
 namespace tensorplay {
 namespace npu {
@@ -1173,7 +1174,10 @@ Tensor ctc_loss_compose_impl(const Tensor& log_probs, const Tensor& targets,
         ops::_ctc_loss(lp, targets, input_lengths, target_lengths, blank, zero_infinity));
     if (zero_infinity) {
         Tensor unreachable = ops::eq(res, Scalar(std::numeric_limits<double>::infinity()));
-        res = ops::where(unreachable, ops::zeros_like(res, DType::Undefined), res);
+        res = ops::where(unreachable,
+                         tensorplay::detail::redispatch_zeros_like_function(
+                             res, DType::Undefined, std::nullopt),
+                         res);
     }
     if (reduction == 1) {
         Tensor lengths = target_lengths.to(res.device(), res.dtype());
