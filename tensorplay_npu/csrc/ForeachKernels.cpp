@@ -5,6 +5,9 @@
 #include <string>
 #include <vector>
 
+#include "AscendOpApi.h"
+#include "AscendTensor.h"
+#include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "Tensor.h"
 #include "tensorplay/ops/KernelSignatures.h"
@@ -62,6 +65,50 @@ template <typename Fn>
 void zip_inplace(TensorList self, const TensorList& other, Fn fn) {
     check_pair(self, other);
     for (size_t i = 0; i < self.size(); ++i) fn(self[i], other[i]);
+}
+
+// -- mixed-precision non-finite check and unscale -----------------------------
+
+// One launch scans every gradient, raises the shared flag when any of them
+// holds an infinity or a NaN, and otherwise multiplies it by ``inv_scale``.
+// Tensors that carry a non-finite value are left as they are.  The whole list
+// has to live on the device with one common element type; the operator keeps
+// the buffers and writes back into them.
+void amp_non_finite_check_and_unscale(TensorList self, Tensor& found_inf,
+                                      const Tensor& inv_scale) {
+    static const OpApi api("aclnnForeachNonFiniteCheckAndUnscale");
+    bool native = api.valid() && !self.empty() && self.size() <= 256 &&
+                  found_inf.defined() && inv_scale.defined() &&
+                  found_inf.device().is_privateuse1() &&
+                  inv_scale.device().is_privateuse1() &&
+                  found_inf.dtype() == DType::Float32 &&
+                  inv_scale.dtype() == DType::Float32 &&
+                  found_inf.numel() == 1 && inv_scale.numel() == 1;
+    if (native) {
+        const DType dtype = self.front().dtype();
+        for (const Tensor& grad : self) {
+            if (!grad.device().is_privateuse1() || grad.dtype() != dtype ||
+                !is_native_float(dtype) || grad.dim() > kMaxAclDims ||
+                has_negative_stride(grad)) {
+                native = false;
+                break;
+            }
+        }
+    }
+    if (!native) {
+        cpu_fallback::Kernel<"_amp_foreach_non_finite_check_and_unscale_",
+                             sig::_amp_foreach_non_finite_check_and_unscale_>::call(
+            self, found_inf, inv_scale);
+        return;
+    }
+    const int index = index_of(found_inf.device());
+    AclArgs args;
+    // The operator's list element views read the caller's buffers directly; it
+    // makes its own packed copies where needed and views the results back.
+    const AclTensorListRef grads = args.tensor_list(self);
+    const AclTensorRef fr = args.tensor(found_inf);
+    const AclTensorRef sr = args.tensor(inv_scale);
+    api.run(index, grads, fr, sr);
 }
 
 // -- add ---------------------------------------------------------------------
@@ -610,6 +657,9 @@ TensorList foreach_max(const TensorList& self) {
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUForeachKernels) {
+    m.impl("_amp_foreach_non_finite_check_and_unscale_",
+           static_cast<sig::_amp_foreach_non_finite_check_and_unscale_*>(
+               &amp_non_finite_check_and_unscale));
     m.impl("_foreach_add.Scalar", static_cast<sig::_foreach_add__Scalar*>(&foreach_add_scalar));
     m.impl("_foreach_add_.Scalar",
            static_cast<sig::_foreach_add___Scalar*>(&foreach_add_scalar_));
