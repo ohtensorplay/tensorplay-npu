@@ -141,11 +141,111 @@ Tensor snn_surrogate_grad_kernel(const Tensor& x, int64_t surrogate, double alph
     return dtype == DType::Float32 ? out : out.to(dtype);
 }
 
+// -- leaky integrate-and-fire ------------------------------------------------
+
+bool lif_operands(const Tensor& input, const Tensor& v, const Tensor& decay,
+                  const Tensor& threshold, const std::optional<Tensor>& v_reset,
+                  int64_t surrogate) {
+    const bool has_reset = v_reset.has_value() && v_reset->defined();
+    return input.device().is_privateuse1() && v.device().is_privateuse1() &&
+           decay.device().is_privateuse1() && threshold.device().is_privateuse1() &&
+           (!has_reset || v_reset->device().is_privateuse1()) &&
+           is_native_float(input.dtype()) && v.dtype() == input.dtype() &&
+           surrogate >= 0 && surrogate <= 9 && !has_negative_stride(input) &&
+           !has_negative_stride(v);
+}
+
+// One step of the neuron update: the membrane potential integrates the input,
+// the spike is the threshold crossing, and the reset either subtracts the
+// threshold (soft) or replaces the potential (hard).
+std::tuple<Tensor, Tensor> snn_lif_step_kernel(
+    const Tensor& input, const Tensor& v, const Tensor& decay, const Tensor& threshold,
+    const std::optional<Tensor>& v_reset, int64_t surrogate, double alpha, bool detach_reset) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"snn_lif_step", sig::snn_lif_step>::call(
+            input, v, decay, threshold, v_reset, surrogate, alpha, detach_reset);
+    };
+    if (!lif_operands(input, v, decay, threshold, v_reset, surrogate) ||
+        input.sizes() != v.sizes()) {
+        return host();
+    }
+    const DType dtype = input.dtype();
+    if (input.numel() == 0) {
+        return {Tensor::empty(input.sizes().vec(), dtype, input.device()),
+                Tensor::empty(input.sizes().vec(), dtype, input.device())};
+    }
+    const bool has_reset = v_reset.has_value() && v_reset->defined();
+    const Tensor th = threshold.to(dtype);
+    const Tensor h = decay.to(dtype).mul(v).add(input);
+    const Tensor spike = h.ge(th).to(dtype);
+    Tensor v_new;
+    if (has_reset) {
+        v_new = h.mul(spike.neg().add(Scalar(1.0))).add(v_reset->to(dtype).mul(spike));
+    } else {
+        v_new = h.sub(th.mul(spike));
+    }
+    if (!spike.device().is_privateuse1() || !v_new.device().is_privateuse1()) return host();
+    return {spike, v_new};
+}
+
+// The sequence runs the same update along the leading axis, keeping every
+// spike and every post-reset potential.
+std::tuple<Tensor, Tensor, Tensor> snn_lif_seq_kernel(
+    const Tensor& input, const Tensor& v_init, const Tensor& decay, const Tensor& threshold,
+    const std::optional<Tensor>& v_reset, int64_t surrogate, double alpha, bool detach_reset) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"snn_lif_seq", sig::snn_lif_seq>::call(
+            input, v_init, decay, threshold, v_reset, surrogate, alpha, detach_reset);
+    };
+    const bool has_reset = v_reset.has_value() && v_reset->defined();
+    const int64_t state_dims = input.dim() - 1;
+    if (!lif_operands(input, input, decay, threshold, v_reset, surrogate) ||
+        !v_init.device().is_privateuse1() || input.dim() < 2 ||
+        v_init.dim() > state_dims || decay.dim() > state_dims ||
+        threshold.dim() > state_dims) {
+        return host();
+    }
+    const DType dtype = input.dtype();
+    const int64_t steps = input.size(0);
+    const std::vector<int64_t> state_shape(input.sizes().begin() + 1, input.sizes().end());
+    const std::vector<int64_t> input_shape = input.sizes().vec();
+    if (steps == 0) {
+        return {Tensor::empty(input_shape, dtype, input.device()),
+                v_init.to(dtype).expand(state_shape).contiguous(),
+                Tensor::empty(input_shape, dtype, input.device())};
+    }
+    const Tensor th = threshold.to(dtype);
+    const Tensor r = has_reset ? v_reset->to(dtype) : Tensor();
+    Tensor v = v_init.to(dtype);
+    std::vector<Tensor> spikes;
+    std::vector<Tensor> trajectory;
+    spikes.reserve(static_cast<size_t>(steps));
+    trajectory.reserve(static_cast<size_t>(steps));
+    for (int64_t step = 0; step < steps; ++step) {
+        const Tensor x = input.select(0, step);
+        const Tensor h = decay.to(dtype).mul(v).add(x);
+        const Tensor spike = h.ge(th).to(dtype);
+        v = has_reset ? h.mul(spike.neg().add(Scalar(1.0))).add(r.mul(spike))
+                      : h.sub(th.mul(spike));
+        if (!spike.device().is_privateuse1() || !v.device().is_privateuse1()) return host();
+        spikes.push_back(spike);
+        trajectory.push_back(v);
+    }
+    const Tensor all_spikes = Tensor::stack(spikes, 0);
+    const Tensor all_states = Tensor::stack(trajectory, 0);
+    if (!all_spikes.device().is_privateuse1() || !all_states.device().is_privateuse1()) {
+        return host();
+    }
+    return {all_spikes, v, all_states};
+}
+
 }  // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUSnnKernels) {
     m.impl("snn_surrogate_grad",
            static_cast<sig::snn_surrogate_grad*>(&snn_surrogate_grad_kernel));
+    m.impl("snn_lif_step", static_cast<sig::snn_lif_step*>(&snn_lif_step_kernel));
+    m.impl("snn_lif_seq", static_cast<sig::snn_lif_seq*>(&snn_lif_seq_kernel));
 }
 
 }  // namespace npu
