@@ -937,6 +937,14 @@ def main():
     cpu_ms, _ = bench(tp.rot90, r90_cpu, 1, [1, 2])
     report("rot90(16,512,512) k=1", npu_ms, cpu_ms)
 
+    nm = tp.randn(64, 1024, device="npu")
+    nm_holes = (tp.arange(64).reshape(64, 1).expand(64, 1024) == 0).to("npu")
+    nm = nm.masked_fill(nm_holes, float("nan"))
+    nm_cpu = nm.cpu()
+    npu_ms, _ = bench(tp.nanmean, nm, 1)
+    cpu_ms, _ = bench(tp.nanmean, nm_cpu, 1)
+    report("nanmean(64,1024) dim=1", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

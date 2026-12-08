@@ -4007,3 +4007,48 @@ def test_rot90(dtype, tol):
             want = tp.rot90(x, k, dims)
             got = tp.rot90(x.to("npu"), k, dims)
             close(got, want, tol, f"rot90 k={k} dims={dims}")
+
+
+# -- P67: NaN-skipping mean --------------------------------------------------
+
+def close_nan(actual, expected, tol=1e-4, name="value"):
+    """Compare two real tensors, treating the not-a-number positions as data."""
+    assert actual.device.type == "npu", actual.device
+    got = actual.cpu().to(tp.float64)
+    want = expected.cpu().to(tp.float64)
+    assert tuple(got.shape) == tuple(want.shape), (name, tuple(got.shape), tuple(want.shape))
+    assert int(got.isnan().sum().item()) == int(want.isnan().sum().item()), (
+        f"{name}: different number of not-a-number entries")
+    live = want.isnan().logical_not()
+    if int(live.sum().item()) == 0:
+        return
+    err = (got - want).abs().masked_fill(live.logical_not(), 0.0).max().item()
+    scale = want.masked_fill(live.logical_not(), 0.0).abs().max().item()
+    assert err <= tol or (scale > 0 and err / scale <= tol), (
+        f"{name}: max error {err} on scale {scale} (tolerance {tol})")
+
+
+def holes(*shape, seed=31, ratio=0.3):
+    tp.manual_seed(seed)
+    return tp.randn(*shape).lt(ratio)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_nanmean(dtype, tol):
+    x = rand(4, 5, 6, seed=32, dtype=dtype)
+    x = x.masked_fill(holes(4, 5, 6, seed=33), float("nan"))
+    for dim, keepdim in ((None, False), (None, True), (0, False), (1, True), (-1, False)):
+        want = tp.nanmean(x, dim, keepdim)
+        got = tp.nanmean(x.to("npu"), dim, keepdim)
+        close_nan(got, want, tol, f"nanmean dim={dim} keepdim={keepdim}")
+
+
+def test_nanmean_all_holes_and_dtype_override():
+    x = rand(3, 4, seed=34)
+    rows = tp.tensor([0.0, 1.0, 0.0]).reshape(3, 1).expand(3, 4).to(tp.bool)
+    x = x.masked_fill(rows, float("nan"))
+    close_nan(tp.nanmean(x.to("npu"), 1), tp.nanmean(x, 1), 1e-4, "nanmean NaN-only row")
+    want = tp.nanmean(x, 1, dtype=tp.float16)
+    got = tp.nanmean(x.to("npu"), 1, dtype=tp.float16)
+    assert got.dtype == want.dtype, (got.dtype, want.dtype)
+    close_nan(got, want, 4e-3, "nanmean with a pinned dtype")
