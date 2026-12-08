@@ -514,6 +514,104 @@ Tensor reflection_pad3d_backward_kernel(const Tensor& grad_output, const Tensor&
                                 sig::reflection_pad3d_backward>::call(grad_output, self, padding);
 }
 
+// -- replication/reflection padding, any spatial rank --------------------
+
+Tensor replication_pad_nd_kernel(const Tensor& self, const std::vector<int64_t>& pad) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"replication_pad_nd", sig::replication_pad_nd>::call(
+            self, pad);
+    };
+    if (pad.size() % 2 != 0) return host();
+    const size_t spatial = pad.size() / 2;
+    if (self.dim() < static_cast<int64_t>(spatial)) return host();
+    if (spatial == 1) {
+        Tensor out = replication_pad1d_kernel(self, pad);
+        return out.device().is_privateuse1() ? out : host();
+    }
+    if (spatial == 2) {
+        Tensor out = replication_pad2d_kernel(self, pad);
+        return out.device().is_privateuse1() ? out : host();
+    }
+    if (spatial == 3) {
+        Tensor out = replication_pad3d_kernel(self, pad);
+        return out.device().is_privateuse1() ? out : host();
+    }
+    return host();
+}
+
+Tensor replication_pad_nd_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                          const std::vector<int64_t>& pad) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"replication_pad_nd_backward",
+                                    sig::replication_pad_nd_backward>::call(
+            grad_output, self, pad);
+    };
+    if (pad.size() % 2 != 0) return host();
+    const size_t spatial = pad.size() / 2;
+    if (self.dim() < static_cast<int64_t>(spatial)) return host();
+    if (spatial == 1) {
+        Tensor out = replication_pad1d_backward_kernel(grad_output, self, pad);
+        return out.device().is_privateuse1() ? out : host();
+    }
+    if (spatial == 2) {
+        Tensor out = replication_pad2d_backward_kernel(grad_output, self, pad);
+        return out.device().is_privateuse1() ? out : host();
+    }
+    if (spatial == 3) {
+        Tensor out = replication_pad3d_backward_kernel(grad_output, self, pad);
+        return out.device().is_privateuse1() ? out : host();
+    }
+    return host();
+}
+
+Tensor reflection_pad_nd_kernel(const Tensor& self, const std::vector<int64_t>& pad) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"reflection_pad_nd", sig::reflection_pad_nd>::call(
+            self, pad);
+    };
+    if (pad.size() % 2 != 0) return host();
+    const size_t spatial = pad.size() / 2;
+    if (self.dim() < static_cast<int64_t>(spatial)) return host();
+    if (spatial == 1) {
+        Tensor out = reflection_pad1d_kernel(self, pad);
+        return out.device().is_privateuse1() ? out : host();
+    }
+    if (spatial == 2) {
+        Tensor out = reflection_pad2d_kernel(self, pad);
+        return out.device().is_privateuse1() ? out : host();
+    }
+    if (spatial == 3) {
+        Tensor out = reflection_pad3d_kernel(self, pad);
+        return out.device().is_privateuse1() ? out : host();
+    }
+    return host();
+}
+
+Tensor reflection_pad_nd_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                         const std::vector<int64_t>& pad) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"reflection_pad_nd_backward",
+                                    sig::reflection_pad_nd_backward>::call(
+            grad_output, self, pad);
+    };
+    if (pad.size() % 2 != 0) return host();
+    const size_t spatial = pad.size() / 2;
+    if (self.dim() < static_cast<int64_t>(spatial)) return host();
+    if (spatial == 1) {
+        Tensor out = reflection_pad1d_backward_kernel(grad_output, self, pad);
+        return out.device().is_privateuse1() ? out : host();
+    }
+    if (spatial == 2) {
+        Tensor out = reflection_pad2d_backward_kernel(grad_output, self, pad);
+        return out.device().is_privateuse1() ? out : host();
+    }
+    if (spatial == 3) {
+        Tensor out = reflection_pad3d_backward_kernel(grad_output, self, pad);
+        return out.device().is_privateuse1() ? out : host();
+    }
+    return host();
+}
+
 // The circular padding wraps the innermost axes; the operator speaks the two-
 // and three-axis widths, which the padding length selects.
 Tensor circular_pad_nd_kernel(const Tensor& self, const std::vector<int64_t>& pad) {
@@ -1509,6 +1607,16 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
            static_cast<sig::reflection_pad3d*>(&reflection_pad3d_kernel));
     m.impl("reflection_pad3d_backward",
            static_cast<sig::reflection_pad3d_backward*>(&reflection_pad3d_backward_kernel));
+    m.impl("replication_pad_nd",
+           static_cast<sig::replication_pad_nd*>(&replication_pad_nd_kernel));
+    m.impl("replication_pad_nd_backward",
+           static_cast<sig::replication_pad_nd_backward*>(
+               &replication_pad_nd_backward_kernel));
+    m.impl("reflection_pad_nd",
+           static_cast<sig::reflection_pad_nd*>(&reflection_pad_nd_kernel));
+    m.impl("reflection_pad_nd_backward",
+           static_cast<sig::reflection_pad_nd_backward*>(
+               &reflection_pad_nd_backward_kernel));
     m.impl("circular_pad_nd", static_cast<sig::circular_pad_nd*>(&circular_pad_nd_kernel));
     m.impl("circular_pad_nd_backward",
            static_cast<sig::circular_pad_nd_backward*>(&circular_pad_nd_backward_kernel));
