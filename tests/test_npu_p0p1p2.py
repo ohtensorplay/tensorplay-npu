@@ -3943,3 +3943,35 @@ def test_linalg_matrix_power():
     want = tp.linalg_matrix_power(base, 3)
     got = tp.linalg_matrix_power(base.to("npu"), 3)
     close(got, want, 1e-4, "linalg_matrix_power")
+
+
+# -- P65: contractions and products of two operands --------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_outer(dtype, tol):
+    a = rand(7, seed=20, dtype=dtype)
+    b = rand(5, seed=21, dtype=dtype)
+    want = tp.outer(a, b)
+    got = tp.outer(a.to("npu"), b.to("npu"))
+    close(got, want, tol, "outer")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_inner(dtype, tol):
+    for lhs, rhs in (((7,), (7,)), ((3, 7), (2, 7)), ((2, 3, 7), (5, 7))):
+        a = rand(*lhs, seed=22, dtype=dtype)
+        b = rand(*rhs, seed=23, dtype=dtype)
+        want = tp.inner(a, b)
+        got = tp.inner(a.to("npu"), b.to("npu"))
+        close(got, want, tol, f"inner {lhs}x{rhs}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_kron(dtype, tol):
+    for lhs, rhs in (((7,), (5,)), ((2, 3), (4, 5)), ((2, 3), (4, 5, 6)),
+                     ((2, 3, 2), (3, 2, 2))):
+        a = rand(*lhs, seed=24, dtype=dtype)
+        b = rand(*rhs, seed=25, dtype=dtype)
+        want = tp.kron(a, b)
+        got = tp.kron(a.to("npu"), b.to("npu"))
+        close(got, want, tol, f"kron {lhs}x{rhs}")

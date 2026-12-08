@@ -918,6 +918,13 @@ def main():
     cpu_ms, _ = bench(tp.matrix_power, mp_cpu, 3)
     report("matrix_power(32,64,64)^3", npu_ms, cpu_ms)
 
+    kn_a = tp.randn(4, 8, 8, device="npu")
+    kn_b = tp.randn(4, 8, 8, device="npu")
+    kn_a_cpu, kn_b_cpu = kn_a.cpu(), kn_b.cpu()
+    npu_ms, _ = bench(tp.kron, kn_a, kn_b)
+    cpu_ms, _ = bench(tp.kron, kn_a_cpu, kn_b_cpu)
+    report("kron(4,8,8)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
