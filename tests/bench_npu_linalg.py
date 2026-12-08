@@ -40,6 +40,20 @@ def main():
         cpu_ms, _ = bench(tp._C.linalg__powsum, x_cpu, ordv, dim=dims, keepdim=keepdim)
         report(f"linalg__powsum ord={ordv} dims={dims}", npu_ms, cpu_ms)
 
+    tp.manual_seed(0)
+    inv = tp.randn(8, 8)
+    inv_npu = inv.to("npu")
+    npu_ms, _ = bench(tp._C.linalg_tensorinv, inv_npu, 1)
+    cpu_ms, _ = bench(tp._C.linalg_tensorinv, inv, 1)
+    report("linalg_tensorinv(8,8)", npu_ms, cpu_ms)
+
+    a = tp.randn(64, 64)
+    b = tp.randn(64)
+    a_npu, b_npu = a.to("npu"), b.to("npu")
+    npu_ms, _ = bench(tp._C.linalg_tensorsolve, a_npu, b_npu, None)
+    cpu_ms, _ = bench(tp._C.linalg_tensorsolve, a, b, None)
+    report("linalg_tensorsolve(64,64)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

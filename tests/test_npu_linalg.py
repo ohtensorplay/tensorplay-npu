@@ -65,3 +65,21 @@ def test_linalg_slogdet():
     want_sign, want_log = tp._C.linalg_slogdet(a)
     close(got_sign, want_sign, 1e-4, "linalg_slogdet sign")
     close(got_log, want_log, 1e-4, "linalg_slogdet log")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float16, 1e-2)])
+def test_linalg_tensorinv(dtype, tol):
+    x = rand(2, 3, 2, 3, seed=4, dtype=dtype)
+    got = tp._C.linalg_tensorinv(x.to("npu"), 2)
+    want = tp._C.linalg_tensorinv(x, 2)
+    close(got, want, tol, "linalg_tensorinv")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float16, 1e-2)])
+@pytest.mark.parametrize("dims", [None, [3, 1]])
+def test_linalg_tensorsolve(dims, dtype, tol):
+    a = rand(2, 2, 2, 2, seed=5, dtype=dtype)
+    b = rand(2, 2, seed=6, dtype=dtype)
+    got = tp._C.linalg_tensorsolve(a.to("npu"), b.to("npu"), dims)
+    want = tp._C.linalg_tensorsolve(a, b, dims)
+    close(got, want, tol, f"linalg_tensorsolve dims={dims}")
