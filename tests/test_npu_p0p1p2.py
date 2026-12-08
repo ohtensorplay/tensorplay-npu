@@ -3405,3 +3405,43 @@ def test_embedding_backward(dtype, tol):
     got = tp._C.embedding_backward(grad.to("npu"), indices.to("npu"), 6, -1, False, False)
     want = tp._C.embedding_backward(grad, indices, 6, -1, False, False)
     close(got, want, tol, "embedding_backward duplicate indices")
+
+
+# -- P53: the unfold and multilabel-margin gradients --------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("dim,size,step", [(1, 3, 1), (1, 3, 2), (2, 2, 1), (1, 4, 4)])
+def test_unfold_backward(dtype, tol, dim, size, step):
+    input_sizes = [3, 7, 4]
+    count = (input_sizes[dim] - size) // step + 1
+    grad_shape = list(input_sizes)
+    grad_shape[dim] = count
+    grad = rand(*grad_shape, seed=1, dtype=dtype)
+    got = tp._C.unfold_backward(grad.to("npu"), input_sizes, dim, size, step)
+    want = tp._C.unfold_backward(grad, input_sizes, dim, size, step)
+    close(got, want, tol, f"unfold_backward dim={dim} size={size} step={step}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+def test_multilabel_margin_loss_forward(dtype, tol, reduction):
+    scores = rand(4, 6, seed=1, dtype=dtype)
+    target = tp.tensor([[0, 3, -1, -1, -1, -1],
+                        [1, -1, -1, -1, -1, -1],
+                        [5, 2, 4, -1, -1, -1],
+                        [0, 1, 2, 3, 4, 5]], dtype=tp.int64)
+    got_out, got_ist = tp._C.multilabel_margin_loss_forward(
+        scores.to("npu"), target.to("npu"), reduction)
+    want_out, want_ist = tp._C.multilabel_margin_loss_forward(scores, target, reduction)
+    close(got_out, want_out, tol, "multilabel_margin_loss_forward output")
+    close(got_ist, want_ist, tol, "multilabel_margin_loss_forward is_target")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_multilabel_margin_loss_forward_vector(dtype, tol):
+    scores = rand(6, seed=3, dtype=dtype)
+    target = tp.tensor([2, -1, -1, -1, -1, -1], dtype=tp.int32)
+    got = tp._C.multilabel_margin_loss_forward(scores.to("npu"), target.to("npu"), 0)
+    want = tp._C.multilabel_margin_loss_forward(scores, target, 0)
+    close(got[0], want[0], tol, "multilabel_margin_loss_forward vector output")
+    close(got[1], want[1], tol, "multilabel_margin_loss_forward vector is_target")

@@ -738,6 +738,21 @@ def main():
                       bn_w_cpu, bn_sum, bn_sum_xmu, bn_count)
     report("batch_norm_backward_elemt(8,64,128,128)", npu_ms, cpu_ms)
 
+    ub_sizes = [16, 512, 64]
+    ub_grad = tp.randn(16, 510, 64, device="npu")
+    ub_grad_cpu = ub_grad.cpu()
+    npu_ms, _ = bench(tp._C.unfold_backward, ub_grad, ub_sizes, 1, 3, 1)
+    cpu_ms, _ = bench(tp._C.unfold_backward, ub_grad_cpu, ub_sizes, 1, 3, 1)
+    report("unfold_backward(16,510,64)", npu_ms, cpu_ms)
+
+    ml_scores = tp.randn(1024, 20, device="npu")
+    ml_target = tp.tensor([[i % 20] + [-1] * 19 for i in range(1024)],
+                          dtype=tp.int64, device="npu")
+    npu_ms, _ = bench(tp._C.multilabel_margin_loss_forward, ml_scores, ml_target, 1)
+    cpu_ms, _ = bench(tp._C.multilabel_margin_loss_forward, ml_scores.cpu(),
+                      ml_target.cpu(), 1)
+    report("multilabel_margin_loss_forward(1024,20)", npu_ms, cpu_ms)
+
     vm = tp.randn(2048, 2048, device="npu")
     vm_cpu = vm.cpu()
     npu_ms, _ = bench(tp.var_mean, vm)
