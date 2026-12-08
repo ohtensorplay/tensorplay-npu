@@ -534,8 +534,8 @@ std::tuple<Tensor, Tensor> cosine_embedding_loss_backward_kernel(
     const Tensor& grad_output, const Tensor& input1, const Tensor& input2,
     const Tensor& target, double margin, int64_t reduction) {
     auto host = [&]() {
-        return cpu_fallback::Kernel<"tp_cosine_embedding_loss_backward",
-                                    sig::tp_cosine_embedding_loss_backward>::call(
+        return cpu_fallback::Kernel<"cosine_embedding_loss_backward",
+                                    sig::cosine_embedding_loss_backward>::call(
             grad_output, input1, input2, target, margin, reduction);
     };
     if (!loss_pair(input1, input2) || !loss_reduction(reduction) || input1.dim() != 2 ||
@@ -618,8 +618,8 @@ Tensor poisson_nll_loss_backward_kernel(const Tensor& grad_output, const Tensor&
                                         const Tensor& target, bool log_input, bool full,
                                         double eps, int64_t reduction) {
     auto host = [&]() {
-        return cpu_fallback::Kernel<"tp_poisson_nll_loss_backward",
-                                    sig::tp_poisson_nll_loss_backward>::call(
+        return cpu_fallback::Kernel<"poisson_nll_loss_backward",
+                                    sig::poisson_nll_loss_backward>::call(
             grad_output, input, target, log_input, full, eps, reduction);
     };
     (void)full;
@@ -807,18 +807,18 @@ Tensor triplet_margin_loss_kernel(const Tensor& anchor, const Tensor& positive,
     return out.dtype() == result_dtype ? out : cast_on_device(out, result_dtype);
 }
 
-// -- tp_* loss family ---------------------------------------------------------
+// -- composed loss family ----------------------------------------------------
 
 // A device tensor of the native floating type in the operand's own width; the
 // elementwise loss compositions below stay on the device when this holds.
-bool tp_loss_native(const Tensor& t) {
+bool loss_native(const Tensor& t) {
     return t.device().is_privateuse1() && is_native_float(t.dtype()) &&
            t.dim() <= kMaxAclDims && !has_negative_stride(t);
 }
 
 // Fold the elementwise loss through the chosen reduction: none keeps the plane,
 // mean divides by the element count, sum keeps the total.
-Tensor tp_loss_reduce(const Tensor& x, int64_t reduction) {
+Tensor loss_reduce(const Tensor& x, int64_t reduction) {
     if (reduction == 0) return x;
     if (reduction == 1) return x.mean();
     if (reduction == 2) return x.sum();
@@ -826,94 +826,42 @@ Tensor tp_loss_reduce(const Tensor& x, int64_t reduction) {
 }
 
 // The backward slope is scaled by the element count when the forward averaged.
-Tensor tp_scale_grad(const Tensor& g, int64_t reduction, int64_t numel) {
+Tensor scale_grad(const Tensor& g, int64_t reduction, int64_t numel) {
     if (reduction == 1) return g.div(Scalar(static_cast<double>(numel)));
     return g;
 }
 
-// ``max(x, s)``: the lane below the floor answers the floor.
-Tensor tp_clamp_min(const Tensor& x, Scalar s) {
-    return Tensor::where(x.lt(s), s, x);
-}
-
-// ``x * log(y)`` with the zero of ``x`` contributing nothing; a lane that is
-// not a number is zeroed instead of propagating.
-Tensor tp_xlogy(const Tensor& x, const Tensor& y) {
-    return Tensor::where(x.eq(Scalar(0.0)), x.mul(Scalar(0.0)), x.mul(y.log()));
-}
-
-// z = |x - t|; the mean shares the total by the element count.
-Tensor tp_l1_loss_kernel(const Tensor& input, const Tensor& target, int64_t reduction) {
-    auto host = [&] {
-        return cpu_fallback::Kernel<"tp_l1_loss", sig::tp_l1_loss>::call(
-            input, target, reduction);
-    };
-    if (!tp_loss_native(input) || !tp_loss_native(target) ||
-        input.dtype() != target.dtype() || !loss_reduction(reduction)) {
-        return host();
-    }
-    Tensor loss = input.sub(target).abs();
-    if (!loss.device().is_privateuse1()) return host();
-    Tensor out = tp_loss_reduce(loss, reduction);
-    return out.device().is_privateuse1() ? out : host();
-}
-
 // d/dx |x - t| = sign(x - t); the mean shares the total by the element count.
-Tensor tp_l1_loss_backward_kernel(const Tensor& grad_output, const Tensor& input,
-                                  const Tensor& target, int64_t reduction) {
+Tensor l1_loss_backward_kernel(const Tensor& grad_output, const Tensor& input,
+                               const Tensor& target, int64_t reduction) {
     auto host = [&] {
-        return cpu_fallback::Kernel<"tp_l1_loss_backward",
-                                    sig::tp_l1_loss_backward>::call(
+        return cpu_fallback::Kernel<"l1_loss_backward",
+                                    sig::l1_loss_backward>::call(
             grad_output, input, target, reduction);
     };
-    if (!tp_loss_native(grad_output) || !tp_loss_native(input) ||
-        !tp_loss_native(target) || input.dtype() != target.dtype() ||
+    if (!loss_native(grad_output) || !loss_native(input) ||
+        !loss_native(target) || input.dtype() != target.dtype() ||
         !loss_reduction(reduction)) {
         return host();
     }
     Tensor g = input.sub(target).sign().mul(grad_output);
     if (!g.device().is_privateuse1()) return host();
-    Tensor out = tp_scale_grad(g, reduction, input.numel());
-    return out.device().is_privateuse1() ? out : host();
-}
-
-// t log t - t x (or exp(t) (t - x) when the target sits in log space); a zero
-// target contributes nothing.
-Tensor tp_kl_div_kernel(const Tensor& input, const Tensor& target, int64_t reduction,
-                        bool log_target) {
-    auto host = [&] {
-        return cpu_fallback::Kernel<"tp_kl_div", sig::tp_kl_div>::call(
-            input, target, reduction, log_target);
-    };
-    if (!tp_loss_native(input) || !tp_loss_native(target) ||
-        input.dtype() != target.dtype() || !loss_reduction(reduction)) {
-        return host();
-    }
-    Tensor loss;
-    if (!log_target) {
-        Tensor nz = cast_on_device(target.ne(Scalar(0.0)), input.dtype());
-        loss = tp_xlogy(target, target).sub(target.mul(input)).mul(nz);
-    } else {
-        Tensor t = target.exp();
-        loss = t.mul(target.sub(input));
-    }
-    if (!loss.device().is_privateuse1()) return host();
-    Tensor out = tp_loss_reduce(loss, reduction);
+    Tensor out = scale_grad(g, reduction, input.numel());
     return out.device().is_privateuse1() ? out : host();
 }
 
 // d/dinput of the cross entropy is the negated target (probability space) or
 // its negated exponent (log space), carried by the incoming gradient.
-Tensor tp_kl_div_backward_kernel(const Tensor& grad_output, const Tensor& input,
-                                 const Tensor& target, int64_t reduction,
-                                 bool log_target) {
+Tensor kl_div_backward_kernel(const Tensor& grad_output, const Tensor& input,
+                              const Tensor& target, int64_t reduction,
+                              bool log_target) {
     auto host = [&] {
-        return cpu_fallback::Kernel<"tp_kl_div_backward",
-                                    sig::tp_kl_div_backward>::call(
+        return cpu_fallback::Kernel<"kl_div_backward",
+                                    sig::kl_div_backward>::call(
             grad_output, input, target, reduction, log_target);
     };
-    if (!tp_loss_native(grad_output) || !tp_loss_native(input) ||
-        !tp_loss_native(target) || input.dtype() != target.dtype() ||
+    if (!loss_native(grad_output) || !loss_native(input) ||
+        !loss_native(target) || input.dtype() != target.dtype() ||
         !loss_reduction(reduction)) {
         return host();
     }
@@ -925,42 +873,22 @@ Tensor tp_kl_div_backward_kernel(const Tensor& grad_output, const Tensor& input,
         g = target.exp().neg().mul(grad_output);
     }
     if (!g.device().is_privateuse1()) return host();
-    Tensor out = tp_scale_grad(g, reduction, input.numel());
-    return out.device().is_privateuse1() ? out : host();
-}
-
-// max(0, margin - (x1 - x2) t); the mean shares the total by the count.
-Tensor tp_margin_ranking_loss_kernel(const Tensor& input1, const Tensor& input2,
-                                     const Tensor& target, double margin,
-                                     int64_t reduction) {
-    auto host = [&] {
-        return cpu_fallback::Kernel<"tp_margin_ranking_loss",
-                                    sig::tp_margin_ranking_loss>::call(
-            input1, input2, target, margin, reduction);
-    };
-    if (!tp_loss_native(input1) || !tp_loss_native(input2) ||
-        !tp_loss_native(target) || !loss_reduction(reduction)) {
-        return host();
-    }
-    Tensor loss = tp_clamp_min(
-        input2.sub(input1).mul(target).add(Scalar(margin)), Scalar(0.0));
-    if (!loss.device().is_privateuse1()) return host();
-    Tensor out = tp_loss_reduce(loss, reduction);
+    Tensor out = scale_grad(g, reduction, input.numel());
     return out.device().is_privateuse1() ? out : host();
 }
 
 // The active mask is whether the margin expression stays positive; the first
 // operand receives the negated active target and the second its negation.
-std::tuple<Tensor, Tensor> tp_margin_ranking_loss_backward_kernel(
+std::tuple<Tensor, Tensor> margin_ranking_loss_backward_kernel(
         const Tensor& grad_output, const Tensor& input1, const Tensor& input2,
         const Tensor& target, double margin, int64_t reduction) {
     auto host = [&] {
-        return cpu_fallback::Kernel<"tp_margin_ranking_loss_backward",
-                                    sig::tp_margin_ranking_loss_backward>::call(
+        return cpu_fallback::Kernel<"margin_ranking_loss_backward",
+                                    sig::margin_ranking_loss_backward>::call(
             grad_output, input1, input2, target, margin, reduction);
     };
-    if (!tp_loss_native(grad_output) || !tp_loss_native(input1) ||
-        !tp_loss_native(input2) || !tp_loss_native(target) ||
+    if (!loss_native(grad_output) || !loss_native(input1) ||
+        !loss_native(input2) || !loss_native(target) ||
         !loss_reduction(reduction)) {
         return host();
     }
@@ -969,48 +897,24 @@ std::tuple<Tensor, Tensor> tp_margin_ranking_loss_backward_kernel(
         input1.dtype());
     Tensor g = active.neg().mul(target).mul(grad_output);
     if (!g.device().is_privateuse1()) return host();
-    g = tp_scale_grad(g, reduction, input1.numel());
+    g = scale_grad(g, reduction, input1.numel());
     if (!g.device().is_privateuse1()) return host();
     return std::make_tuple(g, g.neg());
 }
 
-// x when the target lane is 1, max(0, margin - x) when it is -1, and their sum
-// for any other lane.
-Tensor tp_hinge_embedding_loss_kernel(const Tensor& input, const Tensor& target,
-                                      double margin, int64_t reduction) {
-    auto host = [&] {
-        return cpu_fallback::Kernel<"tp_hinge_embedding_loss",
-                                    sig::tp_hinge_embedding_loss>::call(
-            input, target, margin, reduction);
-    };
-    if (!tp_loss_native(input) || !tp_loss_native(target) ||
-        !loss_reduction(reduction)) {
-        return host();
-    }
-    Tensor zeros = input.mul(Scalar(0.0));
-    Tensor margin_part = Tensor::where(
-        target.ne(Scalar(1.0)),
-        tp_clamp_min(input.neg().add(Scalar(margin)), Scalar(0.0)), zeros);
-    Tensor self_part = Tensor::where(target.ne(Scalar(-1.0)), input, zeros);
-    Tensor loss = margin_part.add(self_part);
-    if (!loss.device().is_privateuse1()) return host();
-    Tensor out = tp_loss_reduce(loss, reduction);
-    return out.device().is_privateuse1() ? out : host();
-}
-
 // The slope is 1 on a positive lane, -active on a negative lane, and
 // (1 - active) elsewhere; the mean shares the total by the count.
-Tensor tp_hinge_embedding_loss_backward_kernel(const Tensor& grad_output,
-                                               const Tensor& input,
-                                               const Tensor& target,
-                                               double margin, int64_t reduction) {
+Tensor hinge_embedding_loss_backward_kernel(const Tensor& grad_output,
+                                            const Tensor& input,
+                                            const Tensor& target,
+                                            double margin, int64_t reduction) {
     auto host = [&] {
-        return cpu_fallback::Kernel<"tp_hinge_embedding_loss_backward",
-                                    sig::tp_hinge_embedding_loss_backward>::call(
+        return cpu_fallback::Kernel<"hinge_embedding_loss_backward",
+                                    sig::hinge_embedding_loss_backward>::call(
             grad_output, input, target, margin, reduction);
     };
-    if (!tp_loss_native(grad_output) || !tp_loss_native(input) ||
-        !tp_loss_native(target) || !loss_reduction(reduction)) {
+    if (!loss_native(grad_output) || !loss_native(input) ||
+        !loss_native(target) || !loss_reduction(reduction)) {
         return host();
     }
     Tensor ones = Tensor::ones_like(input);
@@ -1021,42 +925,23 @@ Tensor tp_hinge_embedding_loss_backward_kernel(const Tensor& grad_output,
         Tensor::where(target.eq(Scalar(-1.0)), active.neg(), ones.sub(active)));
     g = g.mul(grad_output);
     if (!g.device().is_privateuse1()) return host();
-    Tensor out = tp_scale_grad(g, reduction, input.numel());
-    return out.device().is_privateuse1() ? out : host();
-}
-
-// log(1 + exp(-t x)); the mean shares the total by the element count.
-Tensor tp_soft_margin_loss_kernel(const Tensor& input, const Tensor& target,
-                                  int64_t reduction) {
-    auto host = [&] {
-        return cpu_fallback::Kernel<"tp_soft_margin_loss",
-                                    sig::tp_soft_margin_loss>::call(
-            input, target, reduction);
-    };
-    if (!tp_loss_native(input) || !tp_loss_native(target) ||
-        input.dtype() != target.dtype() || !loss_reduction(reduction)) {
-        return host();
-    }
-    Tensor loss = input.mul(target).mul(Scalar(-1.0)).exp()
-                       .add(Scalar(1.0)).log();
-    if (!loss.device().is_privateuse1()) return host();
-    Tensor out = tp_loss_reduce(loss, reduction);
+    Tensor out = scale_grad(g, reduction, input.numel());
     return out.device().is_privateuse1() ? out : host();
 }
 
 // d/dx log(1 + exp(-t x)) = -t sigmoid(-t x), carried by the incoming
 // gradient and shared by the element count when the forward averaged.
-Tensor tp_soft_margin_loss_backward_kernel(const Tensor& grad_output,
-                                           const Tensor& input,
-                                           const Tensor& target,
-                                           int64_t reduction) {
+Tensor soft_margin_loss_backward_kernel(const Tensor& grad_output,
+                                        const Tensor& input,
+                                        const Tensor& target,
+                                        int64_t reduction) {
     auto host = [&] {
-        return cpu_fallback::Kernel<"tp_soft_margin_loss_backward",
-                                    sig::tp_soft_margin_loss_backward>::call(
+        return cpu_fallback::Kernel<"soft_margin_loss_backward",
+                                    sig::soft_margin_loss_backward>::call(
             grad_output, input, target, reduction);
     };
-    if (!tp_loss_native(grad_output) || !tp_loss_native(input) ||
-        !tp_loss_native(target) || input.dtype() != target.dtype() ||
+    if (!loss_native(grad_output) || !loss_native(input) ||
+        !loss_native(target) || input.dtype() != target.dtype() ||
         !loss_reduction(reduction)) {
         return host();
     }
@@ -1064,7 +949,7 @@ Tensor tp_soft_margin_loss_backward_kernel(const Tensor& grad_output,
                    .mul(input.mul(target).mul(Scalar(-1.0)).sigmoid())
                    .mul(grad_output);
     if (!g.device().is_privateuse1()) return host();
-    Tensor out = tp_scale_grad(g, reduction, input.numel());
+    Tensor out = scale_grad(g, reduction, input.numel());
     return out.device().is_privateuse1() ? out : host();
 }
 
@@ -1072,45 +957,35 @@ Tensor tp_soft_margin_loss_backward_kernel(const Tensor& grad_output,
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
     m.impl("smooth_l1_loss", static_cast<sig::smooth_l1_loss*>(&smooth_l1_loss_kernel));
-    m.impl("tp_l1_loss", static_cast<sig::tp_l1_loss*>(&tp_l1_loss_kernel));
-    m.impl("tp_l1_loss_backward",
-           static_cast<sig::tp_l1_loss_backward*>(&tp_l1_loss_backward_kernel));
-    m.impl("tp_kl_div", static_cast<sig::tp_kl_div*>(&tp_kl_div_kernel));
-    m.impl("tp_kl_div_backward",
-           static_cast<sig::tp_kl_div_backward*>(&tp_kl_div_backward_kernel));
-    m.impl("tp_margin_ranking_loss",
-           static_cast<sig::tp_margin_ranking_loss*>(&tp_margin_ranking_loss_kernel));
-    m.impl("tp_margin_ranking_loss_backward",
-           static_cast<sig::tp_margin_ranking_loss_backward*>(
-               &tp_margin_ranking_loss_backward_kernel));
-    m.impl("tp_hinge_embedding_loss",
-           static_cast<sig::tp_hinge_embedding_loss*>(&tp_hinge_embedding_loss_kernel));
-    m.impl("tp_hinge_embedding_loss_backward",
-           static_cast<sig::tp_hinge_embedding_loss_backward*>(
-               &tp_hinge_embedding_loss_backward_kernel));
-    m.impl("tp_soft_margin_loss",
-           static_cast<sig::tp_soft_margin_loss*>(&tp_soft_margin_loss_kernel));
-    m.impl("tp_soft_margin_loss_backward",
-           static_cast<sig::tp_soft_margin_loss_backward*>(
-               &tp_soft_margin_loss_backward_kernel));
     m.impl("l1_loss", static_cast<sig::l1_loss*>(&l1_loss_kernel));
+    m.impl("l1_loss_backward",
+           static_cast<sig::l1_loss_backward*>(&l1_loss_backward_kernel));
+    m.impl("kl_div", static_cast<sig::kl_div*>(&kl_div_kernel));
+    m.impl("kl_div_backward",
+           static_cast<sig::kl_div_backward*>(&kl_div_backward_kernel));
+    m.impl("margin_ranking_loss", static_cast<sig::margin_ranking_loss*>(&margin_ranking_loss_kernel));
+    m.impl("margin_ranking_loss_backward",
+           static_cast<sig::margin_ranking_loss_backward*>(
+               &margin_ranking_loss_backward_kernel));
+    m.impl("hinge_embedding_loss", static_cast<sig::hinge_embedding_loss*>(&hinge_embedding_loss_kernel));
+    m.impl("hinge_embedding_loss_backward",
+           static_cast<sig::hinge_embedding_loss_backward*>(
+               &hinge_embedding_loss_backward_kernel));
+    m.impl("soft_margin_loss", static_cast<sig::soft_margin_loss*>(&soft_margin_loss_kernel));
+    m.impl("soft_margin_loss_backward",
+           static_cast<sig::soft_margin_loss_backward*>(
+               &soft_margin_loss_backward_kernel));
     m.impl("huber_loss", static_cast<sig::huber_loss*>(&huber_loss_kernel));
     m.impl("huber_loss_backward", static_cast<sig::huber_loss_backward*>(&huber_loss_backward_kernel));
-    m.impl("margin_ranking_loss", static_cast<sig::margin_ranking_loss*>(&margin_ranking_loss_kernel));
     m.impl("cosine_embedding_loss",
            static_cast<sig::cosine_embedding_loss*>(&cosine_embedding_loss_kernel));
-    m.impl("tp_cosine_embedding_loss",
-           static_cast<sig::tp_cosine_embedding_loss*>(&cosine_embedding_loss_kernel));
-    m.impl("tp_cosine_embedding_loss_backward",
-           static_cast<sig::tp_cosine_embedding_loss_backward*>(
+    m.impl("cosine_embedding_loss_backward",
+           static_cast<sig::cosine_embedding_loss_backward*>(
                &cosine_embedding_loss_backward_kernel));
-    m.impl("hinge_embedding_loss", static_cast<sig::hinge_embedding_loss*>(&hinge_embedding_loss_kernel));
     m.impl("poisson_nll_loss",
            static_cast<sig::poisson_nll_loss*>(&poisson_nll_loss_kernel));
-    m.impl("tp_poisson_nll_loss",
-           static_cast<sig::tp_poisson_nll_loss*>(&poisson_nll_loss_kernel));
-    m.impl("tp_poisson_nll_loss_backward",
-           static_cast<sig::tp_poisson_nll_loss_backward*>(&poisson_nll_loss_backward_kernel));
+    m.impl("poisson_nll_loss_backward",
+           static_cast<sig::poisson_nll_loss_backward*>(&poisson_nll_loss_backward_kernel));
     m.impl("multilabel_soft_margin_loss",
            static_cast<sig::multilabel_soft_margin_loss*>(&multilabel_soft_margin_loss_kernel));
     m.impl("multilabel_soft_margin_loss_backward",
@@ -1121,8 +996,6 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
                &multilabel_soft_margin_loss_target_backward_kernel));
     m.impl("triplet_margin_loss",
            static_cast<sig::triplet_margin_loss*>(&triplet_margin_loss_kernel));
-    m.impl("soft_margin_loss", static_cast<sig::soft_margin_loss*>(&soft_margin_loss_kernel));
-    m.impl("kl_div", static_cast<sig::kl_div*>(&kl_div_kernel));
     m.impl("binary_cross_entropy",
            static_cast<sig::binary_cross_entropy*>(&binary_cross_entropy_kernel));
     m.impl("binary_cross_entropy_backward",
