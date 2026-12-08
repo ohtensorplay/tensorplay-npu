@@ -925,6 +925,18 @@ def main():
     cpu_ms, _ = bench(tp.kron, kn_a_cpu, kn_b_cpu)
     report("kron(4,8,8)", npu_ms, cpu_ms)
 
+    df = tp.randn(64, 1024, device="npu")
+    df_cpu = df.cpu()
+    npu_ms, _ = bench(tp.diff, df, 1, 1)
+    cpu_ms, _ = bench(tp.diff, df_cpu, 1, 1)
+    report("diff(64,1024) n=1 dim=1", npu_ms, cpu_ms)
+
+    r90 = tp.randn(16, 512, 512, device="npu")
+    r90_cpu = r90.cpu()
+    npu_ms, _ = bench(tp.rot90, r90, 1, [1, 2])
+    cpu_ms, _ = bench(tp.rot90, r90_cpu, 1, [1, 2])
+    report("rot90(16,512,512) k=1", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

@@ -3975,3 +3975,35 @@ def test_kron(dtype, tol):
         want = tp.kron(a, b)
         got = tp.kron(a.to("npu"), b.to("npu"))
         close(got, want, tol, f"kron {lhs}x{rhs}")
+
+
+# -- P66: differences along an axis and quarter turns ------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_diff(dtype, tol):
+    x = rand(4, 5, 6, seed=26, dtype=dtype)
+    for dim in (0, 1, 2, -1):
+        for n in (1, 2, 4):
+            want = tp.diff(x, n, dim)
+            got = tp.diff(x.to("npu"), n, dim)
+            close(got, want, tol, f"diff n={n} dim={dim}")
+
+
+def test_diff_zero_and_extra_samples():
+    x = rand(3, 4, seed=27)
+    close(tp.diff(x.to("npu"), 0, 0), tp.diff(x, 0, 0), 1e-4, "diff n=0")
+    prepend = rand(1, 4, seed=28)
+    append = rand(2, 4, seed=29)
+    want = tp.diff(x, 2, 0, prepend, append)
+    got = tp.diff(x.to("npu"), 2, 0, prepend.to("npu"), append.to("npu"))
+    close(got, want, 1e-4, "diff with prepend and append")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_rot90(dtype, tol):
+    x = rand(3, 4, 5, seed=30, dtype=dtype)
+    for k in (0, 1, 2, 3, -1):
+        for dims in ([0, 1], [1, 2], [2, 0]):
+            want = tp.rot90(x, k, dims)
+            got = tp.rot90(x.to("npu"), k, dims)
+            close(got, want, tol, f"rot90 k={k} dims={dims}")
