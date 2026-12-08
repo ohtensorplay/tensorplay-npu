@@ -858,6 +858,18 @@ def main():
     cpu_ms, _ = bench(tp.xlogy, xl_a_cpu, xl_b_cpu)
     report("xlogy(1024x1024)", npu_ms, cpu_ms)
 
+    am_x = tp.randn(8, 32, 56, 56, device="npu")
+    am_x_cpu = am_x.cpu()
+    _, am_idx = tp.adaptive_max_pool2d_with_indices(am_x, [14, 14])
+    _, am_idx_cpu = tp.adaptive_max_pool2d_with_indices(am_x_cpu, [14, 14])
+    am_dy = tp.randn(8, 32, 14, 14, device="npu")
+    am_dy_cpu = am_dy.cpu()
+    npu_ms, _ = bench(tp.adaptive_max_pool2d_with_indices_backward, am_dy, am_x,
+                      [14, 14], am_idx)
+    cpu_ms, _ = bench(tp.adaptive_max_pool2d_with_indices_backward, am_dy_cpu, am_x_cpu,
+                      [14, 14], am_idx_cpu)
+    report("adaptive_max_pool2d_with_indices_backward(8,32,56,56)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

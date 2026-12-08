@@ -3713,3 +3713,16 @@ def test_xlogy_broadcast_and_zero():
     b = tp.tensor([[90.0, 2.0, 0.5, 1.0]])
     close(tp.xlogy(a.to("npu"), b.to("npu")), tp.xlogy(a, b), 1e-5,
           "xlogy broadcast with a zero multiplier")
+
+
+# -- P59: the adaptive maximum pool gradient from reported positions --------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_adaptive_max_pool2d_with_indices_backward(dtype, tol):
+    x = rand(2, 3, 17, 19, seed=1, dtype=dtype)
+    _, indices = tp.adaptive_max_pool2d_with_indices(x, [7, 9])
+    dy = rand(2, 3, 7, 9, seed=2, dtype=dtype)
+    want = tp.adaptive_max_pool2d_with_indices_backward(dy, x, [7, 9], indices)
+    got = tp.adaptive_max_pool2d_with_indices_backward(
+        dy.to("npu"), x.to("npu"), [7, 9], indices.to("npu"))
+    close(got, want, tol, "adaptive_max_pool2d_with_indices_backward")
