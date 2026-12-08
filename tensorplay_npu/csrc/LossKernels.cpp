@@ -494,6 +494,84 @@ Tensor hinge_embedding_loss_kernel(const Tensor& input, const Tensor& target, do
     return out.device().is_privateuse1() ? out : host();
 }
 
+// -- cosine embedding loss ----------------------------------------------------
+
+// One minus the cosine between paired rows, or the margin-relative cosine when
+// the pair is labelled dissimilar; any other label contributes nothing.
+Tensor cosine_embedding_loss_kernel(const Tensor& input1, const Tensor& input2,
+                                    const Tensor& target, double margin, int64_t reduction) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"cosine_embedding_loss", sig::cosine_embedding_loss>::call(
+            input1, input2, target, margin, reduction);
+    };
+    if (!loss_pair(input1, input2) || !loss_reduction(reduction) || input1.dim() != 2 ||
+        input1.sizes().vec() != input2.sizes().vec() || !target.device().is_privateuse1() ||
+        target.numel() != input1.size(0) || input1.numel() == 0 ||
+        has_negative_stride(target)) {
+        return host();
+    }
+    const int64_t rows = input1.size(0);
+    const Tensor t = target.dim() == 1 ? target : target.reshape({rows});
+    const std::vector<int64_t> axes{1};
+    const Tensor n1 = input1.mul(input1).sum(axes, false);
+    const Tensor n2 = input2.mul(input2).sum(axes, false);
+    const Tensor d = n1.mul(n2).sqrt();
+    const Tensor cos = input1.mul(input2).sum(axes, false).div(d);
+    if (!cos.device().is_privateuse1()) return host();
+    const Tensor same = cos.neg().add(Scalar(1.0));
+    const Tensor apart = cos.sub(Scalar(margin)).clamp_min(Scalar(0.0));
+    const Tensor loss = Tensor::where(
+        t.eq(Scalar(1.0)), same,
+        Tensor::where(t.eq(Scalar(-1.0)), apart, cos.mul(Scalar(0.0))));
+    if (!loss.device().is_privateuse1()) return host();
+    const Tensor out = reduce_plane(loss, reduction);
+    return out.device().is_privateuse1() ? out : host();
+}
+
+// The slope of the row loss with respect to the cosine scales both input rows;
+// the mean reduction folds its 1/rows into the same factor.
+std::tuple<Tensor, Tensor> cosine_embedding_loss_backward_kernel(
+    const Tensor& grad_output, const Tensor& input1, const Tensor& input2,
+    const Tensor& target, double margin, int64_t reduction) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"tp_cosine_embedding_loss_backward",
+                                    sig::tp_cosine_embedding_loss_backward>::call(
+            grad_output, input1, input2, target, margin, reduction);
+    };
+    if (!loss_pair(input1, input2) || !loss_reduction(reduction) || input1.dim() != 2 ||
+        input1.sizes().vec() != input2.sizes().vec() || !target.device().is_privateuse1() ||
+        target.numel() != input1.size(0) || input1.numel() == 0 ||
+        !grad_output.device().is_privateuse1() || grad_output.dtype() != input1.dtype() ||
+        (grad_output.numel() != 1 && grad_output.numel() != input1.size(0)) ||
+        has_negative_stride(target) || has_negative_stride(grad_output)) {
+        return host();
+    }
+    const int64_t rows = input1.size(0);
+    const DType dtype = input1.dtype();
+    const Tensor t = target.dim() == 1 ? target : target.reshape({rows});
+    const std::vector<int64_t> axes{1};
+    const Tensor n1 = input1.mul(input1).sum(axes, false);
+    const Tensor n2 = input2.mul(input2).sum(axes, false);
+    const Tensor d = n1.mul(n2).sqrt().clamp_min(Scalar(1e-12));
+    const Tensor cos = input1.mul(input2).sum(axes, false).div(d);
+    const Tensor ones = Tensor::ones({rows}, dtype, input1.device());
+    const Tensor dl = Tensor::where(
+        t.eq(Scalar(1.0)), ones.neg(),
+        Tensor::where(t.eq(Scalar(-1.0)),
+                      cast_on_device(cos.sub(Scalar(margin)).gt(Scalar(0.0)), dtype),
+                      ones.mul(Scalar(0.0))));
+    if (!dl.device().is_privateuse1()) return host();
+    const double scale = reduction == 1 ? 1.0 / static_cast<double>(rows) : 1.0;
+    const Tensor w = dl.mul(grad_output).mul(Scalar(scale)).unsqueeze(1);
+    const Tensor c = cos.unsqueeze(1);
+    const Tensor g1 =
+        input2.div(d.unsqueeze(1)).sub(c.mul(input1.div(n1.unsqueeze(1)))).mul(w);
+    const Tensor g2 =
+        input1.div(d.unsqueeze(1)).sub(c.mul(input2.div(n2.unsqueeze(1)))).mul(w);
+    if (!g1.device().is_privateuse1() || !g2.device().is_privateuse1()) return host();
+    return std::make_tuple(g1, g2);
+}
+
 // -- Poisson and multilabel losses -------------------------------------------
 
 // A floating type that is accumulated in a wider lane: half-wide operands and
@@ -737,6 +815,13 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
     m.impl("huber_loss", static_cast<sig::huber_loss*>(&huber_loss_kernel));
     m.impl("huber_loss_backward", static_cast<sig::huber_loss_backward*>(&huber_loss_backward_kernel));
     m.impl("margin_ranking_loss", static_cast<sig::margin_ranking_loss*>(&margin_ranking_loss_kernel));
+    m.impl("cosine_embedding_loss",
+           static_cast<sig::cosine_embedding_loss*>(&cosine_embedding_loss_kernel));
+    m.impl("tp_cosine_embedding_loss",
+           static_cast<sig::tp_cosine_embedding_loss*>(&cosine_embedding_loss_kernel));
+    m.impl("tp_cosine_embedding_loss_backward",
+           static_cast<sig::tp_cosine_embedding_loss_backward*>(
+               &cosine_embedding_loss_backward_kernel));
     m.impl("hinge_embedding_loss", static_cast<sig::hinge_embedding_loss*>(&hinge_embedding_loss_kernel));
     m.impl("poisson_nll_loss",
            static_cast<sig::poisson_nll_loss*>(&poisson_nll_loss_kernel));
