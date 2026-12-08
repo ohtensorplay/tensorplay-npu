@@ -841,6 +841,127 @@ Tensor copy_of(const Tensor& t) {
     return out;
 }
 
+// -- scatter into a slice ---------------------------------------------------
+
+// The source must match the destination slice element for element; a smaller
+// or larger source is refused rather than broadcast.
+void check_scatter_source(const Tensor& target, const Tensor& src) {
+    if (target.sizes().vec() != src.sizes().vec()) {
+        TP_THROW(RuntimeError, "expected src to have a size equal to the target slice");
+    }
+}
+
+// A fresh dense copy of the operand with one index along an axis replaced by
+// the source.
+Tensor select_scatter_kernel(const Tensor& self, const Tensor& src, int64_t dim,
+                             int64_t index) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"select_scatter", sig::select_scatter>::call(self, src, dim,
+                                                                                  index);
+    };
+    if (!on_device(self) || !on_device(src) || self.dim() == 0) return host();
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim() || index < -self.size(axis) ||
+        index >= self.size(axis)) {
+        return host();
+    }
+    Tensor out = copy_of(self);
+    Tensor target = out.select(axis, index);
+    check_scatter_source(target, src);
+    target.copy_(src);
+    return out;
+}
+
+// The same replacement over the span an axis slice selects, honouring a
+// positive step.  Out-of-range ends clamp to the axis, as the host does.
+Tensor slice_scatter_kernel(const Tensor& self, const Tensor& src, int64_t dim,
+                            std::optional<int64_t> start, std::optional<int64_t> end,
+                            int64_t step) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"slice_scatter", sig::slice_scatter>::call(
+            self, src, dim, start, end, step);
+    };
+    if (!on_device(self) || !on_device(src) || self.dim() == 0 || step <= 0) return host();
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) return host();
+    const int64_t length = self.size(axis);
+    int64_t begin = start.value_or(0);
+    int64_t finish = end.value_or(length);
+    if (begin < 0) begin += length;
+    if (finish < 0) finish += length;
+    begin = std::max<int64_t>(0, std::min<int64_t>(begin, length));
+    finish = std::max<int64_t>(0, std::min<int64_t>(finish, length));
+    if (finish < begin) finish = begin;
+    Tensor out = copy_of(self);
+    Tensor target = out.slice(axis, begin, finish, step);
+    check_scatter_source(target, src);
+    target.copy_(src);
+    return out;
+}
+
+// The same replacement over one diagonal of a fresh copy.
+Tensor diagonal_scatter_kernel(const Tensor& self, const Tensor& src, int64_t offset,
+                               int64_t dim1, int64_t dim2) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"diagonal_scatter", sig::diagonal_scatter>::call(
+            self, src, offset, dim1, dim2);
+    };
+    if (!on_device(self) || !on_device(src) || self.dim() < 2) return host();
+    const int64_t d1 = dim1 < 0 ? dim1 + self.dim() : dim1;
+    const int64_t d2 = dim2 < 0 ? dim2 + self.dim() : dim2;
+    if (d1 < 0 || d2 < 0 || d1 >= self.dim() || d2 >= self.dim() || d1 == d2) return host();
+    Tensor out = copy_of(self);
+    Tensor target = out.diagonal(offset, d1, d2);
+    check_scatter_source(target, src);
+    target.copy_(src);
+    return out;
+}
+
+// -- block_diag -------------------------------------------------------------
+
+// Rectangular blocks laid along the diagonal of a zero matrix, each block
+// written into its own window.  A vector is a single row and a scalar is a
+// one-cell block; the result type is the promotion of every block.
+Tensor block_diag_kernel(const std::vector<Tensor>& tensors) {
+    if (tensors.empty()) {
+        // An empty call answers a (1, 0) placeholder of the default floating
+        // type on the host, which is what the reference behavior returns.
+        return Tensor::empty(std::vector<int64_t>{1, 0},
+                             std::optional<DType>(DType::Float32), std::nullopt, false);
+    }
+    const Device& device = tensors[0].device();
+    DType out_dtype = tensors[0].dtype();
+    int64_t rows = 0, cols = 0;
+    std::vector<Tensor> blocks;
+    blocks.reserve(tensors.size());
+    for (size_t idx = 0; idx < tensors.size(); ++idx) {
+        const Tensor& t = tensors[idx];
+        if (!on_device(t) || !(t.device() == device) || t.dim() > 2) {
+            return cpu_fallback::Kernel<"block_diag", sig::block_diag>::call(tensors);
+        }
+        out_dtype = promoteTypes(out_dtype, t.dtype());
+        Tensor b = t;
+        if (t.dim() == 0) b = t.reshape({1, 1});
+        if (t.dim() == 1) b = t.unsqueeze(0);
+        rows += b.size(0);
+        cols += b.size(1);
+        blocks.push_back(b);
+    }
+    if (!is_native_float(out_dtype)) {
+        return cpu_fallback::Kernel<"block_diag", sig::block_diag>::call(tensors);
+    }
+    Tensor out = Tensor::zeros({rows, cols}, out_dtype, device, false);
+    int64_t off0 = 0, off1 = 0;
+    for (const Tensor& b : blocks) {
+        Tensor window = out.slice(0, off0, off0 + b.size(0))
+                            .slice(1, off1, off1 + b.size(1));
+        if (window.numel() != 0) window.copy_(b);
+        off0 += b.size(0);
+        off1 += b.size(1);
+    }
+    return out;
+}
+
 // -- flip -------------------------------------------------------------------
 
 // Reversing an axis has no arithmetic; an empty axis set answers a copy of the
@@ -1189,6 +1310,10 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("broadcast_to", static_cast<sig::broadcast_to*>(&broadcast_to_kernel));
     m.impl("broadcast_tensors",
            static_cast<sig::broadcast_tensors*>(&broadcast_tensors_kernel));
+    m.impl("select_scatter", static_cast<sig::select_scatter*>(&select_scatter_kernel));
+    m.impl("slice_scatter", static_cast<sig::slice_scatter*>(&slice_scatter_kernel));
+    m.impl("diagonal_scatter", static_cast<sig::diagonal_scatter*>(&diagonal_scatter_kernel));
+    m.impl("block_diag", static_cast<sig::block_diag*>(&block_diag_kernel));
     m.impl("vander", static_cast<sig::vander*>(&vander_kernel));
     m.impl("linalg_vander", static_cast<sig::linalg_vander*>(&linalg_vander_kernel));
     m.impl("diagonal", static_cast<sig::diagonal*>(&diagonal_kernel));
