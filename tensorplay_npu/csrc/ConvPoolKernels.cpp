@@ -45,8 +45,8 @@ Tensor conv2d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
     const int64_t H_in = input.sizes()[2];
     const int64_t W_in = input.sizes()[3];
     const int64_t C_out = weight.sizes()[0];
-    const int64_t kW = weight.sizes()[2];
-    const int64_t kH = weight.sizes()[3];
+    const int64_t kH = weight.sizes()[2];
+    const int64_t kW = weight.sizes()[3];
     const int64_t sH = stride.empty() ? 1 : stride[0];
     const int64_t sW = stride.size() > 1 ? stride[1] : sH;
     const int64_t pH = padding.empty() ? 0 : padding[0];
@@ -155,9 +155,9 @@ Tensor conv3d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
     const int64_t H_in = input.sizes()[3];
     const int64_t W_in = input.sizes()[4];
     const int64_t C_out = weight.sizes()[0];
-    const int64_t kW = weight.sizes()[4];
-    const int64_t kH = weight.sizes()[3];
     const int64_t kD = weight.sizes()[2];
+    const int64_t kH = weight.sizes()[3];
+    const int64_t kW = weight.sizes()[4];
     const int64_t sD = stride.empty() ? 1 : stride[0];
     const int64_t sH = stride.size() > 1 ? stride[1] : sD;
     const int64_t sW = stride.size() > 2 ? stride[2] : sH;
@@ -225,6 +225,104 @@ Tensor conv1d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
     const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCL);
     convolution_api().run(index, ir, wr, br, strr, padr, dilr, false, outpr, groups, outr, 0);
     return out;
+}
+
+// -- convolution backward ----------------------------------------------------
+
+const OpApi& convolution_backward_api() {
+    static const OpApi api("aclnnConvolutionBackward");
+    return api;
+}
+
+// The three gradients of a convolution share one backward launch: the mask
+// names which of them the caller wants, and the rest are scratch.
+bool conv_backward_operands(const Tensor& grad_output, const Tensor& input,
+                            const Tensor& weight, int64_t groups) {
+    return grad_output.device().is_privateuse1() && input.device().is_privateuse1() &&
+           weight.device().is_privateuse1() && is_native_float(input.dtype()) &&
+           grad_output.dtype() == input.dtype() && weight.dtype() == input.dtype() &&
+           input.dim() >= 3 && input.dim() <= 5 && grad_output.dim() == input.dim() &&
+           weight.dim() == input.dim() && groups > 0 && !has_negative_stride(grad_output) &&
+           !has_negative_stride(input) && !has_negative_stride(weight) &&
+           convolution_backward_api().valid();
+}
+
+// ``bias_sizes`` is the forward bias shape; an empty list stands for the
+// channel count of the output, which the bias gradient always has.
+std::tuple<Tensor, Tensor, Tensor> conv_backward_launch(
+    const Tensor& grad_output, const Tensor& input, const Tensor& weight,
+    const std::vector<int64_t>& bias_sizes, const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding, const std::vector<int64_t>& dilation, bool transposed,
+    const std::vector<int64_t>& output_padding, int64_t groups, const std::vector<bool>& mask) {
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    Tensor grad_input = empty_on(input.sizes().vec(), dtype, index);
+    Tensor grad_weight = empty_on(weight.sizes().vec(), dtype, index);
+    const std::vector<int64_t> bias_shape =
+        bias_sizes.empty() ? std::vector<int64_t>{grad_output.sizes()[1]} : bias_sizes;
+    Tensor grad_bias = empty_on(bias_shape, dtype, index);
+    AclArgs args;
+    const AclTensorRef gr = args.tensor(grad_output);
+    const AclTensorRef ir = args.tensor(input);
+    const AclTensorRef wr = args.tensor(weight);
+    const AclIntArrayRef bsr = args.ints(bias_shape);
+    const AclIntArrayRef strr = args.ints(stride.empty() ? std::vector<int64_t>(input.dim() - 2, 1) : stride);
+    const AclIntArrayRef padr = args.ints(padding.empty() ? std::vector<int64_t>(input.dim() - 2, 0) : padding);
+    const AclIntArrayRef dilr = args.ints(dilation.empty() ? std::vector<int64_t>(input.dim() - 2, 1) : dilation);
+    const AclIntArrayRef opr = args.ints(output_padding.empty()
+                                             ? std::vector<int64_t>(input.dim() - 2, 0)
+                                             : output_padding);
+    const AclBoolArrayRef maskr = args.bools(mask);
+    const AclTensorRef dxr = args.tensor(grad_input);
+    const AclTensorRef dwr = args.tensor(grad_weight);
+    const AclTensorRef dbr = args.tensor(grad_bias);
+    convolution_backward_api().run(index, gr, ir, wr, bsr, strr, padr, dilr, transposed, opr,
+                                   static_cast<int>(groups), maskr, 0, dxr, dwr, dbr);
+    return {mask.size() > 0 && mask[0] ? grad_input : Tensor(),
+            mask.size() > 1 && mask[1] ? grad_weight : Tensor(),
+            mask.size() > 2 && mask[2] ? grad_bias : Tensor()};
+}
+
+#define TP_NPU_CONV_GRAD(NAME, WANT)                                              \
+    Tensor NAME##_kernel(const Tensor& grad_output, const Tensor& input,           \
+                         const Tensor& weight, const std::vector<int64_t>& stride, \
+                         const std::vector<int64_t>& padding,                      \
+                         const std::vector<int64_t>& dilation, int64_t groups) {    \
+        if (!conv_backward_operands(grad_output, input, weight, groups)) {         \
+            return cpu_fallback::Kernel<#NAME, sig::NAME>::call(                   \
+                grad_output, input, weight, stride, padding, dilation, groups);     \
+        }                                                                          \
+        return std::get<WANT>(conv_backward_launch(                                 \
+            grad_output, input, weight, {}, stride, padding, dilation, false, {},   \
+            groups, {WANT == 0, WANT == 1, WANT == 2}));                           \
+    }
+
+TP_NPU_CONV_GRAD(conv1d_grad_input, 0)
+TP_NPU_CONV_GRAD(conv1d_grad_weight, 1)
+TP_NPU_CONV_GRAD(conv1d_grad_bias, 2)
+TP_NPU_CONV_GRAD(conv2d_grad_input, 0)
+TP_NPU_CONV_GRAD(conv2d_grad_weight, 1)
+TP_NPU_CONV_GRAD(conv2d_grad_bias, 2)
+TP_NPU_CONV_GRAD(conv3d_grad_input, 0)
+TP_NPU_CONV_GRAD(conv3d_grad_weight, 1)
+TP_NPU_CONV_GRAD(conv3d_grad_bias, 2)
+#undef TP_NPU_CONV_GRAD
+
+std::tuple<Tensor, Tensor, Tensor> convolution_backward_kernel(
+    const Tensor& grad_output, const Tensor& input, const Tensor& weight,
+    const std::optional<std::vector<int64_t>>& bias_sizes, const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding, const std::vector<int64_t>& dilation, bool transposed,
+    const std::vector<int64_t>& output_padding, int64_t groups,
+    const std::vector<bool>& output_mask) {
+    if (!conv_backward_operands(grad_output, input, weight, groups)) {
+        return cpu_fallback::Kernel<"convolution_backward", sig::convolution_backward>::call(
+            grad_output, input, weight, bias_sizes, stride, padding, dilation, transposed,
+            output_padding, groups, output_mask);
+    }
+    const std::vector<int64_t> bias_shape =
+        bias_sizes.has_value() ? bias_sizes.value() : std::vector<int64_t>{};
+    return conv_backward_launch(grad_output, input, weight, bias_shape, stride, padding,
+                                dilation, transposed, output_padding, groups, output_mask);
 }
 
 // A transposed convolution walks the same operands in the other direction:
@@ -2087,6 +2185,17 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("conv_transpose3d", static_cast<sig::conv_transpose3d*>(&conv_transpose3d_kernel));
     m.impl("conv2d", static_cast<sig::conv2d*>(&conv2d_kernel));
     m.impl("_conv_depthwise2d", static_cast<sig::_conv_depthwise2d*>(&conv_depthwise2d_kernel));
+    m.impl("convolution_backward",
+           static_cast<sig::convolution_backward*>(&convolution_backward_kernel));
+    m.impl("conv1d_grad_input", static_cast<sig::conv1d_grad_input*>(&conv1d_grad_input_kernel));
+    m.impl("conv1d_grad_weight", static_cast<sig::conv1d_grad_weight*>(&conv1d_grad_weight_kernel));
+    m.impl("conv1d_grad_bias", static_cast<sig::conv1d_grad_bias*>(&conv1d_grad_bias_kernel));
+    m.impl("conv2d_grad_input", static_cast<sig::conv2d_grad_input*>(&conv2d_grad_input_kernel));
+    m.impl("conv2d_grad_weight", static_cast<sig::conv2d_grad_weight*>(&conv2d_grad_weight_kernel));
+    m.impl("conv2d_grad_bias", static_cast<sig::conv2d_grad_bias*>(&conv2d_grad_bias_kernel));
+    m.impl("conv3d_grad_input", static_cast<sig::conv3d_grad_input*>(&conv3d_grad_input_kernel));
+    m.impl("conv3d_grad_weight", static_cast<sig::conv3d_grad_weight*>(&conv3d_grad_weight_kernel));
+    m.impl("conv3d_grad_bias", static_cast<sig::conv3d_grad_bias*>(&conv3d_grad_bias_kernel));
     m.impl("conv3d", static_cast<sig::conv3d*>(&conv3d_kernel));
     m.impl("max_pool2d", static_cast<sig::max_pool2d*>(&max_pool2d_kernel));
     m.impl("max_pool2d_with_indices",
