@@ -7,6 +7,7 @@
 #include "AscendTensor.h"
 #include "CpuFallback.h"
 #include "Dispatcher.h"
+#include "Quantizer.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
 namespace tensorplay {
@@ -46,6 +47,8 @@ Tensor quantize_per_tensor_kernel(const Tensor& self, double scale, int64_t zero
     const int index = index_of(self.device());
     const std::vector<int64_t> out_shape(self.sizes().begin(), self.sizes().end());
     Tensor out = empty_on(out_shape, dtype, index);
+    out.unsafeGetTensorImpl()->set_quantizer(
+        make_per_tensor_affine_quantizer(scale, zero_point, dtype));
     if (out.numel() == 0) return out;
     Tensor scales = scalar_on_device(Scalar(scale), DType::Float32, index);
     Tensor zero_points = scalar_on_device(Scalar(zero_point), DType::Int32, index);
@@ -77,6 +80,8 @@ Tensor quantize_per_channel_kernel(const Tensor& self, const Tensor& scales,
     const int index = index_of(self.device());
     const std::vector<int64_t> out_shape(self.sizes().begin(), self.sizes().end());
     Tensor out = empty_on(out_shape, dtype, index);
+    out.unsafeGetTensorImpl()->set_quantizer(
+        make_per_channel_affine_quantizer(scales, zero_points, axis, dtype));
     if (out.numel() == 0) return out;
     AclArgs args;
     const AclTensorRef sr = args.tensor_format(self, ACL_FORMAT_ND);
