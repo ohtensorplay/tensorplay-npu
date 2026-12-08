@@ -212,6 +212,42 @@ Tensor make_per_channel_quantized_tensor_kernel(const Tensor& self, const Tensor
         self.clone(), make_per_channel_affine_quantizer(scale, zero_point, axis, qdt), qdt);
 }
 
+// A fresh quantized allocation that copies the source tensor's scheme.
+Tensor empty_quantized_kernel(const std::vector<int64_t>& size, const Tensor& qtensor,
+                              std::optional<DType> dtype, std::optional<int64_t> layout,
+                              std::optional<Device> device, std::optional<bool> pin_memory,
+                              std::optional<int64_t> memory_format) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"empty_quantized", sig::empty_quantized>::call(
+            size, qtensor, dtype, layout, device, pin_memory, memory_format);
+    };
+    (void)layout;
+    (void)memory_format;
+    if (!on_device(qtensor) || pin_memory.value_or(false)) return host();
+    quantized::require_quantized(qtensor, "empty_quantized");
+    const DType dt = dtype.value_or(qtensor.dtype());
+    if (dt != qtensor.dtype()) return host();
+    const Device target = device.value_or(qtensor.device());
+    if (!target.is_privateuse1()) return host();
+    Tensor out = empty_on(size, dt, index_of(target));
+    const auto q = quantized::quantizer_of(qtensor);
+    switch (q->qscheme()) {
+        case kPerTensorAffine:
+        case kPerTensorSymmetric:
+            out.unsafeGetTensorImpl()->set_quantizer(
+                make_per_tensor_affine_quantizer(q->scale(), q->zero_point(), dt));
+            break;
+        case kPerChannelAffine:
+        case kPerChannelAffineFloatQParams:
+            out.unsafeGetTensorImpl()->set_quantizer(make_per_channel_affine_quantizer(
+                q->scales().to(target), q->zero_points().to(target), q->axis(), dt));
+            break;
+        default:
+            return host();
+    }
+    return out;
+}
+
 }  // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUQuantizerKernels) {
@@ -237,6 +273,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUQuantizerKernels) {
     m.impl("_make_per_channel_quantized_tensor",
            static_cast<sig::_make_per_channel_quantized_tensor*>(
                &make_per_channel_quantized_tensor_kernel));
+    m.impl("empty_quantized",
+           static_cast<sig::empty_quantized*>(&empty_quantized_kernel));
 }
 
 }  // namespace npu

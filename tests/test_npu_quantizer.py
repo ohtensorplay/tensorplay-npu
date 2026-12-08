@@ -134,3 +134,13 @@ def test_make_per_channel_quantized_tensor():
           "make per channel scales")
     assert tp.int_repr(dev).cpu().equal(codes)
     close(tp.dequantize(dev).cpu(), tp.dequantize(host), 1e-6, "make per channel")
+
+
+def test_empty_quantized():
+    src = quantize(tp.randn(2, 3), 0.1, 3)
+    dev = tp.empty_quantized((2, 3), src.to("npu"), device="npu")
+    assert dev.device.type == "npu", dev.device
+    assert dev.dtype == tp.qint8, dev.dtype
+    assert tuple(dev.shape) == (2, 3)
+    assert tp.q_scale(dev) == pytest.approx(tp.q_scale(src))
+    assert tp.q_zero_point(dev) == tp.q_zero_point(src)
