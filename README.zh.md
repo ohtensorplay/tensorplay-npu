@@ -127,6 +127,7 @@ print(z.cpu().shape, float(loss.cpu()))
 | 损失 | `smooth_l1_loss`、`l1_loss`、`soft_margin_loss`、`kl_div`、`binary_cross_entropy`（普通、带权、logit 融合）及其对各操作数的梯度、smooth-L1 与均方误差反向、`multilabel_margin_loss_forward` 及交叉熵 / `nll_loss` 族 |
 | 注意力 | `scaled_dot_product_attention`（普通、因果、布尔或加性掩码、分组查询头，以及自定义缩放） |
 | 归一化 | `rms_norm`（含 `_fused_rms_norm` 及其反向）、`layer_norm`、`layer_norm_backward`、`native_layer_norm` 及反向、`instance_norm` 及反向、`batch_norm` / `native_batch_norm`、`batch_norm_backward` 及其训练接口（`batch_norm_stats`、`batch_norm_elemt`、`batch_norm_gather_stats_with_counts`、`native_batch_norm_backward`、`batch_norm_backward_reduce`、`batch_norm_backward_elemt`）、`group_norm` / `native_group_norm` 及反向、`nll_loss` / `nll_loss_forward` / `nll_loss_backward`（channel-first 1–5 维）、`renorm`（含原地）、`embedding_renorm_` |
+| 稀疏 | `sparse_coo_tensor`、`to_dense`、`to_sparse`（含显式稀疏维度）、`to_sparse_csr`、`to_sparse_csc`/`bsr`/`bsc`、`_nnz`、`coalesce`、`sparse_mm`、`smm`、`sparse_sum`（含按维与指定累加类型的形式）、`sparse_add`、`sparse_mul`（对稀疏或稠密操作数）及其标量形式、`sparse_sampled_addmm`（含原地）、`_sparse_addmm`、`sparse_mask`、`_sparse_sum_backward` 与 `spdiags`；重复坐标的折叠由设备上的稀疏合并算子完成，其余算子按共享实现读取存储的分量 |
 | 布局 | `dim`、`numel`、`size` 与 `size.int`、`stride` 与 `stride.int`、`is_contiguous`（含 memory format 形式）、`is_complex`、`is_floating_point`、`is_signed`、`is_quantized`、`is_distributed`、`is_pinned`、`is_coalesced`、`_version` |
 | 随机 | `rand`、`randn`、`randint`、`randperm`、`multinomial`、`bernoulli`（概率张量或标量概率）、`bernoulli_`（标量与张量概率形式）、`normal_`、`uniform_`、`random_` |
 | 索引 | `argmax`/`argmin`、`gather`、`index_select`、`scatter.src`/`.value`（含原地）、`scatter_add`、`scatter_reduce`（含原地）（`sum`/`prod` 在设备，`amin`/`amax` 在主机）、`cumsum`/`cumprod`（含原地）、`cummax`/`cummin` 及其写入式辅助形式、`sort`/`argsort`/`topk`、`searchsorted`（张量形式与标量形式）、`bucketize`（张量形式与标量形式）、`take`、`index_copy`、`index_put`（含原地）及不做边界检查的 `_index_put_impl_`、`gcd`、`median`/`nanmedian`、`kthvalue` |
@@ -415,6 +416,7 @@ print(prof.key_averages().table(sort_by="device_time_total", row_limit=10))
 | `tensorplay_npu/csrc/ReduceKernels.cpp` | `sum`、`mean`、softmax/log-softmax 及反向 |
 | `tensorplay_npu/csrc/NormalizationKernels.cpp` | RMSNorm、LayerNorm、NLLLoss 的前向与反向 |
 | `tensorplay_npu/csrc/IndexKernels.cpp` | argmax/argmin、扫描、gather/scatter/index_select、sort/topk、searchsorted、gcd |
+| `tensorplay_npu/csrc/SparseKernels.cpp` | 稀疏算子族：布局转换、合并、乘积、归约、掩码与对角构造 |
 | `tensorplay_npu/csrc/NPUProfiler.cpp` | 剖析器设备时间：每个算子前后一对事件 |
 | `tensorplay_npu/csrc/Module.cpp` | C 入口点：主机 fallback、内存统计 |
 | `tensorplay_npu/compiler/` | 图后端：ONNX 下沉、ATC 构建、内容寻址的模型缓存、NPU 执行 |
