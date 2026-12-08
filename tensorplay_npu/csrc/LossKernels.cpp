@@ -953,6 +953,148 @@ Tensor soft_margin_loss_backward_kernel(const Tensor& grad_output,
     return out.device().is_privateuse1() ? out : host();
 }
 
+// -- multi_margin_loss --------------------------------------------------------
+
+// The multiclass hinge loss keeps the target-class score of each row and sums
+// the hinge over the other classes, scaled by the target-class weight.  The
+// diagonal (the target class itself) is skipped by the walk.
+bool multi_margin_shape(const Tensor& self, const Tensor& target,
+                        const std::optional<Tensor>& weight,
+                        int64_t& nframe, int64_t& dim) {
+    const int64_t ndims = self.dim();
+    if (ndims < 0 || ndims > 2) return false;
+    if (ndims <= 1) {
+        nframe = 1;
+        dim = ndims == 0 ? 1 : self.size(0);
+    } else {
+        nframe = self.size(0);
+        dim = self.size(1);
+    }
+    if (dim == 0) return false;
+    if (!(target.dim() <= 1 && target.numel() == nframe)) return false;
+    if (weight.has_value() && weight->defined()) {
+        if (!(weight->dim() <= 1 && weight->numel() == dim)) return false;
+    }
+    return true;
+}
+
+bool multi_margin_native(const Tensor& self, const Tensor& target,
+                         const std::optional<Tensor>& weight) {
+    return self.device().is_privateuse1() && target.device().is_privateuse1() &&
+           is_native_float(self.dtype()) && !has_negative_stride(self) &&
+           !has_negative_stride(target) &&
+           (target.dtype() == DType::Int64 || target.dtype() == DType::Int32) &&
+           (!weight.has_value() || !weight->defined() ||
+            (weight->device().is_privateuse1() && weight->dtype() == self.dtype() &&
+             !has_negative_stride(*weight)));
+}
+
+Tensor multi_margin_loss_kernel(const Tensor& self, const Tensor& target,
+                                const Scalar& p, const Scalar& margin,
+                                const std::optional<Tensor>& weight,
+                                int64_t reduction) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"multi_margin_loss", sig::multi_margin_loss>::call(
+            self, target, p, margin, weight, reduction);
+    };
+    const int64_t pint = p.to<int64_t>();
+    const double marg = margin.toDouble();
+    const bool has_w = weight.has_value() && weight->defined();
+    int64_t nframe = 0, dim = 0;
+    if (pint != 1 && pint != 2) return host();
+    if (reduction < 0 || reduction > 2) return host();
+    if (!multi_margin_shape(self, target, weight, nframe, dim) ||
+        !multi_margin_native(self, target, weight) || self.dim() > kMaxAclDims) {
+        return host();
+    }
+    const bool per_row = reduction == 0 && target.dim() > 0;
+    const int index = index_of(self.device());
+    if (self.numel() == 0) {
+        return per_row ? empty_on({nframe}, self.dtype(), index)
+                       : empty_on({}, self.dtype(), index);
+    }
+    const Tensor x = self.reshape({nframe, dim});
+    const Tensor t = target.reshape({nframe, 1});
+    // z = margin - x[target] + x, broadcast over the classes.
+    const Tensor z = x.gather(1, t).neg().add(x).add(Scalar(marg));
+    const Tensor r = z.clamp_min(Scalar(0.0));
+    Tensor rowsum = (pint == 1 ? r : r.mul(r)).sum(1);
+    // Remove the hinge at the target class from the sum: the walk skips it.
+    const double diag = pint == 1 ? (marg > 0 ? marg : 0.0)
+                                  : (marg > 0 ? marg * marg : 0.0);
+    rowsum = rowsum.sub(Scalar(diag));
+    if (has_w) {
+        const Tensor w = weight->reshape({dim});
+        rowsum = rowsum.mul(w.gather(0, target.reshape({nframe})));
+    }
+    const Tensor loss = rowsum.div(Scalar(static_cast<double>(dim)));
+    if (!loss.device().is_privateuse1()) return host();
+    const Tensor out = reduction != 0 ? reduce_plane(loss, reduction)
+                                      : (per_row ? loss : loss.squeeze());
+    return out.device().is_privateuse1() ? out : host();
+}
+
+Tensor multi_margin_loss_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                         const Tensor& target, const Scalar& p,
+                                         const Scalar& margin,
+                                         const std::optional<Tensor>& weight,
+                                         int64_t reduction) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"multi_margin_loss_backward",
+                                    sig::multi_margin_loss_backward>::call(
+            grad_output, self, target, p, margin, weight, reduction);
+    };
+    const int64_t pint = p.to<int64_t>();
+    const double marg = margin.toDouble();
+    const bool has_w = weight.has_value() && weight->defined();
+    int64_t nframe = 0, dim = 0;
+    const bool per_row = reduction == 0 && target.dim() > 0;
+    if (pint != 1 && pint != 2) return host();
+    if (reduction < 0 || reduction > 2) return host();
+    if (!multi_margin_shape(self, target, weight, nframe, dim) ||
+        !multi_margin_native(self, target, weight) ||
+        !grad_output.device().is_privateuse1() ||
+        grad_output.dtype() != self.dtype() || self.dim() > kMaxAclDims) {
+        return host();
+    }
+    if (!per_row && grad_output.numel() != 1) return host();
+    if (per_row && grad_output.numel() != nframe) return host();
+    if (self.numel() == 0) {
+        return empty_on(self.sizes().vec(), self.dtype(), index_of(self.device()));
+    }
+    const double gg = reduction == 1 ? 1.0 / (static_cast<double>(nframe) * dim)
+                                     : 1.0 / static_cast<double>(dim);
+    const Tensor x = self.reshape({nframe, dim});
+    const Tensor t = target.reshape({nframe, 1});
+    const Tensor z = x.gather(1, t).neg().add(x).add(Scalar(marg));
+    const Tensor r = z.clamp_min(Scalar(0.0));
+    // The walk holds 1[z > 0] for p == 1 and 2 z for p == 2, scaled by the
+    // shared divisor.
+    Tensor h = pint == 1 ? r.sign().mul(Scalar(gg)) : r.mul(Scalar(2.0 * gg));
+    Tensor wg;
+    if (has_w) {
+        const Tensor w = weight->reshape({dim});
+        wg = w.gather(0, target.reshape({nframe}));
+        h = h.mul(wg.unsqueeze(1));
+    }
+    // The diagonal derivative at the target class is a constant; withdraw it
+    // from the row sum that the target position carries.
+    const double dh = pint == 1 ? (marg > 0 ? gg : 0.0)
+                                : 2.0 * gg * (marg > 0 ? marg : 0.0);
+    const Tensor rowsum = h.sum(1);
+    const Tensor rowsum_excl =
+        has_w ? rowsum.sub(wg.mul(Scalar(dh))) : rowsum.sub(Scalar(dh));
+    const Tensor vals = rowsum_excl.neg().unsqueeze(1);
+    Tensor grad = h.scatter(1, t, vals).reshape(self.sizes().vec());
+    if (!grad.device().is_privateuse1()) return host();
+    if (reduction != 0 || grad_output.dim() == 0) {
+        grad = grad.mul(grad_output.reshape({1}));
+    } else {
+        grad = grad.mul(grad_output.reshape({nframe, 1}));
+    }
+    return grad.device().is_privateuse1() ? grad : host();
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
@@ -975,6 +1117,11 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
     m.impl("soft_margin_loss_backward",
            static_cast<sig::soft_margin_loss_backward*>(
                &soft_margin_loss_backward_kernel));
+    m.impl("multi_margin_loss",
+           static_cast<sig::multi_margin_loss*>(&multi_margin_loss_kernel));
+    m.impl("multi_margin_loss_backward",
+           static_cast<sig::multi_margin_loss_backward*>(
+               &multi_margin_loss_backward_kernel));
     m.impl("huber_loss", static_cast<sig::huber_loss*>(&huber_loss_kernel));
     m.impl("huber_loss_backward", static_cast<sig::huber_loss_backward*>(&huber_loss_backward_kernel));
     m.impl("cosine_embedding_loss",
