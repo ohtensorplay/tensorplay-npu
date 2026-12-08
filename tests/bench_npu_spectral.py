@@ -46,6 +46,24 @@ def main():
                    xn, w)
     report("stft (64 x 4096, n=512)", npu_ms, cpu_ms)
 
+    spec = tp.stft(x, 512, 128, 512, window, True, "reflect", False, True, True)
+    specn = spec.to("npu")
+    cpu_ms = bench(lambda s, u: tp.istft(s, 512, 128, 512, u, True, False, True, None, False),
+                   spec, window)
+    npu_ms = bench(lambda s, u: tp.istft(s, 512, 128, 512, u, True, False, True, None, False),
+                   specn, w)
+    report("istft (64 x 4096, n=512)", npu_ms, cpu_ms)
+
+    grad = tp.complex(tp.randn(*tuple(spec.shape)), tp.randn(*tuple(spec.shape)))
+    gradn = grad.to("npu")
+    cpu_ms = bench(lambda g, t, u: tp.stft_backward(g, t, 512, 128, 512, u, True,
+                                                    "reflect", False, True),
+                   grad, x, window)
+    npu_ms = bench(lambda g, t, u: tp.stft_backward(g, t, 512, 128, 512, u, True,
+                                                    "reflect", False, True),
+                   gradn, xn, w)
+    report("stft_backward (64 x 4096, n=512)", npu_ms, cpu_ms)
+
     z = tp.complex(x, x)
     zn = z.to("npu")
     cpu_ms = bench(lambda t: tp.fft_fft(t, -1, -1, "backward"), z)

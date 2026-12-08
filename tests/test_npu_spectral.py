@@ -197,3 +197,41 @@ def test_fft2_onesided_backward(norm):
     got = tp.fft_irfft2_backward(rgrad.to("npu"), grad.to("npu"), None, [-2, -1], norm)
     want = tp.fft_irfft2_backward(rgrad, grad, None, [-2, -1], norm)
     close(got, want, 1e-4, f"fft_irfft2_backward norm={norm}")
+
+
+# -- short-time reconstruction ----------------------------------------------
+
+@pytest.mark.parametrize("center", [True, False])
+@pytest.mark.parametrize("use_window", [True, False])
+def test_istft(center, use_window):
+    x = rand(2, 64, seed=30)
+    window = tp.hann_window(16).to(tp.float32) if use_window else None
+    spec = tp.stft(x, 16, 4, 16, window, center, "reflect", False, True, True)
+    wnpu = window.to("npu") if window is not None else None
+    got = tp.istft(spec.to("npu"), 16, 4, 16, wnpu, center, False, True, 64, False)
+    want = tp.istft(spec, 16, 4, 16, window, center, False, True, 64, False)
+    close(got, want, 1e-4, f"istft center={center} window={use_window}")
+
+
+@pytest.mark.parametrize("pad_mode", ["reflect", "constant"])
+@pytest.mark.parametrize("shape", [(64,), (2, 64)])
+def test_stft_backward(pad_mode, shape):
+    x = rand(*shape, seed=31)
+    window = tp.hann_window(16).to(tp.float32)
+    spec = tp.stft(x, 16, 4, 16, window, True, pad_mode, False, True, True)
+    grad = crand(*tuple(spec.shape), seed=32)
+    got = tp.stft_backward(grad.to("npu"), x.to("npu"), 16, 4, 16,
+                           window.to("npu"), True, pad_mode, False, True)
+    want = tp.stft_backward(grad, x, 16, 4, 16, window, True, pad_mode, False, True)
+    close(got, want, 1e-4, f"stft_backward pad={pad_mode} shape={shape}")
+
+
+def test_stft_backward_unpadded():
+    x = rand(64, seed=33)
+    window = tp.hann_window(16).to(tp.float32)
+    spec = tp.stft(x, 16, 4, 16, window, False, "constant", False, True, True)
+    grad = crand(*tuple(spec.shape), seed=34)
+    got = tp.stft_backward(grad.to("npu"), x.to("npu"), 16, 4, 16,
+                           window.to("npu"), False, "constant", False, True)
+    want = tp.stft_backward(grad, x, 16, 4, 16, window, False, "constant", False, True)
+    close(got, want, 1e-4, "stft_backward unpadded")
