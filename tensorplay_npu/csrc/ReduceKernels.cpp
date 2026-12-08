@@ -861,6 +861,47 @@ Tensor linalg_vector_norm_kernel(const Tensor& self, const Scalar& ord,
                                 sig::linalg_vector_norm>::call(self, ord, dim, keepdim, dtype);
 }
 
+// -- native norm -------------------------------------------------------------
+
+// The reduction behind every norm spelling: a full fold unless axes are
+// listed.  A zero-dimensional operand holds one value, so its norm is that
+// value's magnitude.
+std::optional<Tensor> native_norm_on_device(const Tensor& self, const std::optional<Scalar>& p,
+                                            const std::vector<int64_t>& dim, bool keepdim,
+                                            const std::optional<DType>& dtype) {
+    if (!self.device().is_privateuse1() || self.is_sparse() || self.dim() > kMaxAclDims ||
+        !is_native_float(self.dtype()) || has_negative_stride(self)) {
+        return std::nullopt;
+    }
+    const DType out = norm_out_dtype(self, dtype.value_or(DType::Undefined));
+    if (!is_native_float(out)) return std::nullopt;
+    const Scalar ord = p.value_or(Scalar(2.0));
+    const Tensor operand = compute_operand(self, out);
+    if (self.dim() == 0) {
+        if (!dim.empty()) return std::nullopt;
+        const Tensor magnitude = operand.abs();
+        return magnitude.device().is_privateuse1() ? std::optional<Tensor>(magnitude)
+                                                   : std::nullopt;
+    }
+    return norm_on_device(operand, ord, dim, keepdim, out, norm_api(), false);
+}
+
+Tensor native_norm_kernel(const Tensor& self, const Scalar& p) {
+    if (auto r = native_norm_on_device(self, std::optional<Scalar>(p), {}, false, std::nullopt)) {
+        return *r;
+    }
+    return cpu_fallback::Kernel<"native_norm", sig::native_norm>::call(self, p);
+}
+
+Tensor native_norm_dim_kernel(const Tensor& self, const std::optional<Scalar>& p,
+                              const std::vector<int64_t>& dim, bool keepdim,
+                              std::optional<DType> dtype) {
+    if (auto r = native_norm_on_device(self, p, dim, keepdim, dtype)) return *r;
+    return cpu_fallback::Kernel<"native_norm.ScalarOpt_dim_dtype",
+                                sig::native_norm__ScalarOpt_dim_dtype>::call(self, p, dim,
+                                                                             keepdim, dtype);
+}
+
 // The general norm entry: an order over one axis, or the default order over
 // every axis, is the vector norm; a matrix order over two axes needs the
 // singular values and stays on the host.
@@ -1073,6 +1114,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
     m.impl("logsumexp", static_cast<sig::logsumexp*>(&logsumexp_kernel));
     m.impl("norm", static_cast<sig::norm*>(&norm_kernel));
     m.impl("norm.dim", static_cast<sig::norm__dim*>(&norm_dim_kernel));
+    m.impl("native_norm", static_cast<sig::native_norm*>(&native_norm_kernel));
+    m.impl("native_norm.ScalarOpt_dim_dtype",
+           static_cast<sig::native_norm__ScalarOpt_dim_dtype*>(&native_norm_dim_kernel));
     m.impl("frobenius_norm.dim",
            static_cast<sig::frobenius_norm__dim*>(&frobenius_norm_dim_kernel));
     m.impl("linalg_vector_norm",

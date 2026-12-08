@@ -321,6 +321,36 @@ Tensor div_kernel(const Tensor& self, const Tensor& other) {
     return cpu_fallback::Kernel<"div.Tensor", sig::div__Tensor>::call(self, other);
 }
 
+// The fused pointwise primitive: one multiply followed by one add, each with
+// the broadcasting and promotion of the separate operators it stands for.
+Tensor fused_mul_add_kernel(const Tensor& self, const Tensor& other, const Tensor& addend) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"fused_mul_add", sig::fused_mul_add>::call(self, other,
+                                                                               addend);
+    };
+    if (!self.device().is_privateuse1() || !other.device().is_privateuse1() ||
+        !addend.device().is_privateuse1()) {
+        return host();
+    }
+    const Tensor product = self.mul(other);
+    if (!product.device().is_privateuse1()) return host();
+    const Tensor out = product.add(addend);
+    return out.device().is_privateuse1() ? out : host();
+}
+
+Tensor fused_mul_add_scalar_kernel(const Tensor& self, const Scalar& other,
+                                   const Scalar& addend) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"fused_mul_add.Scalar",
+                                    sig::fused_mul_add__Scalar>::call(self, other, addend);
+    };
+    if (!self.device().is_privateuse1()) return host();
+    const Tensor product = self.mul(other);
+    if (!product.device().is_privateuse1()) return host();
+    const Tensor out = product.add(addend);
+    return out.device().is_privateuse1() ? out : host();
+}
+
 // -- copysign, squared difference -------------------------------------------
 
 // A negative zero keeps its sign bit without comparing below zero, so the sign
@@ -629,6 +659,40 @@ Tensor& pow__tensor_kernel(Tensor& self, const Tensor& exponent) {
         return self;
     }
     return cpu_fallback::Kernel<"pow_.Tensor", sig::pow___Tensor>::call(self, exponent);
+}
+
+// The in-place exponentiation answers in the destination's own element type:
+// the promoted power is computed first and copied back through the narrowing
+// write, so the operands keep the promoted width of the out-of-place form.
+Tensor& float_power__scalar_kernel(Tensor& self, const Scalar& exponent) {
+    auto host = [&]() -> Tensor& {
+        return cpu_fallback::Kernel<"float_power_.Scalar", sig::float_power___Scalar>::call(
+            self, exponent);
+    };
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        self.numel() == 0 || has_negative_stride(self)) {
+        return host();
+    }
+    const Tensor powered = self.float_power(exponent);
+    if (!powered.device().is_privateuse1()) return host();
+    self.copy_(powered);
+    return self;
+}
+
+Tensor& float_power__tensor_kernel(Tensor& self, const Tensor& exponent) {
+    auto host = [&]() -> Tensor& {
+        return cpu_fallback::Kernel<"float_power_.Tensor", sig::float_power___Tensor>::call(
+            self, exponent);
+    };
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        !exponent.device().is_privateuse1() || self.numel() == 0 ||
+        has_negative_stride(self) || has_negative_stride(exponent)) {
+        return host();
+    }
+    const Tensor powered = self.float_power(exponent);
+    if (!powered.device().is_privateuse1()) return host();
+    self.copy_(powered);
+    return self;
 }
 
 Tensor& add__scalar_kernel(Tensor& self, const Scalar& other, const Scalar& alpha) {
@@ -2146,6 +2210,13 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("pow.Scalar", static_cast<sig::pow__Scalar*>(&pow_scalar_tensor_kernel));
     m.impl("pow_.Scalar", static_cast<sig::pow___Scalar*>(&pow__scalar_kernel));
     m.impl("pow_.Tensor", static_cast<sig::pow___Tensor*>(&pow__tensor_kernel));
+    m.impl("float_power_.Scalar",
+           static_cast<sig::float_power___Scalar*>(&float_power__scalar_kernel));
+    m.impl("float_power_.Tensor",
+           static_cast<sig::float_power___Tensor*>(&float_power__tensor_kernel));
+    m.impl("fused_mul_add", static_cast<sig::fused_mul_add*>(&fused_mul_add_kernel));
+    m.impl("fused_mul_add.Scalar",
+           static_cast<sig::fused_mul_add__Scalar*>(&fused_mul_add_scalar_kernel));
     m.impl("greater", static_cast<sig::greater*>(&gt_tensor_kernel));
     m.impl("greater.Tensor", static_cast<sig::greater__Tensor*>(&gt_tensor_kernel));
     m.impl("greater.Scalar", static_cast<sig::greater__Scalar*>(&gt_scalar_kernel));

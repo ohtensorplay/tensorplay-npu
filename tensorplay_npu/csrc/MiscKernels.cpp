@@ -261,6 +261,70 @@ Tensor trapezoid_kernel(const Tensor& y, const std::optional<Tensor>& x, const S
     return result.device().is_privateuse1() ? result : host();
 }
 
+// The adjoint of the trapezoid sum: a sample weighs half the spacing of the
+// segment on its right plus half the spacing of the segment on its left, so
+// the two ends carry one half and the interior carries two.
+Tensor trapezoid_backward_kernel(const Tensor& grad_output, const std::optional<Tensor>& x,
+                                 const std::vector<int64_t>& ysizes, const Scalar& dx,
+                                 int64_t dim) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"_trapezoid_backward",
+                                    sig::_trapezoid_backward>::call(grad_output, x, ysizes, dx,
+                                                                    dim);
+    };
+    const int64_t ndim = static_cast<int64_t>(ysizes.size());
+    if (!grad_output.device().is_privateuse1() || !is_native_float(grad_output.dtype()) ||
+        ndim == 0 || ndim > kMaxAclDims || grad_output.dim() != ndim - 1 ||
+        has_negative_stride(grad_output)) {
+        return host();
+    }
+    const int64_t axis = dim < 0 ? dim + ndim : dim;
+    if (axis < 0 || axis >= ndim) return host();
+    const int64_t n = ysizes[static_cast<size_t>(axis)];
+    if (n < 2) return Tensor::zeros(ysizes, grad_output.dtype(), grad_output.device());
+    const DType dtype = grad_output.dtype();
+    const Device device = grad_output.device();
+    Tensor weights;
+    if (!x.has_value()) {
+        const double width = dx.toDouble();
+        weights = Tensor::cat({Tensor::full({1}, 0.5 * width, dtype, device),
+                               Tensor::full({n - 2}, width, dtype, device),
+                               Tensor::full({1}, 0.5 * width, dtype, device)},
+                              0);
+    } else {
+        const Tensor& xs = *x;
+        if (!xs.device().is_privateuse1() || !is_native_float(xs.dtype()) || xs.dim() == 0 ||
+            xs.dim() > kMaxAclDims || has_negative_stride(xs)) {
+            return host();
+        }
+        const bool row = xs.dim() == 1;
+        if (row ? xs.size(0) != n : xs.sizes().vec() != ysizes) return host();
+        const int64_t spacing_axis = row ? 0 : axis;
+        const Tensor segments = xs.narrow(spacing_axis, 1, n - 1)
+                                    .sub(xs.narrow(spacing_axis, 0, n - 1));
+        if (n == 2) {
+            weights = Tensor::cat({segments.mul(Scalar(0.5)), segments.mul(Scalar(0.5))},
+                                  spacing_axis);
+        } else {
+            const Tensor interior = segments.narrow(spacing_axis, 0, n - 2)
+                                        .add(segments.narrow(spacing_axis, 1, n - 2));
+            weights = Tensor::cat({segments.narrow(spacing_axis, 0, 1), interior,
+                                   segments.narrow(spacing_axis, n - 2, 1)},
+                                  spacing_axis)
+                          .mul(Scalar(0.5));
+        }
+        if (!weights.device().is_privateuse1()) return host();
+        weights = compute_operand(weights, dtype);
+    }
+    if (weights.dim() == 1) {
+        std::vector<int64_t> view(static_cast<size_t>(ndim), 1);
+        view[static_cast<size_t>(axis)] = n;
+        weights = weights.reshape(view);
+    }
+    const Tensor out = grad_output.unsqueeze(axis).mul(weights);
+    return out.device().is_privateuse1() ? out : host();
+}
+
 // -- cumulative trapezoid ----------------------------------------------------
 
 // The running sum of the trapezoid increments: the same mean of neighbouring
@@ -432,6 +496,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMiscKernels) {
     m.impl("linspace", static_cast<sig::linspace*>(&linspace_kernel));
     m.impl("logspace", static_cast<sig::logspace*>(&logspace_kernel));
     m.impl("trapezoid", static_cast<sig::trapezoid*>(&trapezoid_kernel));
+    m.impl("_trapezoid_backward",
+           static_cast<sig::_trapezoid_backward*>(&trapezoid_backward_kernel));
     m.impl("cumulative_trapezoid",
            static_cast<sig::cumulative_trapezoid*>(&cumulative_trapezoid_kernel));
     m.impl("_cumulative_trapezoid_backward",
