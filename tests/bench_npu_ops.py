@@ -833,6 +833,18 @@ def main():
                       0.125, 1.0 / 3.0, True, False)
     report("rrelu_with_noise_backward (512x512)", npu_ms, cpu_ms)
 
+    amp_grads = [tp.randn(1024, 1024, device="npu") for _ in range(4)]
+    amp_grads_cpu = [g.cpu() for g in amp_grads]
+    amp_found = tp.zeros(1, device="npu")
+    amp_found_cpu = tp.zeros(1)
+    amp_inv = tp.tensor(0.5, device="npu")
+    amp_inv_cpu = tp.tensor(0.5)
+    npu_ms, _ = bench(tp._C._amp_foreach_non_finite_check_and_unscale_, amp_grads,
+                      amp_found, amp_inv)
+    cpu_ms, _ = bench(tp._C._amp_foreach_non_finite_check_and_unscale_, amp_grads_cpu,
+                      amp_found_cpu, amp_inv_cpu)
+    report("_amp_foreach_non_finite_check_and_unscale_(4x1M)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

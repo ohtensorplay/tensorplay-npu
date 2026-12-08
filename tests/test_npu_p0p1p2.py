@@ -3634,3 +3634,46 @@ def test_rrelu_training_autograd():
         assert abs(value - 1.0) <= 1e-4 or lower - 1e-4 <= value <= upper + 1e-4, value
     close(F.rrelu(x.to("npu"), lower, upper, False),
           F.leaky_relu(x, (lower + upper) / 2), 1e-5, "rrelu evaluation")
+
+
+# -- P57: the mixed-precision gradient scan --------------------------------
+
+@pytest.mark.parametrize("dtype", [tp.float32, tp.float16, tp.bfloat16])
+def test_amp_non_finite_check_and_unscale_finite(dtype):
+    grads = [rand(4, 5, seed=1, dtype=dtype), rand(3, 7, seed=2, dtype=dtype),
+             rand(2, 2, 2, seed=3, dtype=dtype)]
+    inv_scale = 0.5
+    npu_grads = [g.to("npu") for g in grads]
+    found_inf = tp.zeros(1).to("npu")
+    tp._C._amp_foreach_non_finite_check_and_unscale_(
+        npu_grads, found_inf, tp.tensor(inv_scale).to("npu"))
+    for got, want in zip(npu_grads, grads):
+        close(got, want.mul(inv_scale), 1e-4, "unscaled gradient")
+    assert found_inf.abs().max().item() == 0
+
+
+def test_amp_non_finite_check_and_unscale_raises_flag():
+    finite = rand(4, 4, seed=1)
+    bad = tp.tensor([[float("inf"), 1.0], [2.0, 3.0]])
+    nan = tp.tensor([[1.0, float("nan")], [0.0, 0.0]])
+    npu_grads = [finite.to("npu"), bad.to("npu"), nan.to("npu")]
+    found_inf = tp.zeros(1).to("npu")
+    tp._C._amp_foreach_non_finite_check_and_unscale_(
+        npu_grads, found_inf, tp.tensor(0.5).to("npu"))
+    assert found_inf.item() == 1.0
+    # Tensors that hold a non-finite value are not unscaled.
+    assert npu_grads[1][0, 0].isinf().item()
+    assert npu_grads[1][1, 0].item() == 2.0
+    assert npu_grads[2][0, 1].isnan().item()
+
+
+def test_amp_non_finite_check_and_unscale_host_fallback():
+    grads = [rand(3, 3, seed=4), rand(5, seed=5)]
+    want = [g.mul(0.25) for g in grads]
+    found_inf = tp.zeros(1)
+    tp._C._amp_foreach_non_finite_check_and_unscale_(
+        grads, found_inf, tp.tensor(0.25))
+    for got, expected in zip(grads, want):
+        err = (got - expected).abs().max().item()
+        assert err <= 1e-6, ("host unscale", err)
+    assert found_inf.item() == 0.0
