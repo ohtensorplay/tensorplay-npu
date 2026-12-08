@@ -1095,6 +1095,49 @@ def main():
                       True, 1)
     report("triplet_margin_loss(4096x256)", npu_ms, cpu_ms)
 
+    lc = tp.randn(4096, 512, device="npu")
+    lc_cpu = lc.cpu()
+    npu_ms, _ = bench(tp.logcumsumexp, lc, 1)
+    cpu_ms, _ = bench(tp.logcumsumexp, lc_cpu, 1)
+    report("logcumsumexp(4096x512, dim=1)", npu_ms, cpu_ms)
+
+    fr = tp.randn(1024, 128, 128, device="npu")
+    fr_cpu = fr.cpu()
+    npu_ms, _ = bench(tp.frobenius_norm, fr, [1, 2])
+    cpu_ms, _ = bench(tp.frobenius_norm, fr_cpu, [1, 2])
+    report("frobenius_norm(1024x128x128, dims=[1,2])", npu_ms, cpu_ms)
+
+    st_a = tp.randn(256, 512, 512, device="npu").triu()
+    st_a = st_a + tp.eye(512, device="npu").mul(8.0)
+    st_b = tp.randn(256, 512, 128, device="npu")
+    st_a_cpu, st_b_cpu = st_a.cpu(), st_b.cpu()
+    npu_ms, _ = bench(tp.linalg.solve_triangular, st_a, st_b, True, True, False)
+    cpu_ms, _ = bench(tp.linalg.solve_triangular, st_a_cpu, st_b_cpu, True, True, False)
+    report("linalg.solve_triangular(256x512x512, 512x128)", npu_ms, cpu_ms)
+
+    md = [tp.randn(512, 1024, device="npu"), tp.randn(1024, 256, device="npu"),
+          tp.randn(256, 512, device="npu")]
+    md_cpu = [t.cpu() for t in md]
+    npu_ms, _ = bench(tp.linalg_multi_dot, md)
+    cpu_ms, _ = bench(tp.linalg_multi_dot, md_cpu)
+    report("linalg.multi_dot(512x1024, 1024x256, 256x512)", npu_ms, cpu_ms)
+
+    cp_a = tp.randn(1024, device="npu")
+    cp_b = tp.randn(512, device="npu")
+    cp_c = tp.randn(64, device="npu")
+    cp_a_cpu, cp_b_cpu, cp_c_cpu = cp_a.cpu(), cp_b.cpu(), cp_c.cpu()
+    npu_ms, _ = bench(tp.cartesian_prod, cp_a, cp_b, cp_c)
+    cpu_ms, _ = bench(tp.cartesian_prod, cp_a_cpu, cp_b_cpu, cp_c_cpu)
+    report("cartesian_prod(1024, 512, 64)", npu_ms, cpu_ms)
+
+    ic = tp.randn(64, 3 * 3 * 3, 126 * 126, device="npu")
+    ic_cpu = ic.cpu()
+    npu_ms, _ = bench(tp.im2col_backward, ic, [64, 3, 128, 128], [3, 3], [1, 1],
+                      [0, 0], [1, 1])
+    cpu_ms, _ = bench(tp.im2col_backward, ic_cpu, [64, 3, 128, 128], [3, 3],
+                      [1, 1], [0, 0], [1, 1])
+    report("im2col_backward(64x3x128x128, 3x3)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

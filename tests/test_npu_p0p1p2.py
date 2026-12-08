@@ -4443,3 +4443,94 @@ def test_triplet_margin_loss(dtype, tol, p):
                                          reduction=reduction)
             close(got, want, tol, f"triplet_margin_loss p={p} swap={swap} "
                   f"reduction={reduction}")
+
+
+# -- P75: log-domain scan, triangular solve, matrix chains and layout ---------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_logcumsumexp(dtype, tol):
+    x = rand(4, 6, 5, seed=91, dtype=dtype)
+    for dim in (0, 1, 2, -1):
+        close(tp.logcumsumexp(x.to("npu"), dim), tp.logcumsumexp(x, dim), tol,
+              f"logcumsumexp dim={dim}")
+    close(tp.logcumsumexp(x.to("npu"), -1, dtype=tp.float32),
+          tp.logcumsumexp(x, -1, dtype=tp.float32), tol, "logcumsumexp dtype=float32")
+    edge = tp.tensor([[-float("inf"), -float("inf"), 1.0, 2.0],
+                      [1.0, 2.0, 3.0, 4.0]])
+    close(tp.logcumsumexp(edge.to("npu"), 1), tp.logcumsumexp(edge, 1), tol,
+          "logcumsumexp minus infinity")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_frobenius_norm(dtype, tol):
+    x = rand(4, 5, 6, seed=92, dtype=dtype)
+    for dims in ([0], [1], [0, 1], [-2, -1]):
+        for keepdim in (False, True):
+            close(tp.frobenius_norm(x.to("npu"), dims, keepdim),
+                  tp.frobenius_norm(x, dims, keepdim), tol,
+                  f"frobenius_norm dims={dims} keepdim={keepdim}")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float64, 1e-8)])
+@pytest.mark.parametrize("upper", [True, False])
+def test_linalg_solve_triangular(dtype, tol, upper):
+    tp.manual_seed(93)
+    n, k = 5, 3
+    a = tp.randn(2, 1, n, n).to(dtype)
+    a = a.triu() if upper else a.tril()
+    a = a + tp.eye(n).to(dtype).expand_as(a).mul(3)
+    b = tp.randn(2, 4, n, k).to(dtype)
+    close(tp.linalg.solve_triangular(a.to("npu"), b.to("npu"), upper=upper),
+          tp.linalg.solve_triangular(a, b, upper=upper), tol,
+          f"solve_triangular left upper={upper}")
+    br = tp.randn(2, 4, k, n).to(dtype)
+    close(tp.linalg.solve_triangular(a.to("npu"), br.to("npu"), upper=upper,
+                                     left=False),
+          tp.linalg.solve_triangular(a, br, upper=upper, left=False), tol,
+          f"solve_triangular right upper={upper}")
+    if dtype == tp.float32:
+        au = a - tp.diag_embed(tp.diagonal(a, dim1=-2, dim2=-1))
+        close(tp.linalg.solve_triangular(au.to("npu"), b.to("npu"), upper=upper,
+                                         unitriangular=True),
+              tp.linalg.solve_triangular(au, b, upper=upper, unitriangular=True),
+              tol, f"solve_triangular unitriangular upper={upper}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_linalg_multi_dot(dtype, tol):
+    tp.manual_seed(94)
+    a = tp.randn(5, 3).to(dtype)
+    b = tp.randn(3, 4).to(dtype)
+    c = tp.randn(4, 2).to(dtype)
+    close(tp.linalg_multi_dot([a.to("npu"), b.to("npu"), c.to("npu")]),
+          tp.linalg.multi_dot([a, b, c]), tol, "multi_dot chain")
+    v = tp.randn(5).to(dtype)
+    close(tp.linalg_multi_dot([v.to("npu"), a.to("npu"), b.to("npu")]),
+          tp.linalg.multi_dot([v, a, b]), tol, "multi_dot leading vector")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_cartesian_prod(dtype, tol):
+    tp.manual_seed(95)
+    a = tp.randn(3).to(dtype)
+    b = tp.randn(2).to(dtype)
+    c = tp.randn(4).to(dtype)
+    close(tp.cartesian_prod(a.to("npu"), b.to("npu"), c.to("npu")),
+          tp.cartesian_prod(a, b, c), tol, "cartesian_prod")
+    close(tp.cartesian_prod(a.to("npu")), tp.cartesian_prod(a), tol,
+          "cartesian_prod single")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_im2col_adjoints(dtype, tol):
+    tp.manual_seed(96)
+    g = tp.randn(2, 3 * 2 * 2, 5 * 6).to(dtype)
+    close(tp.im2col_backward(g.to("npu"), [2, 3, 6, 7], [2, 2], [1, 1], [0, 0],
+                             [1, 1]),
+          tp.col2im(g, (6, 7), (2, 2), (1, 1), (0, 0), (1, 1)), tol,
+          "im2col_backward")
+    gg = tp.randn(2, 3, 6, 7).to(dtype)
+    close(tp.col2im_backward(gg.to("npu"), [2, 3 * 4, 30], [6, 7], [2, 2], [1, 1],
+                             [0, 0], [1, 1]),
+          tp.im2col(gg, (2, 2), (1, 1), (0, 0), (1, 1)), tol,
+          "col2im_backward")
