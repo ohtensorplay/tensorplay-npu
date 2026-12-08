@@ -1107,6 +1107,67 @@ Tensor max_unpool3d_kernel(const Tensor& self, const Tensor& indices,
     return out;
 }
 
+// The scatter of the forward pass is undone by gathering the gradient at the
+// same flat in-plane positions. ``self`` carries no values here: only the
+// recorded shape matters, so the freshly allocated gradient stands in for it.
+Tensor max_unpool2d_backward_kernel(const Tensor& grad_output, const Tensor& indices,
+                                    const std::vector<int64_t>& output_size) {
+    static const OpApi api("aclnnMaxUnpool2dBackward");
+    if (!grad_output.device().is_privateuse1() || !is_native_float(grad_output.dtype()) ||
+        (grad_output.dim() != 3 && grad_output.dim() != 4) ||
+        has_negative_stride(grad_output) || has_negative_stride(indices) ||
+        !indices.device().is_privateuse1() ||
+        (indices.dtype() != DType::Int32 && indices.dtype() != DType::Int64) ||
+        indices.dim() != grad_output.dim() || output_size.size() != 2 ||
+        grad_output.size(-2) != output_size[0] || grad_output.size(-1) != output_size[1] ||
+        !api.valid()) {
+        return cpu_fallback::Kernel<"max_unpool2d_backward", sig::max_unpool2d_backward>::call(
+            grad_output, indices, output_size);
+    }
+    const int index = index_of(grad_output.device());
+    Tensor dx = empty_on(indices.sizes().vec(), grad_output.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor(grad_output);
+    const AclTensorRef xr = args.tensor(dx);
+    const AclTensorRef ir = args.tensor(indices);
+    const AclIntArrayRef orr = args.ints(output_size);
+    const AclTensorRef dxr = args.tensor(dx);
+    api.run(index, dyr, xr, ir, orr, dxr);
+    return dx;
+}
+
+Tensor max_unpool3d_backward_kernel(const Tensor& grad_output, const Tensor& indices,
+                                    const std::vector<int64_t>& output_size) {
+    static const OpApi api("aclnnMaxUnpool3dBackward");
+    if (!grad_output.device().is_privateuse1() || !is_native_float(grad_output.dtype()) ||
+        (grad_output.dim() != 4 && grad_output.dim() != 5) ||
+        has_negative_stride(grad_output) || has_negative_stride(indices) ||
+        !indices.device().is_privateuse1() ||
+        (indices.dtype() != DType::Int32 && indices.dtype() != DType::Int64) ||
+        indices.dim() != grad_output.dim() || output_size.size() != 3 ||
+        grad_output.size(-3) != output_size[0] || grad_output.size(-2) != output_size[1] ||
+        grad_output.size(-1) != output_size[2] || !api.valid()) {
+        return cpu_fallback::Kernel<"max_unpool3d_backward", sig::max_unpool3d_backward>::call(
+            grad_output, indices, output_size);
+    }
+    const int index = index_of(grad_output.device());
+    Tensor dx = empty_on(indices.sizes().vec(), grad_output.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor(grad_output);
+    const AclTensorRef xr = args.tensor(dx);
+    const AclTensorRef ir = args.tensor(indices);
+    const AclIntArrayRef orr = args.ints(output_size);
+    // The window geometry is only length-checked; unit steps and no padding are
+    // the neutral choice for a gather that reuses recorded positions.
+    const AclIntArrayRef strr = args.ints(std::vector<int64_t>{1, 1, 1});
+    const AclIntArrayRef padr = args.ints(std::vector<int64_t>{0, 0, 0});
+    const AclTensorRef dxr = args.tensor(dx);
+    api.run(index, dyr, xr, ir, orr, strr, padr, dxr);
+    return dx;
+}
+
 // -- pooling in one dimension ------------------------------------------------
 
 // A one-dimensional window is the two-dimensional window one row tall; the
@@ -2278,7 +2339,11 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("max_pool1d_with_indices",
            static_cast<sig::max_pool1d_with_indices*>(&max_pool1d_indices_kernel));
     m.impl("max_unpool2d", static_cast<sig::max_unpool2d*>(&max_unpool2d_kernel));
+    m.impl("max_unpool2d_backward",
+           static_cast<sig::max_unpool2d_backward*>(&max_unpool2d_backward_kernel));
     m.impl("max_unpool3d", static_cast<sig::max_unpool3d*>(&max_unpool3d_kernel));
+    m.impl("max_unpool3d_backward",
+           static_cast<sig::max_unpool3d_backward*>(&max_unpool3d_backward_kernel));
     m.impl("adaptive_avg_pool2d",
            static_cast<sig::adaptive_avg_pool2d*>(&adaptive_avg_pool2d_kernel));
     m.impl("adaptive_avg_pool1d",
