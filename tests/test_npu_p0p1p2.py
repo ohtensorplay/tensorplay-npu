@@ -2961,3 +2961,58 @@ def test_embedding_renorm_inplace():
         tp.embedding_renorm_(want, idx, max_norm, norm_type)
         assert got.device.type == "npu"
         close(got, want, 1e-5, f"embedding_renorm_ {max_norm} {norm_type}")
+
+
+# -- P48: the remaining writing forms and the angle ---------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_angle(dtype, tol):
+    x = rand(8, 16, dtype=dtype).mul(3).sub(1.5)
+    close(tp.angle(x.to("npu")), tp.angle(x), tol, "angle")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_clip_inplace_legacy(dtype, tol):
+    x = rand(8, 16, dtype=dtype).mul(4)
+    got = x.to("npu").clone()
+    want = x.clone()
+    tp.clip_(got, -0.75, 1.25)
+    tp.clip_(want, -0.75, 1.25)
+    close(got, want, tol, "clip_")
+    got = x.to("npu").clone()
+    want = x.clone()
+    tp.clip_(got, None, 0.5)
+    tp.clip_(want, None, 0.5)
+    close(got, want, tol, "clip_ with only an upper bound")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_arctan2_inplace_legacy(dtype, tol):
+    y = rand(8, 16, dtype=dtype)
+    x = rand(8, 16, seed=1, dtype=dtype)
+    got = y.to("npu").clone()
+    want = y.clone()
+    tp.arctan2_(got, x.to("npu"))
+    tp.arctan2_(want, x)
+    close(got, want, tol, "arctan2_")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float16, 4e-3)])
+@pytest.mark.parametrize("beta,alpha", [(1.0, 1.0), (0.5, 2.0), (0.0, 1.0)])
+def test_addmm_inplace(dtype, tol, beta, alpha):
+    m1 = rand(4, 6, dtype=dtype)
+    m2 = rand(6, 5, seed=1, dtype=dtype)
+    acc = rand(4, 5, seed=2, dtype=dtype)
+    got = acc.to("npu").clone()
+    tp.addmm_(got, m1.to("npu"), m2.to("npu"), beta=beta, alpha=alpha)
+    want = acc.clone()
+    tp.addmm_(want, m1, m2, beta=beta, alpha=alpha)
+    assert got.device.type == "npu"
+    close(got, want, tol, "addmm_")
+    # A transposed accumulator is a strided destination; the values still match.
+    base = rand(5, 4, seed=3, dtype=dtype)
+    got_t = base.to("npu").t()
+    want_t = base.t()
+    tp.addmm_(got_t, m1.to("npu"), m2.to("npu"), beta=beta, alpha=alpha)
+    tp.addmm_(want_t, m1, m2, beta=beta, alpha=alpha)
+    close(got_t, want_t, tol, "addmm_ strided accumulator")

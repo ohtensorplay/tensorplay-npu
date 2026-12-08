@@ -557,6 +557,16 @@ def main():
     cpu_ms, _ = bench(tp.svd, svd_in.cpu(), some=True)
     report("svd 32x64x48", npu_ms, cpu_ms)
 
+    npu_ms, _ = bench(tp.angle, xa)
+    cpu_ms, _ = bench(tp.angle, xa_cpu)
+    report("angle(8x1024x1024)", npu_ms, cpu_ms)
+
+    ac = tp.randn(512, 512, device="npu")
+    ac_cpu = ac.cpu()
+    npu_ms, _ = bench(tp.addmm_, ac, ac, ac, 1.0, 1.0)
+    cpu_ms, _ = bench(tp.addmm_, ac_cpu, ac_cpu, ac_cpu, 1.0, 1.0)
+    report("addmm_ 512x512", npu_ms, cpu_ms)
+
     npu_ms, _ = bench(tp._foreach_lerp, params, grads, 0.01)
     cpu_ms, _ = bench(tp._foreach_lerp, params_cpu, grads_cpu, 0.01)
     report("foreach_lerp 64 x (1024,1024)", npu_ms, cpu_ms)
