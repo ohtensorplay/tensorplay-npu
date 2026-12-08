@@ -46,12 +46,21 @@ def main():
                    xn, w)
     report("stft (64 x 4096, n=512)", npu_ms, cpu_ms)
 
-    real = x
     z = tp.complex(x, x)
     zn = z.to("npu")
     cpu_ms = bench(lambda t: tp.fft_fft(t, -1, -1, "backward"), z)
     npu_ms = bench(lambda t: tp.fft_fft(t, -1, -1, "backward"), zn)
     report("fft_fft (64 x 4096)", npu_ms, cpu_ms)
+
+    grad = tp.complex(tp.randn(64, 4096), tp.randn(64, 4096))
+    gradn = grad.to("npu")
+    cpu_ms = bench(lambda g: tp.fft_fft_backward(g, z, -1, "backward"), grad)
+    npu_ms = bench(lambda g: tp.fft_fft_backward(g, zn, -1, "backward"), gradn)
+    report("fft_fft_backward (64 x 4096)", npu_ms, cpu_ms)
+
+    cpu_ms = bench(lambda g: tp.fft_rfft_backward(g, x, -1, "backward"), grad)
+    npu_ms = bench(lambda g: tp.fft_rfft_backward(g, xn, -1, "backward"), gradn)
+    report("fft_rfft_backward (64 x 4096)", npu_ms, cpu_ms)
 
     grid = tp.randn(64, 128).to(tp.float32)
     gn = grid.to("npu")

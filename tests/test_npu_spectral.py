@@ -147,3 +147,53 @@ def test_fft_irfft2(norm):
     got = tp.fft_irfft2(half.to("npu"), None, [-2, -1], norm)
     want = tp.fft_irfft2(half, None, [-2, -1], norm)
     close(got, want, 1e-4, f"fft_irfft2 norm={norm}")
+
+
+# -- adjoints ---------------------------------------------------------------
+
+@pytest.mark.parametrize("norm", ["backward", "ortho", "forward"])
+def test_fft_c2c_backward(norm):
+    self = crand(6, seed=20)
+    grad = crand(6, seed=21)
+    for name in ("fft_fft_backward", "fft_ifft_backward"):
+        got = getattr(tp, name)(grad.to("npu"), self.to("npu"), -1, norm)
+        want = getattr(tp, name)(grad, self, -1, norm)
+        close(got, want, 1e-4, f"{name} norm={norm}")
+
+
+@pytest.mark.parametrize("norm", ["backward", "ortho", "forward"])
+def test_fft_onesided_backward(norm):
+    self = rand(6, seed=22)
+    grad = crand(4, seed=23)
+    got = tp.fft_rfft_backward(grad.to("npu"), self.to("npu"), -1, norm)
+    want = tp.fft_rfft_backward(grad, self, -1, norm)
+    close(got, want, 1e-4, f"fft_rfft_backward norm={norm}")
+
+    rgrad = rand(6, seed=24)
+    got = tp.fft_irfft_backward(rgrad.to("npu"), grad.to("npu"), -1, norm)
+    want = tp.fft_irfft_backward(rgrad, grad, -1, norm)
+    close(got, want, 1e-4, f"fft_irfft_backward norm={norm}")
+
+
+@pytest.mark.parametrize("norm", ["backward", "ortho", "forward"])
+def test_fft2_c2c_backward(norm):
+    self = crand(4, 5, seed=25)
+    grad = crand(4, 5, seed=26)
+    for name in ("fft_fft2_backward", "fft_ifft2_backward"):
+        got = getattr(tp, name)(grad.to("npu"), self.to("npu"), None, [-2, -1], norm)
+        want = getattr(tp, name)(grad, self, None, [-2, -1], norm)
+        close(got, want, 1e-4, f"{name} norm={norm}")
+
+
+@pytest.mark.parametrize("norm", ["backward", "ortho", "forward"])
+def test_fft2_onesided_backward(norm):
+    self = rand(4, 6, seed=27)
+    grad = crand(4, 4, seed=28)
+    got = tp.fft_rfft2_backward(grad.to("npu"), self.to("npu"), None, [-2, -1], norm)
+    want = tp.fft_rfft2_backward(grad, self, None, [-2, -1], norm)
+    close(got, want, 1e-4, f"fft_rfft2_backward norm={norm}")
+
+    rgrad = rand(4, 6, seed=29)
+    got = tp.fft_irfft2_backward(rgrad.to("npu"), grad.to("npu"), None, [-2, -1], norm)
+    want = tp.fft_irfft2_backward(rgrad, grad, None, [-2, -1], norm)
+    close(got, want, 1e-4, f"fft_irfft2_backward norm={norm}")
