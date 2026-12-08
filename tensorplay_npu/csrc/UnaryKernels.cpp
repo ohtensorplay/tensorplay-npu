@@ -110,6 +110,9 @@ TP_NPU_UNARY(digamma, "aclnnDigamma", digamma)
 TP_NPU_UNARY(sgn, "aclnnSign", sgn)
 // The inverse of the standard normal distribution function.
 TP_NPU_UNARY(ndtri, "aclnnNdtri", ndtri)
+// The angle each element makes with the positive real axis: zero on the
+// non-negative side, pi on the other.
+TP_NPU_UNARY(angle, "aclnnAngleV2", angle)
 #undef TP_NPU_UNARY
 
 // In-place elementwise math.  Operators with a writing variant update the
@@ -564,6 +567,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
     m.impl("erfinv", static_cast<sig::erfinv*>(&erfinv_kernel));
     m.impl("sgn", static_cast<sig::sgn*>(&sgn_kernel));
     m.impl("ndtri", static_cast<sig::ndtri*>(&ndtri_kernel));
+    m.impl("angle", static_cast<sig::angle*>(&angle_kernel));
     // In-place forms of the same elementwise operators.
     m.impl("exp_", static_cast<sig::exp_*>(&exp__kernel));
     m.impl("log_", static_cast<sig::log_*>(&log__kernel));

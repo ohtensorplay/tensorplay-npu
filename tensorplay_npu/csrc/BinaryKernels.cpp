@@ -1227,6 +1227,14 @@ Tensor& atan2__kernel(Tensor& self, const Tensor& other) {
     return cpu_fallback::Kernel<"atan2_", sig::atan2_>::call(self, other);
 }
 
+// The same arctangent under the older inverse-trigonometric spelling, in the
+// form that writes its answer back over the first operand.
+Tensor& arctan2__kernel(Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnInplaceAtan2");
+    if (auto r = pair_op(self, other, api, self)) return self;
+    return cpu_fallback::Kernel<"arctan2_", sig::arctan2_>::call(self, other);
+}
+
 Tensor hypot_kernel(const Tensor& self, const Tensor& other) {
     static const OpApi api("aclnnHypot");
     if (auto r = pair_op(self, other, api, std::nullopt)) return *r;
@@ -2109,6 +2117,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("clamp_.Tensor", static_cast<sig::clamp___Tensor*>(&clamp___tensor_kernel));
     m.impl("clamp_min_.Tensor", static_cast<sig::clamp_min___Tensor*>(&clamp_min___tensor_kernel));
     m.impl("clamp_max_.Tensor", static_cast<sig::clamp_max___Tensor*>(&clamp_max___tensor_kernel));
+    // The older spelling of the bound family keeps the same writing form.
+    m.impl("clip_", static_cast<sig::clip_*>(&clamp__kernel));
     m.impl("logaddexp", static_cast<sig::logaddexp*>(&logaddexp_kernel));
     m.impl("logaddexp2", static_cast<sig::logaddexp2*>(&logaddexp2_kernel));
     m.impl("addr", static_cast<sig::addr*>(&addr_kernel));
@@ -2121,6 +2131,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
            static_cast<sig::floor_divide___Scalar*>(&floor_divide__scalar_kernel));
     m.impl("atan2", static_cast<sig::atan2*>(&atan2_kernel));
     m.impl("atan2_", static_cast<sig::atan2_*>(&atan2__kernel));
+    m.impl("arctan2_", static_cast<sig::arctan2_*>(&arctan2__kernel));
     m.impl("xlog1py", static_cast<sig::xlog1py*>(&xlog1py_kernel));
     m.impl("hypot", static_cast<sig::hypot*>(&hypot_kernel));
     m.impl("hypot_", static_cast<sig::hypot_*>(&hypot__kernel));

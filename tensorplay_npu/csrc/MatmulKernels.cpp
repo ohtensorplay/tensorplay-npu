@@ -135,6 +135,32 @@ Tensor addmm_kernel(const Tensor& self, const Tensor& mat1, const Tensor& mat2,
     return out;
 }
 
+// The writing form of the biased product: the addend receives the result
+// instead of a fresh tensor, so it has to already carry the product's shape.
+Tensor& addmm__kernel(Tensor& self, const Tensor& mat1, const Tensor& mat2,
+                      const Scalar& beta, const Scalar& alpha) {
+    static const OpApi inplace("aclnnInplaceAddmm");
+    const bool native = native_pair(mat1, mat2) && mat1.dim() == 2 && mat2.dim() == 2 &&
+                        self.device().is_privateuse1() && self.dtype() == mat1.dtype() &&
+                        self.dim() == 2 && self.sizes()[0] == mat1.sizes()[0] &&
+                        self.sizes()[1] == mat2.sizes()[1] && self.is_contiguous() &&
+                        !has_negative_stride(self) && inplace.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"addmm_", sig::addmm_>::call(self, mat1, mat2, beta, alpha);
+    }
+    TP_CHECK(mat1.sizes()[1] == mat2.sizes()[0], "addmm_: shapes ", mat1.sizes()[0], "x",
+             mat1.sizes()[1], " and ", mat2.sizes()[0], "x", mat2.sizes()[1],
+             " cannot be multiplied");
+    if (self.numel() == 0) return self;
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef xr = args.tensor(mat1);
+    const AclTensorRef yr = args.tensor(mat2);
+    inplace.run(index_of(self.device()), selfr, xr, yr, args.scalar(beta, self.dtype()),
+                args.scalar(alpha, self.dtype()), kKeepDtype);
+    return self;
+}
+
 Tensor matmul_kernel(const Tensor& self, const Tensor& other) {
     if (!native_pair(self, other) || !matmul_api().valid()) {
         return cpu_fallback::Kernel<"matmul", sig::matmul>::call(self, other);
@@ -624,6 +650,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("mm", static_cast<sig::mm*>(&mm_kernel));
     m.impl("bmm", static_cast<sig::bmm*>(&bmm_kernel));
     m.impl("addmm", static_cast<sig::addmm*>(&addmm_kernel));
+    m.impl("addmm_", static_cast<sig::addmm_*>(&addmm__kernel));
     m.impl("matmul", static_cast<sig::matmul*>(&matmul_kernel));
     m.impl("linear", static_cast<sig::linear*>(&linear_kernel));
     m.impl("dot", static_cast<sig::dot*>(&dot_kernel));
