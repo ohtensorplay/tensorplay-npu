@@ -889,6 +889,14 @@ def main():
                       True, 1e-5)
     report("batch_norm_backward training(16,64,32,32)", npu_ms, cpu_ms)
 
+    fc_src = [tp.randn(1024, 1024, device="npu") for _ in range(4)]
+    fc_dst = [tp.empty_like(t) for t in fc_src]
+    fc_src_cpu = [t.cpu() for t in fc_src]
+    fc_dst_cpu = [tp.empty_like(t) for t in fc_src_cpu]
+    npu_ms, _ = bench(tp._foreach_copy_, fc_dst, fc_src, False)
+    cpu_ms, _ = bench(tp._foreach_copy_, fc_dst_cpu, fc_src_cpu, False)
+    report("_foreach_copy_(4x1M)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

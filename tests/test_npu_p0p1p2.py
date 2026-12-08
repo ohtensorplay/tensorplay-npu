@@ -3800,3 +3800,34 @@ def test_batch_norm_backward_3d():
                                  None, None, True, 1e-5)
     for i, name in enumerate(("grad_input", "grad_weight", "grad_bias")):
         close(got[i], want[i], 1e-4, f"batch_norm_backward 5d {name}")
+
+
+# -- P62: copies between the entries of two lists ---------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_foreach_copy(dtype, tol):
+    src = [rand(3, seed=1, dtype=dtype), rand(2, 4, seed=2, dtype=dtype),
+           rand(5, seed=3, dtype=dtype)]
+    dst = [tp.zeros(3, dtype=dtype), tp.zeros(2, 4, dtype=dtype),
+           tp.zeros(5, dtype=dtype)]
+    want = tp._foreach_copy(dst, src, False)
+    got = tp._foreach_copy([d.to("npu") for d in dst], [s.to("npu") for s in src], False)
+    for i in range(len(src)):
+        assert got[i].dtype == want[i].dtype
+        close(got[i], want[i], tol, f"_foreach_copy entry {i}")
+
+    dev_dst = [d.to("npu") for d in dst]
+    tp._foreach_copy_(dev_dst, [s.to("npu") for s in src], False)
+    for i in range(len(src)):
+        close(dev_dst[i], src[i], tol, f"_foreach_copy_ entry {i}")
+
+
+def test_foreach_copy_cast_and_broadcast():
+    dst = [tp.zeros(4, dtype=tp.float16), tp.zeros(2, 3, dtype=tp.float16)]
+    src = [tp.randn(4), tp.randn(1, 3)]
+    dev_dst = [d.to("npu") for d in dst]
+    tp._foreach_copy_(dev_dst, [s.to("npu") for s in src], False)
+    assert dev_dst[0].dtype == tp.float16 and dev_dst[1].dtype == tp.float16
+    close(dev_dst[0], src[0].to(tp.float16), 4e-3, "_foreach_copy_ cast")
+    close(dev_dst[1], src[1].expand(2, 3).to(tp.float16), 4e-3,
+          "_foreach_copy_ broadcast")
