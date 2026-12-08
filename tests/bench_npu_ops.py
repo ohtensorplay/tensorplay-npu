@@ -1052,6 +1052,24 @@ def main():
     cpu_ms, _ = bench(tp.huber_loss, hl_a_cpu, hl_b_cpu, reduction=1, delta=1.0)
     report("huber_loss(4096x256)", npu_ms, cpu_ms)
 
+    mn = tp.randn(1024, 128, 128, device="npu")
+    mn_cpu = mn.cpu()
+    npu_ms, _ = bench(tp.linalg_matrix_norm, mn, "fro")
+    cpu_ms, _ = bench(tp.linalg_matrix_norm, mn_cpu, "fro")
+    report("linalg_matrix_norm(1024x128x128, fro)", npu_ms, cpu_ms)
+
+    cd = tp.randn(256, 128, 128, device="npu")
+    cd_cpu = cd.cpu()
+    npu_ms, _ = bench(tp.linalg_cond, cd)
+    cpu_ms, _ = bench(tp.linalg_cond, cd_cpu)
+    report("linalg_cond(256x128x128)", npu_ms, cpu_ms)
+
+    rk = tp.randn(1024, 128, 128, device="npu")
+    rk_cpu = rk.cpu()
+    npu_ms, _ = bench(tp.linalg_matrix_rank, rk)
+    cpu_ms, _ = bench(tp.linalg_matrix_rank, rk_cpu)
+    report("linalg_matrix_rank(1024x128x128)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

@@ -4312,3 +4312,61 @@ def test_hinge_embedding_loss(dtype, tol):
         got = tp.hinge_embedding_loss(x.to("npu"), t.to("npu"), margin=2.0,
                                       reduction=reduction)
         close(got, want, tol, f"hinge_embedding_loss reduction={reduction}")
+
+
+# -- P73: matrix norms, condition numbers and rank ---------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("ord", [1.0, -1.0, float("inf"), float("-inf")])
+def test_linalg_matrix_norm_sum_orders(dtype, tol, ord):
+    x = rand(3, 4, 5, seed=77, dtype=dtype)
+    for keepdim in (False, True):
+        close(tp.linalg_matrix_norm(x.to("npu"), ord, dim=(-2, -1), keepdim=keepdim),
+              tp.linalg_matrix_norm(x, ord, dim=(-2, -1), keepdim=keepdim),
+              tol, f"linalg_matrix_norm ord={ord} keepdim={keepdim}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_linalg_matrix_norm_fro(dtype, tol):
+    x = rand(3, 4, 5, seed=78, dtype=dtype)
+    for keepdim in (False, True):
+        close(tp.linalg_matrix_norm(x.to("npu"), "fro", dim=(-2, -1), keepdim=keepdim),
+              tp.linalg_matrix_norm(x, "fro", dim=(-2, -1), keepdim=keepdim),
+              tol, f"linalg_matrix_norm fro keepdim={keepdim}")
+
+
+@pytest.mark.parametrize("ord", [2.0, -2.0, "nuc"])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_linalg_matrix_norm_spectral(ord, keepdim):
+    x = rand(3, 4, 5, seed=79, dtype=tp.float32)
+    close(tp.linalg_matrix_norm(x.to("npu"), ord, dim=(-2, -1), keepdim=keepdim),
+          tp.linalg_matrix_norm(x, ord, dim=(-2, -1), keepdim=keepdim),
+          1e-4, f"linalg_matrix_norm ord={ord} keepdim={keepdim}")
+
+
+@pytest.mark.parametrize("p", [1.0, -1.0, float("inf"), float("-inf"), 2.0, -2.0,
+                               "fro", "nuc"])
+def test_linalg_cond(p):
+    x = rand(3, 4, 4, seed=80, dtype=tp.float32)
+    close(tp.linalg_cond(x.to("npu"), p), tp.linalg_cond(x, p), 2e-3, f"linalg_cond p={p}")
+
+
+@pytest.mark.parametrize("atol,rtol", [(None, None), (1e-4, None), (None, 1e-3),
+                                       (2e-3, 1e-3)])
+def test_linalg_matrix_rank(atol, rtol):
+    x = rand(5, 6, 4, seed=81, dtype=tp.float32)
+    got = tp.linalg_matrix_rank(x.to("npu"), atol=atol, rtol=rtol)
+    assert got.device.type == "npu"
+    assert got.dtype == tp.int64
+    assert got.cpu().tolist() == tp.linalg_matrix_rank(x, atol=atol, rtol=rtol).tolist()
+
+
+def test_linalg_matrix_rank_tolerance_forms():
+    x = rand(4, 6, 4, seed=82, dtype=tp.float32)
+    for tol in (1e-3, 1e-1):
+        got = tp.linalg_matrix_rank(x.to("npu"), tol=tol)
+        assert got.cpu().tolist() == tp.linalg_matrix_rank(x, tol=tol).tolist()
+        got = tp.linalg_matrix_rank(x.to("npu"), tol=tp.tensor(tol))
+        assert got.cpu().tolist() == tp.linalg_matrix_rank(x, tol=tol).tolist()
+    got = tp.linalg_matrix_rank(x.to("npu"), atol=tp.tensor(1e-4), rtol=tp.tensor(0.0))
+    assert got.cpu().tolist() == tp.linalg_matrix_rank(x, atol=1e-4, rtol=0.0).tolist()
