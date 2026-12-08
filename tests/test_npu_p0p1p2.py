@@ -3487,3 +3487,73 @@ def test_cummaxmin_helper(dtype, tol, dim):
         want_values, want_indices = getattr(tp, op)(x, dim)
         close(dv, want_values, tol, f"{helper} values dim={dim}")
         close(di, want_indices, 0, f"{helper} indices dim={dim}")
+
+
+# -- P55: the named singular-value form, the overrideable convolution and the
+# unchecked index write ------------------------------------------------------
+
+@pytest.mark.parametrize("full_matrices", [False, True])
+def test_linalg_svd(full_matrices):
+    x = rand(6, 4, seed=1)
+    u, s, vh = tp.linalg_svd(x.to("npu"), full_matrices=full_matrices)
+    uc, sc, vhc = tp.linalg_svd(x, full_matrices=full_matrices)
+    assert tuple(u.shape) == tuple(uc.shape)
+    assert tuple(vh.shape) == tuple(vhc.shape)
+    close(s, sc, 1e-4, "linalg_svd singular values")
+    k = s.shape[-1]
+    rebuilt = u[..., :k].matmul(tp.diag(s)).matmul(vh[..., :k, :])
+    close(rebuilt, x, 1e-4, "linalg_svd reconstruction")
+    close(tp.linalg_svdvals(x.to("npu")), tp.linalg_svdvals(x), 1e-4,
+          "linalg_svdvals")
+
+
+def test_linalg_svd_values_only():
+    x = rand(5, 3, seed=2)
+    got = tp._C._linalg_svd(x.to("npu"), False, False, driver=None)
+    want = tp._C._linalg_svd(x, False, False, driver=None)
+    for g, w, name in ((got[0], want[0], "U"), (got[1], want[1], "S"),
+                       (got[2], want[2], "Vh")):
+        assert tuple(g.shape) == tuple(w.shape), (name, tuple(g.shape), tuple(w.shape))
+    close(got[1], want[1], 1e-4, "linalg_svd values only")
+
+
+def test_linalg_svd_driver_is_host_only():
+    x = rand(4, 3, seed=3)
+    with pytest.raises(RuntimeError):
+        tp.linalg_svd(x.to("npu"), driver="gesvd")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_convolution_overrideable(dtype, tol):
+    x = rand(2, 3, 7, 9, dtype=dtype)
+    w = rand(4, 3, 3, 3, seed=1, dtype=dtype)
+    b = rand(4, seed=2, dtype=dtype)
+    args = ([1, 2], [1, 0], [1, 1], False, [], 1)
+    got = tp._C.convolution_overrideable(x.to("npu"), w.to("npu"), b.to("npu"), *args)
+    want = tp._C.convolution_overrideable(x, w, b, *args)
+    close(got, want, tol, "convolution_overrideable")
+    # The rank-agnostic entry agrees with the plain convolution it stands in for.
+    close(got, tp.convolution(x.to("npu"), w.to("npu"), b.to("npu"), [1, 2], [1, 0],
+                              [1, 1], False, [], 1), tol, "convolution_overrideable plain")
+
+
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_index_put_impl(accumulate, unsafe):
+    base = rand(4, 5, seed=1)
+    rows = tp.tensor([0, 2, 3])
+    vals = rand(3, 5, seed=2)
+    dn = base.to("npu")
+    got = tp._C._index_put_impl_(dn, [rows.to("npu")], vals.to("npu"), accumulate, unsafe)
+    want = tp._C._index_put_impl_(base.clone(), [rows], vals, accumulate, unsafe)
+    assert got.device.type == "npu"
+    close(dn, want, 1e-5, "index_put_impl")
+
+    pair = rand(3, 5, seed=3)
+    first = tp.tensor([0, 1, 3])
+    second = tp.tensor([1, 3, 4])
+    dn = base.to("npu")
+    tp._C._index_put_impl_(dn, [first.to("npu"), second.to("npu")],
+                           pair.to("npu"), accumulate, unsafe)
+    want = tp._C._index_put_impl_(base.clone(), [first, second], pair, accumulate, unsafe)
+    close(dn, want, 1e-5, "index_put_impl pair of indices")

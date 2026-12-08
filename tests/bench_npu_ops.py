@@ -791,6 +791,25 @@ def main():
     cpu_ms, _ = bench(_cum_extreme_helper_host, cm_x_cpu, cm_v_cpu, cm_i_cpu, 1, True)
     report("_cummax_helper(4096,128)", npu_ms, cpu_ms)
 
+    ov_x = tp.randn(8, 64, 56, 56, device="npu")
+    ov_w = tp.randn(64, 64, 3, 3, device="npu")
+    ov_b = tp.randn(64, device="npu")
+    ov_args = ([1, 1], [1, 1], [1, 1], False, [], 1)
+    npu_ms, _ = bench(tp._C.convolution_overrideable, ov_x, ov_w, ov_b, *ov_args)
+    cpu_ms, _ = bench(tp._C.convolution_overrideable, ov_x.cpu(), ov_w.cpu(),
+                      ov_b.cpu(), *ov_args)
+    report("convolution_overrideable(8,64,56,56)", npu_ms, cpu_ms)
+
+    ip_rows = list(range(512))
+    ip_index = tp.tensor(ip_rows, dtype=tp.int64)
+    ip_vals = tp.randn(512, 1024, device="npu")
+    ip_base = tp.zeros(4096, 1024, device="npu")
+    npu_ms, _ = bench(tp._C._index_put_impl_, ip_base, [ip_index.to("npu")], ip_vals,
+                      False, False)
+    cpu_ms, _ = bench(tp._C._index_put_impl_, ip_base.cpu(), [ip_index], ip_vals.cpu(),
+                      False, False)
+    report("_index_put_impl_(4096,1024)", npu_ms, cpu_ms)
+
     vm = tp.randn(2048, 2048, device="npu")
     vm_cpu = vm.cpu()
     npu_ms, _ = bench(tp.var_mean, vm)
