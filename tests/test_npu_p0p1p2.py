@@ -3176,6 +3176,59 @@ def test_conv3d_backward():
           tp._C.conv3d_grad_bias(dy, x, w, *args), 1e-4, "conv3d grad bias")
 
 
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float16, 4e-3)])
+def test_conv_transpose_backward(dtype, tol):
+    # A transposed convolution spreads the input over the kernel, so the
+    # gradient of the input is the forward convolution of the output gradient.
+    # The weight carries (C_in, C_out, k...) here, inverted against conv2d.
+    x = rand(2, 3, 8, 9, dtype=dtype)
+    w = rand(3, 4, 3, 2, seed=1, dtype=dtype)
+    out = tp._C.conv_transpose2d(x, w, None, [2, 2], [0, 0], [0, 0], 1, [1, 1])
+    dy = rand(*out.shape, seed=2, dtype=dtype)
+    args = ([2, 2], [0, 0], [0, 0], 1, [1, 1])
+    close(tp._C.conv_transpose2d_grad_input(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv_transpose2d_grad_input(dy, x, w, *args), tol,
+          "conv_transpose2d grad input")
+    close(tp._C.conv_transpose2d_grad_weight(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv_transpose2d_grad_weight(dy, x, w, *args), tol,
+          "conv_transpose2d grad weight")
+    close(tp._C.conv_transpose2d_grad_bias(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv_transpose2d_grad_bias(dy, x, w, *args), tol,
+          "conv_transpose2d grad bias")
+
+
+def test_conv_transpose1d_and_3d_backward():
+    x = rand(2, 4, 10)
+    w = rand(4, 6, 3, seed=1)
+    out = tp._C.conv_transpose1d(x, w, None, [2], [0], [0], 1, [1])
+    dy = rand(*out.shape, seed=2)
+    args = ([2], [0], [0], 1, [1])
+    close(tp._C.conv_transpose1d_grad_input(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv_transpose1d_grad_input(dy, x, w, *args), 1e-4,
+          "conv_transpose1d grad input")
+    close(tp._C.conv_transpose1d_grad_weight(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv_transpose1d_grad_weight(dy, x, w, *args), 1e-4,
+          "conv_transpose1d grad weight")
+    close(tp._C.conv_transpose1d_grad_bias(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv_transpose1d_grad_bias(dy, x, w, *args), 1e-4,
+          "conv_transpose1d grad bias")
+
+    x3 = rand(1, 3, 5, 6, 7)
+    w3 = rand(3, 4, 2, 2, 2, seed=1)
+    out3 = tp._C.conv_transpose3d(x3, w3, None, [1, 1, 1], [0, 0, 0], [0, 0, 0], 1, [1, 1, 1])
+    dy3 = rand(*out3.shape, seed=2)
+    args3 = ([1, 1, 1], [0, 0, 0], [0, 0, 0], 1, [1, 1, 1])
+    close(tp._C.conv_transpose3d_grad_input(dy3.to("npu"), x3.to("npu"), w3.to("npu"), *args3),
+          tp._C.conv_transpose3d_grad_input(dy3, x3, w3, *args3), 1e-4,
+          "conv_transpose3d grad input")
+    close(tp._C.conv_transpose3d_grad_weight(dy3.to("npu"), x3.to("npu"), w3.to("npu"), *args3),
+          tp._C.conv_transpose3d_grad_weight(dy3, x3, w3, *args3), 1e-4,
+          "conv_transpose3d grad weight")
+    close(tp._C.conv_transpose3d_grad_bias(dy3.to("npu"), x3.to("npu"), w3.to("npu"), *args3),
+          tp._C.conv_transpose3d_grad_bias(dy3, x3, w3, *args3), 1e-4,
+          "conv_transpose3d grad bias")
+
+
 def test_convolution_backward():
     x = rand(2, 3, 8, 9)
     w = rand(4, 3, 3, 2, seed=1)
