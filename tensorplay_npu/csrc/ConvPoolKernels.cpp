@@ -1448,6 +1448,37 @@ Tensor adaptive_max_pool2d_backward_kernel(const Tensor& grad_output, const Tens
     return dx;
 }
 
+// The indices-carrying backward reads the positions the forward reported, so
+// the pool does not have to be recomputed.
+Tensor adaptive_max_pool2d_with_indices_backward_kernel(
+    const Tensor& grad_output, const Tensor& input, const std::vector<int64_t>& output_size,
+    const Tensor& indices) {
+    static const OpApi api("aclnnAdaptiveMaxPool2dBackward");
+    const bool narrow_indices =
+        indices.dtype() == DType::Int32 || indices.dtype() == DType::Int64;
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 4 ||
+        output_size.size() != 2 || has_negative_stride(input) ||
+        has_negative_stride(grad_output) || !grad_output.device().is_privateuse1() ||
+        grad_output.dtype() != input.dtype() || grad_output.dim() != 4 ||
+        !indices.device().is_privateuse1() || !narrow_indices || !api.valid()) {
+        return cpu_fallback::Kernel<"adaptive_max_pool2d_with_indices_backward",
+                                    sig::adaptive_max_pool2d_with_indices_backward>::call(
+            grad_output, input, output_size, indices);
+    }
+    const int index = index_of(input.device());
+    Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
+    if (dx.numel() == 0) return dx;
+    const Tensor idx = indices.dtype() == DType::Int32 ? indices
+                                                      : cast_on_device(indices, DType::Int32);
+    AclArgs args;
+    const AclTensorRef dyr = args.tensor_format(grad_output, ACL_FORMAT_NCHW);
+    const AclTensorRef xr = args.tensor_format(input, ACL_FORMAT_NCHW);
+    const AclTensorRef idxr = args.tensor_format(idx, ACL_FORMAT_NCHW);
+    const AclTensorRef dxr = args.tensor_format(dx, ACL_FORMAT_NCHW);
+    api.run(index, dyr, xr, idxr, dxr);
+    return dx;
+}
+
 Tensor adaptive_max_pool3d_backward_kernel(const Tensor& grad_output, const Tensor& input,
                                            const Tensor& indices) {
     static const OpApi api("aclnnAdaptiveMaxPool3dBackward");
@@ -2262,6 +2293,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("adaptive_max_pool2d_backward",
            static_cast<sig::adaptive_max_pool2d_backward*>(
                &adaptive_max_pool2d_backward_kernel));
+    m.impl("adaptive_max_pool2d_with_indices_backward",
+           static_cast<sig::adaptive_max_pool2d_with_indices_backward*>(
+               &adaptive_max_pool2d_with_indices_backward_kernel));
     m.impl("adaptive_max_pool1d",
            static_cast<sig::adaptive_max_pool1d*>(&adaptive_max_pool1d_kernel));
     m.impl("adaptive_max_pool3d",
