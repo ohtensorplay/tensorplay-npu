@@ -14,6 +14,7 @@
 #include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "OutWrite.h"
+#include "TpxOps.h"
 #include "Utils.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
@@ -1532,6 +1533,94 @@ Tensor compute_linear_combination_kernel(const Tensor& input, const Tensor& coef
     return out.device().is_privateuse1() ? out : host();
 }
 
+// -- grouped matrix product -------------------------------------------------
+
+namespace ops = tensorplay::tpx::ops;
+
+const OpApi& grouped_matmul_api() {
+    static const OpApi api("aclnnGroupedMatmulV5");
+    return api;
+}
+
+// One matrix of M rows on the left, a group of weight matrices on the right,
+// and the cumulative row starts of each group.  The launch reads every
+// optional list as empty and writes the single output.
+Tensor grouped_mm_kernel(const Tensor& self, const Tensor& mat2, const Tensor& offs) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"grouped_mm", sig::grouped_mm>::call(self, mat2, offs);
+    };
+    if (!self.device().is_privateuse1() || !mat2.device().is_privateuse1() ||
+        !offs.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        mat2.dtype() != self.dtype() || self.dim() != 2 || mat2.dim() != 3 ||
+        offs.dim() != 1 || self.size(1) != mat2.size(1) || offs.size(0) != mat2.size(0) ||
+        (offs.dtype() != DType::Int32 && offs.dtype() != DType::Int64) ||
+        self.size(0) == 0 || has_negative_stride(self) || has_negative_stride(mat2) ||
+        has_negative_stride(offs) || !grouped_matmul_api().valid()) {
+        return host();
+    }
+    const int index = index_of(self.device());
+    const int64_t M = self.size(0);
+    const int64_t N = mat2.size(2);
+    Tensor out = empty_on({M, N}, self.dtype(), index);
+    Tensor group_list = cast_on_device(offs, DType::Int64);
+    const std::vector<Tensor> xs = {self.contiguous()};
+    const std::vector<Tensor> weights = {mat2.contiguous()};
+    const std::vector<Tensor> none;
+    const std::vector<Tensor> results = {out};
+    AclArgs args;
+    const AclTensorListRef xr = args.tensor_list(xs);
+    const AclTensorListRef wr = args.tensor_list(weights);
+    const AclTensorListRef br = args.tensor_list(none);
+    const AclTensorListRef scr = args.tensor_list(none);
+    const AclTensorListRef ofr = args.tensor_list(none);
+    const AclTensorListRef asr = args.tensor_list(none);
+    const AclTensorListRef aor = args.tensor_list(none);
+    const AclTensorListRef ptr = args.tensor_list(none);
+    const AclTensorRef glr = args.tensor_format(group_list, ACL_FORMAT_ND);
+    const AclTensorListRef air = args.tensor_list(none);
+    const AclTensorListRef aqsr = args.tensor_list(none);
+    const AclTensorListRef aqor = args.tensor_list(none);
+    const AclIntArrayRef tuning = args.ints({});
+    const AclTensorListRef resr = args.tensor_list(results);
+    const AclTensorListRef actr = args.tensor_list(none);
+    const AclTensorListRef dqr = args.tensor_list(none);
+    // Split along the row axis, cumulative group list, no activation.
+    grouped_matmul_api().run(index, xr, wr, br, scr, ofr, asr, aor, ptr, glr, air, aqsr, aqor,
+                             static_cast<int64_t>(3), static_cast<int64_t>(0),
+                             static_cast<int64_t>(0), static_cast<int64_t>(0), tuning, resr,
+                             actr, dqr);
+    return out;
+}
+
+// -- principal square root of a symmetric matrix ----------------------------
+
+// The square root is rebuilt from the singular value decomposition of the
+// symmetric matrix: for a symmetric operand the signed eigenvalue is the
+// singular value times the inner product of the two singular directions, and
+// the clamped square roots recombine into U diag(sqrt) V^T.
+Tensor linalg_matrix_sqrth_kernel(const Tensor& self) {
+    auto host = [&] { return cpu_fallback::Kernel<"linalg_matrix_sqrth",
+                                                  sig::linalg_matrix_sqrth>::call(self); };
+    if (!self.device().is_privateuse1() || self.dtype() != DType::Float32 ||
+        self.dim() < 2 || self.dim() > 8 || self.size(-1) != self.size(-2) ||
+        self.numel() == 0 || has_negative_stride(self)) {
+        return host();
+    }
+    const Tensor lower = ops::tril(self, 0);
+    const Tensor a = ops::add(lower, ops::transpose(ops::tril(self, -1), -2, -1), Scalar(1));
+    auto svd = ops::_linalg_svd(a, false, true, std::nullopt);
+    const Tensor& u = std::get<0>(svd);
+    const Tensor& s = std::get<1>(svd);
+    const Tensor& vh = std::get<2>(svd);
+    const Tensor signs =
+        ops::sum(ops::mul(u, ops::transpose(vh, -2, -1)), {-2}, false, DType::Undefined);
+    const Tensor sqrt_eigvals = ops::sqrt(ops::clamp_min(ops::mul(s, signs), Scalar(0)));
+    const Tensor rebuilt = ops::matmul(ops::mul(u, ops::unsqueeze(sqrt_eigvals, -2)), vh);
+    // The reconstruction is symmetric up to round-off; make it exact.
+    const Tensor symmetric = ops::add(rebuilt, ops::transpose(rebuilt, -2, -1), Scalar(1));
+    return ops::mul(symmetric, Scalar(0.5));
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
@@ -1540,6 +1629,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("addmm", static_cast<sig::addmm*>(&addmm_kernel));
     m.impl("addmm_", static_cast<sig::addmm_*>(&addmm__kernel));
     m.impl("matmul", static_cast<sig::matmul*>(&matmul_kernel));
+    m.impl("grouped_mm", static_cast<sig::grouped_mm*>(&grouped_mm_kernel));
+    m.impl("linalg_matrix_sqrth",
+           static_cast<sig::linalg_matrix_sqrth*>(&linalg_matrix_sqrth_kernel));
     m.impl("linear", static_cast<sig::linear*>(&linear_kernel));
     m.impl("dot", static_cast<sig::dot*>(&dot_kernel));
     m.impl("vdot", static_cast<sig::vdot*>(&vdot_kernel));
