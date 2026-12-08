@@ -1070,6 +1070,31 @@ def main():
     cpu_ms, _ = bench(tp.linalg_matrix_rank, rk_cpu)
     report("linalg_matrix_rank(1024x128x128)", npu_ms, cpu_ms)
 
+    ps = tp.rand(4096, 256, device="npu").mul(2)
+    pt = tp.rand(4096, 256, device="npu").mul(3)
+    ps_cpu, pt_cpu = ps.cpu(), pt.cpu()
+    npu_ms, _ = bench(tp.poisson_nll_loss, ps, pt, log_input=False, full=True,
+                      reduction=1)
+    cpu_ms, _ = bench(tp.poisson_nll_loss, ps_cpu, pt_cpu, log_input=False, full=True,
+                      reduction=1)
+    report("poisson_nll_loss(4096x256)", npu_ms, cpu_ms)
+
+    ml = tp.randn(2048, 4096, device="npu")
+    mt = tp.rand(2048, 4096, device="npu").round()
+    ml_cpu, mt_cpu = ml.cpu(), mt.cpu()
+    npu_ms, _ = bench(tp.multilabel_soft_margin_loss, ml, mt, 1)
+    cpu_ms, _ = bench(tp.multilabel_soft_margin_loss, ml_cpu, mt_cpu, 1)
+    report("multilabel_soft_margin_loss(2048x4096)", npu_ms, cpu_ms)
+
+    ta = tp.randn(4096, 256, device="npu")
+    tbb = tp.randn(4096, 256, device="npu")
+    tc = tp.randn(4096, 256, device="npu")
+    ta_cpu, tbb_cpu, tc_cpu = ta.cpu(), tbb.cpu(), tc.cpu()
+    npu_ms, _ = bench(tp.triplet_margin_loss, ta, tbb, tc, 1.0, 2.0, 1e-6, True, 1)
+    cpu_ms, _ = bench(tp.triplet_margin_loss, ta_cpu, tbb_cpu, tc_cpu, 1.0, 2.0, 1e-6,
+                      True, 1)
+    report("triplet_margin_loss(4096x256)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

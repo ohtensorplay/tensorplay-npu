@@ -4370,3 +4370,76 @@ def test_linalg_matrix_rank_tolerance_forms():
         assert got.cpu().tolist() == tp.linalg_matrix_rank(x, tol=tol).tolist()
     got = tp.linalg_matrix_rank(x.to("npu"), atol=tp.tensor(1e-4), rtol=tp.tensor(0.0))
     assert got.cpu().tolist() == tp.linalg_matrix_rank(x, atol=1e-4, rtol=0.0).tolist()
+
+
+# -- P74: Poisson, multilabel and triplet losses ------------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_poisson_nll_loss(dtype, tol):
+    x = rand(4, 8, seed=83, dtype=dtype)
+    t = tp.rand(4, 8, dtype=dtype).mul(3)
+    for log_input in (True, False):
+        for full in (True, False):
+            for reduction in (0, 1, 2):
+                want = tp.poisson_nll_loss(x, t, log_input=log_input, full=full,
+                                           reduction=reduction)
+                close(tp.poisson_nll_loss(x.to("npu"), t.to("npu"), log_input=log_input,
+                                          full=full, reduction=reduction),
+                      want, tol, f"poisson_nll_loss log_input={log_input} "
+                      f"full={full} reduction={reduction}")
+                close(tp.tp_poisson_nll_loss(x.to("npu"), t.to("npu"), log_input, full,
+                                             1e-8, reduction),
+                      want, tol, "tp_poisson_nll_loss")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_poisson_nll_loss_backward(dtype, tol):
+    x = rand(4, 8, seed=84, dtype=dtype)
+    t = tp.rand(4, 8, dtype=dtype).mul(3)
+    for log_input in (True, False):
+        for reduction in (0, 1, 2):
+            g = rand(4, 8, seed=85, dtype=dtype) if reduction == 0 else \
+                tp.tensor(0.7, dtype=dtype)
+            want = tp.tp_poisson_nll_loss_backward(g, x, t, log_input, False, 1e-8,
+                                                   reduction)
+            close(tp.tp_poisson_nll_loss_backward(g.to("npu"), x.to("npu"), t.to("npu"),
+                                                  log_input, False, 1e-8, reduction),
+                  want, tol, f"tp_poisson_nll_loss_backward log_input={log_input} "
+                  f"reduction={reduction}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_multilabel_soft_margin_loss(dtype, tol):
+    x = rand(3, 5, 6, seed=86, dtype=dtype)
+    t = tp.rand(3, 5, 6, dtype=dtype).round()
+    for reduction in (0, 1, 2):
+        close(tp.multilabel_soft_margin_loss(x.to("npu"), t.to("npu"), reduction),
+              tp.multilabel_soft_margin_loss(x, t, reduction), tol,
+              f"multilabel_soft_margin_loss reduction={reduction}")
+        g = rand(3, 5, seed=87, dtype=dtype) if reduction == 0 else \
+            tp.tensor(0.6, dtype=dtype)
+        close(tp.multilabel_soft_margin_loss_backward(
+                  g.to("npu"), x.to("npu"), t.to("npu"), reduction),
+              tp.multilabel_soft_margin_loss_backward(g, x, t, reduction), tol,
+              f"multilabel_soft_margin_loss_backward reduction={reduction}")
+        close(tp.multilabel_soft_margin_loss_target_backward(
+                  g.to("npu"), x.to("npu"), t.to("npu"), reduction),
+              tp.multilabel_soft_margin_loss_target_backward(g, x, t, reduction), tol,
+              f"multilabel_soft_margin_loss_target_backward reduction={reduction}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("p", [2.0, 1.0, float("inf")])
+def test_triplet_margin_loss(dtype, tol, p):
+    a = rand(4, 8, seed=88, dtype=dtype)
+    b = rand(4, 8, seed=89, dtype=dtype)
+    c = rand(4, 8, seed=90, dtype=dtype)
+    for swap in (False, True):
+        for reduction in (0, 1, 2):
+            want = tp.triplet_margin_loss(a, b, c, margin=1.0, p=p, eps=1e-6,
+                                          swap=swap, reduction=reduction)
+            got = tp.triplet_margin_loss(a.to("npu"), b.to("npu"), c.to("npu"),
+                                         margin=1.0, p=p, eps=1e-6, swap=swap,
+                                         reduction=reduction)
+            close(got, want, tol, f"triplet_margin_loss p={p} swap={swap} "
+                  f"reduction={reduction}")
