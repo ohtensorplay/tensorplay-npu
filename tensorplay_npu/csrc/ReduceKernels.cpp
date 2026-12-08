@@ -217,6 +217,50 @@ Tensor nansum_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool k
     return reduced(self, out, dim, keepdim, ReduceMode::Nansum);
 }
 
+// -- nanmean ----------------------------------------------------------------
+
+// Half-wide floats reduce in their own lane after widening to float32, which
+// is the accumulation type the device operators take.
+bool is_narrow_float(DType dtype) {
+    return dtype == DType::Float16 || dtype == DType::BFloat16;
+}
+
+// The mean over the elements that are not NaN: the NaN-skipping sum divided by
+// the number of entries that survived it, and an all-NaN slice answers NaN.
+// The count is accumulated in the same floating lane as the sum, so the two
+// reductions share a type and no integer reduction is involved.
+Tensor nanmean_kernel(const Tensor& self, std::optional<int64_t> dim, bool keepdim,
+                      std::optional<DType> dtype) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"nanmean", sig::nanmean>::call(self, dim, keepdim, dtype);
+    };
+    const DType acc =
+        dtype.value_or(is_narrow_float(self.dtype()) ? DType::Float32 : self.dtype());
+    const bool native = self.device().is_privateuse1() && is_native_float(self.dtype()) &&
+                        is_native_float(acc) && self.numel() > 0 &&
+                        self.dim() <= kMaxAclDims && !has_negative_stride(self);
+    if (!native) return host();
+    std::vector<int64_t> dims;
+    if (dim) {
+        if (*dim < -self.dim() || *dim >= self.dim()) return host();
+        dims.push_back(*dim);
+    } else {
+        for (int64_t d = 0; d < self.dim(); ++d) dims.push_back(d);
+    }
+    const Tensor x = compute_operand(self, acc);
+    const Tensor total = x.nansum(dims, keepdim);
+    const Tensor present = cast_on_device(x.isnan().logical_not(), acc);
+    const Tensor count = present.sum(dims, keepdim, acc);
+    const Tensor quot = total.div(count);
+    // A slice that held only NaN entries has a zero denominator, which the
+    // quotient above turned into not-a-number already; the fill keeps that
+    // answer explicit for lanes the division may have left alone.
+    const Tensor filled =
+        quot.masked_fill(count.eq(Scalar(0.0)), Scalar(std::numeric_limits<double>::quiet_NaN()));
+    const DType out = dtype.value_or(self.dtype());
+    return filled.dtype() == out ? filled : cast_on_device(filled, out);
+}
+
 int64_t softmax_axis(const Tensor& self, int64_t dim) {
     const int64_t nd = self.dim() == 0 ? 1 : self.dim();
     const int64_t axis = dim < 0 ? dim + nd : dim;
@@ -913,6 +957,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
     m.impl("mean", static_cast<sig::mean*>(&mean_kernel));
     m.impl("mean.dim", static_cast<sig::mean__dim*>(&mean_dim_kernel));
     m.impl("nansum", static_cast<sig::nansum*>(&nansum_kernel));
+    m.impl("nanmean", static_cast<sig::nanmean*>(&nanmean_kernel));
     m.impl("softmax", static_cast<sig::softmax*>(&softmax_dtype_kernel));
     m.impl("log_softmax", static_cast<sig::log_softmax*>(&log_softmax_dtype_kernel));
     m.impl("_softmax", static_cast<sig::_softmax*>(&softmax_kernel));
