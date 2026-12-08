@@ -969,6 +969,122 @@ std::tuple<Tensor, Tensor, Tensor> native_batch_norm_backward_kernel(
             output_mask[2] ? grad_bias : Tensor()};
 }
 
+// -- batch normalization, distributed backward -------------------------------
+
+const OpApi& batch_norm_reduce_backward_api() {
+    static const OpApi api("aclnnBatchNormReduceBackward");
+    return api;
+}
+
+const OpApi& batch_norm_elemt_backward_api() {
+    static const OpApi api("aclnnBatchNormElemtBackward");
+    return api;
+}
+
+// The channel reductions the distributed backward pass needs: the sums of the
+// gradient and of the gradient times the centred input, which also yield the
+// parameter gradients.  Each result is produced only when its mask bit is
+// set, and an unrequested result stays undefined.
+std::tuple<Tensor, Tensor, Tensor, Tensor> batch_norm_backward_reduce_kernel(
+    const Tensor& grad_out, const Tensor& input, const Tensor& mean, const Tensor& invstd,
+    const std::optional<Tensor>& weight, bool input_g, bool weight_g, bool bias_g) {
+    bool native = native_float_on_device(input) && input.is_contiguous() &&
+                  native_float_on_device(grad_out) && grad_out.dtype() == input.dtype() &&
+                  grad_out.is_contiguous() && grad_out.sizes() == input.sizes() &&
+                  input.dim() >= 2 && input.dim() <= kMaxAclDims && input.numel() > 0;
+    int64_t channels = 0;
+    const DType stats = batch_norm_stats_dtype(input.dtype());
+    if (native) {
+        channels = input.sizes()[1];
+        const Device device = input.device();
+        native = channel_vector(std::optional<Tensor>(mean), channels, stats, device) &&
+                 channel_vector(std::optional<Tensor>(invstd), channels, stats, device) &&
+                 (!weight.has_value() || !weight->defined() ||
+                  channel_vector(weight, channels, input.dtype(), device)) &&
+                 batch_norm_reduce_backward_api().valid();
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"batch_norm_backward_reduce",
+                                    sig::batch_norm_backward_reduce>::call(
+            grad_out, input, mean, invstd, weight, input_g, weight_g, bias_g);
+    }
+    const int index = index_of(input.device());
+    const Tensor sum_dy = input_g ? empty_on({channels}, stats, index) : Tensor();
+    const Tensor sum_dy_xmu = input_g ? empty_on({channels}, stats, index) : Tensor();
+    const Tensor grad_weight = weight_g ? empty_on({channels}, input.dtype(), index) : Tensor();
+    const Tensor grad_bias = bias_g ? empty_on({channels}, input.dtype(), index) : Tensor();
+    const std::optional<Tensor> sum_opt = input_g ? std::optional<Tensor>(sum_dy) : std::nullopt;
+    const std::optional<Tensor> sum_xmu_opt =
+        input_g ? std::optional<Tensor>(sum_dy_xmu) : std::nullopt;
+    const std::optional<Tensor> weight_grad_opt =
+        weight_g ? std::optional<Tensor>(grad_weight) : std::nullopt;
+    const std::optional<Tensor> bias_grad_opt =
+        bias_g ? std::optional<Tensor>(grad_bias) : std::nullopt;
+    AclArgs args;
+    const AclTensorRef gr = args.tensor(grad_out);
+    const AclTensorRef ir = args.tensor(input);
+    const AclTensorRef mr = args.tensor(mean);
+    const AclTensorRef vr = args.tensor(invstd);
+    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
+    const AclMaybeTensorRef sr = args.maybe_tensor(sum_opt);
+    const AclMaybeTensorRef sxr = args.maybe_tensor(sum_xmu_opt);
+    const AclMaybeTensorRef gwr = args.maybe_tensor(weight_grad_opt);
+    const AclMaybeTensorRef gbr = args.maybe_tensor(bias_grad_opt);
+    batch_norm_reduce_backward_api().run(index, gr, ir, mr, vr, wr, input_g, weight_g, bias_g,
+                                         sr, sxr, gwr, gbr);
+    return {sum_dy, sum_dy_xmu, grad_weight, grad_bias};
+}
+
+// The elementwise stage of the distributed backward pass, turning the
+// reductions into the input gradient.  ``count`` holds the element counts the
+// reductions were taken over, summed into one divisor.
+Tensor batch_norm_backward_elemt_kernel(
+    const Tensor& grad_out, const Tensor& input, const Tensor& mean, const Tensor& invstd,
+    const std::optional<Tensor>& weight, const Tensor& sum_dy, const Tensor& sum_dy_xmu,
+    const Tensor& count) {
+    bool native = native_float_on_device(input) && input.is_contiguous() &&
+                  native_float_on_device(grad_out) && grad_out.dtype() == input.dtype() &&
+                  grad_out.is_contiguous() && grad_out.sizes() == input.sizes() &&
+                  input.dim() >= 2 && input.dim() <= kMaxAclDims && input.numel() > 0 &&
+                  count.device() == input.device() && count.numel() > 0;
+    int64_t channels = 0;
+    const DType stats = batch_norm_stats_dtype(input.dtype());
+    if (native) {
+        channels = input.sizes()[1];
+        const Device device = input.device();
+        native = channel_vector(std::optional<Tensor>(mean), channels, stats, device) &&
+                 channel_vector(std::optional<Tensor>(invstd), channels, stats, device) &&
+                 channel_vector(std::optional<Tensor>(sum_dy), channels, stats, device) &&
+                 channel_vector(std::optional<Tensor>(sum_dy_xmu), channels, stats, device) &&
+                 (!weight.has_value() || !weight->defined() ||
+                  channel_vector(weight, channels, input.dtype(), device)) &&
+                 batch_norm_elemt_backward_api().valid();
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"batch_norm_backward_elemt",
+                                    sig::batch_norm_backward_elemt>::call(
+            grad_out, input, mean, invstd, weight, sum_dy, sum_dy_xmu, count);
+    }
+    const int index = index_of(input.device());
+    // The divisor is read as floating point, whatever form the caller kept
+    // the counts in.
+    const Tensor count_f = cast_on_device(count, DType::Float32);
+    const Tensor count_c = count_f.is_contiguous() ? count_f : contiguous_on_device(count_f);
+    Tensor grad_input = empty_on(input.sizes().vec(), input.dtype(), index);
+    AclArgs args;
+    const AclTensorRef gr = args.tensor(grad_out);
+    const AclTensorRef ir = args.tensor(input);
+    const AclTensorRef mr = args.tensor(mean);
+    const AclTensorRef vr = args.tensor(invstd);
+    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
+    const AclTensorRef sr = args.tensor(sum_dy);
+    const AclTensorRef sxr = args.tensor(sum_dy_xmu);
+    const AclTensorRef cr = args.tensor(count_c);
+    const AclTensorRef gxr = args.tensor(grad_input);
+    batch_norm_elemt_backward_api().run(index, gr, ir, mr, vr, wr, sr, sxr, cr, gxr);
+    return grad_input;
+}
+
 const OpApi& nll_loss_api() {
     static const OpApi api("aclnnNLLLoss");
     return api;
@@ -1360,6 +1476,10 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUNormalizationKernels) {
            static_cast<sig::batch_norm_gather_stats_with_counts*>(&batch_norm_gather_stats_kernel));
     m.impl("native_batch_norm_backward",
            static_cast<sig::native_batch_norm_backward*>(&native_batch_norm_backward_kernel));
+    m.impl("batch_norm_backward_reduce",
+           static_cast<sig::batch_norm_backward_reduce*>(&batch_norm_backward_reduce_kernel));
+    m.impl("batch_norm_backward_elemt",
+           static_cast<sig::batch_norm_backward_elemt*>(&batch_norm_backward_elemt_kernel));
     m.impl("group_norm", static_cast<sig::group_norm*>(&group_norm_kernel));
     m.impl("group_norm_backward",
            static_cast<sig::group_norm_backward*>(&group_norm_backward_kernel));

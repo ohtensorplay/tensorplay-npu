@@ -1647,6 +1647,19 @@ Tensor embedding_dense_backward_kernel(const Tensor& grad_output, const Tensor& 
     return out;
 }
 
+// The dispatcher-facing lookup gradient: the dense accumulation above covers
+// the default case, while sparse gradients keep their host path.
+Tensor embedding_backward_kernel(const Tensor& grad_output, const Tensor& indices,
+                                 int64_t num_weights, int64_t padding_idx,
+                                 bool scale_grad_by_freq, bool sparse) {
+    if (sparse) {
+        return cpu_fallback::Kernel<"embedding_backward", sig::embedding_backward>::call(
+            grad_output, indices, num_weights, padding_idx, scale_grad_by_freq, sparse);
+    }
+    return embedding_dense_backward_kernel(grad_output, indices, num_weights, padding_idx,
+                                           scale_grad_by_freq);
+}
+
 // -- grid sampling -----------------------------------------------------------
 
 Tensor grid_sampler_2d_kernel(const Tensor& input, const Tensor& grid,
@@ -2286,6 +2299,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("embedding", static_cast<sig::embedding*>(&embedding_kernel));
     m.impl("embedding_dense_backward",
            static_cast<sig::embedding_dense_backward*>(&embedding_dense_backward_kernel));
+    m.impl("embedding_backward",
+           static_cast<sig::embedding_backward*>(&embedding_backward_kernel));
     m.impl("grid_sampler_2d", static_cast<sig::grid_sampler_2d*>(&grid_sampler_2d_kernel));
     m.impl("grid_sampler_2d_backward",
            static_cast<sig::grid_sampler_2d_backward*>(&grid_sampler_2d_backward_kernel));
