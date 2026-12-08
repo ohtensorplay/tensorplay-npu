@@ -4702,3 +4702,81 @@ def test_cholesky_solve_helper(upper):
     close(tp._C._cholesky_solve_helper(rhs.to("npu"), triangle.to("npu"), upper),
           tp._C._cholesky_solve_helper(rhs, triangle, upper), 1e-4,
           f"_cholesky_solve_helper upper={upper}")
+
+
+# -- P79: native norm, trapezoid adjoint and the fused pointwise forms --------
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float16, 4e-3)])
+@pytest.mark.parametrize("shape", [(5,), (3, 4), (2, 3, 4)])
+@pytest.mark.parametrize("p", [1.0, 2.0, 3.0, float("inf")])
+def test_native_norm(dtype, tol, shape, p):
+    x = rand(*shape, seed=130, dtype=dtype)
+    close(tp._C.native_norm(x.to("npu"), p), tp.norm(x, p), tol,
+          f"native_norm {shape} p={p}")
+
+
+def test_native_norm_default_order():
+    x = rand(4, 6, seed=131, dtype=tp.float32)
+    close(tp._C.native_norm(x.to("npu"), 2.0), tp.norm(x, 2.0), 1e-4, "native_norm default")
+
+
+def test_native_norm_zero_dim():
+    x = tp.tensor(-3.5)
+    close(tp._C.native_norm(x.to("npu"), 2.0), tp.tensor(3.5), 1e-6, "native_norm 0-d")
+
+
+@pytest.mark.parametrize("dim,keepdim", [([0], False), ([-1], True), ([0, 1], False)])
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float16, 4e-3)])
+def test_native_norm_dim(dim, keepdim, dtype, tol):
+    x = rand(3, 4, seed=132, dtype=dtype)
+    got = tp._C.native_norm(x.to("npu"), 2.0, dim, keepdim, None)
+    want = tp.linalg.vector_norm(x, 2.0, dim=dim, keepdim=keepdim)
+    close(got, want, tol, f"native_norm dim={dim} keepdim={keepdim}")
+    got = tp._C.native_norm(x.to("npu"), 1.0, dim, keepdim, tp.float32)
+    want = tp.linalg.vector_norm(x.to(tp.float32), 1.0, dim=dim, keepdim=keepdim)
+    close(got, want, tol, f"native_norm dtype dim={dim}")
+
+
+@pytest.mark.parametrize("ysizes,dim", [((4,), 0), ((4, 3), 0), ((3, 4), 1),
+                                        ((2, 3, 4), 1), ((2, 3, 4), -2)])
+@pytest.mark.parametrize("spacing", ["dx", "x1", "xfull"])
+def test_trapezoid_backward(ysizes, dim, spacing):
+    axis = dim + len(ysizes) if dim < 0 else dim
+    grad_shape = list(ysizes)
+    grad_shape.pop(axis)
+    grad = rand(*grad_shape, seed=133)
+    x = None
+    if spacing == "x1":
+        x = rand(ysizes[axis], seed=134)
+    elif spacing == "xfull":
+        x = rand(*ysizes, seed=135)
+    got = tp._C._trapezoid_backward(grad.to("npu"), None if x is None else x.to("npu"),
+                                    list(ysizes), 1.5, dim)
+    want = tp._C._trapezoid_backward(grad, x, list(ysizes), 1.5, dim)
+    close(got, want, 1e-5, f"_trapezoid_backward {ysizes} dim={dim} {spacing}")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float16, 4e-3)])
+def test_fused_mul_add(dtype, tol):
+    a = rand(3, 4, seed=136, dtype=dtype)
+    b = rand(3, 4, seed=137, dtype=dtype)
+    c = rand(4, seed=138, dtype=dtype)
+    got = tp._C.fused_mul_add(a.to("npu"), b.to("npu"), c.to("npu"))
+    close(got, a.mul(b).add(c), tol, "fused_mul_add")
+    got = tp._C.fused_mul_add(a.to("npu"), 2.0, 3.0)
+    close(got, a.mul(2.0).add(3.0), tol, "fused_mul_add scalar")
+
+
+def test_float_power_inplace():
+    base = tp.rand(3, 4, seed=139).add(0.1)
+    exponent = tp.rand(3, 4, seed=140).add(0.1)
+    whole = base.float_power(2.0)
+    got = base.to("npu")
+    got.float_power_(2.0)
+    assert got.dtype == tp.float32
+    close(got, whole, 1e-5, "float_power_ scalar")
+    whole = base.float_power(exponent)
+    got = base.to("npu")
+    got.float_power_(exponent.to("npu"))
+    assert got.dtype == tp.float32
+    close(got, whole, 1e-5, "float_power_ tensor")

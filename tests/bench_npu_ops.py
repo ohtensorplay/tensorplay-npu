@@ -1193,6 +1193,33 @@ def main():
     cpu_ms, _ = bench(tp._C._convert_indices_from_coo_to_csr, ci_cpu, 4096)
     report("_convert_indices_from_coo_to_csr(100000, 4096)", npu_ms, cpu_ms)
 
+    nn_x = tp.randn(1024, 1024, device="npu")
+    nn_x_cpu = nn_x.cpu()
+    npu_ms, _ = bench(tp._C.native_norm, nn_x, 2.0)
+    cpu_ms, _ = bench(tp.norm, nn_x_cpu, 2.0)
+    report("native_norm(1024x1024)", npu_ms, cpu_ms)
+
+    tb_g = tp.randn(1024, device="npu")
+    tb_x = tp.randn(1025, device="npu")
+    tb_g_cpu, tb_x_cpu = tb_g.cpu(), tb_x.cpu()
+    npu_ms, _ = bench(tp._C._trapezoid_backward, tb_g, tb_x, [1024, 1025], 1.0, 1)
+    cpu_ms, _ = bench(tp._C._trapezoid_backward, tb_g_cpu, tb_x_cpu, [1024, 1025], 1.0, 1)
+    report("_trapezoid_backward(1024x1025)", npu_ms, cpu_ms)
+
+    fma_a = tp.randn(1024, 1024, device="npu")
+    fma_b = tp.randn(1024, 1024, device="npu")
+    fma_c = tp.randn(1024, device="npu")
+    fma_a_cpu, fma_b_cpu, fma_c_cpu = fma_a.cpu(), fma_b.cpu(), fma_c.cpu()
+    npu_ms, _ = bench(tp._C.fused_mul_add, fma_a, fma_b, fma_c)
+    cpu_ms, _ = bench(tp._C.fused_mul_add, fma_a_cpu, fma_b_cpu, fma_c_cpu)
+    report("fused_mul_add(1024x1024)", npu_ms, cpu_ms)
+
+    fp_base = tp.rand(1024, 1024, device="npu").add(0.1)
+    fp_base_cpu = fp_base.cpu()
+    npu_ms, _ = bench(lambda: fp_base.float_power_(1.0))
+    cpu_ms, _ = bench(lambda: fp_base_cpu.float_power_(1.0))
+    report("float_power_(1024x1024)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
