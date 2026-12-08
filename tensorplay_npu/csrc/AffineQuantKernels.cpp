@@ -236,6 +236,79 @@ Tensor quantize_affine_kernel(const Tensor& self, const std::vector<int64_t>& bl
     return out;
 }
 
+// -- float8 scale selection -------------------------------------------------
+
+double float8_max_value(DType dtype) {
+    switch (dtype) {
+        case DType::Float8_e4m3fn: return 448.0;
+        case DType::Float8_e4m3fnuz: return 240.0;
+        case DType::Float8_e5m2: return 57344.0;
+        case DType::Float8_e5m2fnuz: return 57344.0;
+        default:
+            TP_THROW(TypeError, "float8 quantization requires a float8 dtype, got ",
+                     toString(dtype));
+    }
+}
+
+// The per-block scale that maps the block's largest magnitude onto the
+// representable range: the magnitude is folded over the within-block axes of
+// the tiled view, bounded by the requested window, and divided by the type's
+// maximum.  Every step runs on the device; only shapes are inspected on the
+// host.
+Tensor choose_scale_float8_kernel(const Tensor& self,
+                                  const std::vector<int64_t>& block_size,
+                                  DType float8_dtype,
+                                  std::optional<double> hp_value_lb,
+                                  std::optional<double> hp_value_ub) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"choose_scale_float8", sig::choose_scale_float8>::call(
+            self, block_size, float8_dtype, hp_value_lb, hp_value_ub);
+    };
+    if (!self.device().is_privateuse1() ||
+        !(self.dtype() == DType::Float32 || self.dtype() == DType::Float16 ||
+          self.dtype() == DType::BFloat16) ||
+        has_negative_stride(self) || self.dim() > 4 || !isFloat8Type(float8_dtype)) {
+        return host();
+    }
+    const int64_t dim = self.dim();
+    if (static_cast<int64_t>(block_size.size()) != dim) {
+        TP_THROW(ValueError, "choose_scale_float8: block_size rank must match the input rank");
+    }
+    std::vector<int64_t> blocks(static_cast<size_t>(dim));
+    std::vector<int64_t> per_dim(static_cast<size_t>(dim));
+    for (int64_t d = 0; d < dim; ++d) {
+        if (block_size[d] <= 0 || self.size(d) % block_size[d] != 0) {
+            TP_THROW(ValueError, "choose_scale_float8: input size must be divisible by "
+                       "block_size along every dimension");
+        }
+        blocks[d] = block_size[d];
+        per_dim[d] = self.size(d) / block_size[d];
+    }
+    const int64_t index = index_of(self.device());
+    Tensor out = empty_on(per_dim, DType::Float32, index);
+    if (self.numel() == 0) return out;
+    std::vector<int64_t> tiled;
+    std::vector<int64_t> reduced;
+    tiled.reserve(static_cast<size_t>(2 * dim));
+    for (int64_t d = 0; d < dim; ++d) {
+        tiled.push_back(per_dim[d]);
+        tiled.push_back(blocks[d]);
+        reduced.push_back(2 * d + 1);
+    }
+    const Tensor x = cast_on_device(self.contiguous(), DType::Float32);
+    Tensor folded = Tensor::amax(x.reshape(tiled).abs(), reduced, true);
+    folded = folded.reshape(per_dim);
+    if (hp_value_lb.has_value()) {
+        folded = folded.clamp(std::optional<Scalar>(Scalar(*hp_value_lb)), std::nullopt);
+    }
+    if (hp_value_ub.has_value()) {
+        folded = folded.clamp(std::nullopt, std::optional<Scalar>(Scalar(*hp_value_ub)));
+    }
+    Tensor scale = folded.div(Scalar(float8_max_value(float8_dtype)));
+    if (!scale.device().is_privateuse1()) return host();
+    return scale;
+}
+
 }  // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUAffineQuantKernels) {
@@ -243,6 +316,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUAffineQuantKernels) {
            static_cast<sig::quantize_affine*>(&quantize_affine_kernel));
     m.impl("dequantize_affine",
            static_cast<sig::dequantize_affine*>(&dequantize_affine_kernel));
+    m.impl("choose_scale_float8",
+           static_cast<sig::choose_scale_float8*>(&choose_scale_float8_kernel));
 }
 
 }  // namespace npu
