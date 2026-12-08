@@ -114,3 +114,34 @@ def test_deform_conv2d_no_bias():
         stride, padding, dilation, groups, groups, False)
     want = tp._C.conv2d(x, w, None, stride, padding, dilation, groups)
     close(got, want, 1e-4, "deform_conv2d no bias")
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+def test_deform_conv2d_backward(groups):
+    n, c, h, wd = 2, 4, 6, 6
+    kh, kw = 3, 3
+    oc = 4
+    stride = [1, 1]
+    padding = [1, 1]
+    dilation = [1, 1]
+    oh = out_size(h, kh, stride[0], padding[0], dilation[0])
+    ow = out_size(wd, kw, stride[1], padding[1], dilation[1])
+    offset_groups = groups
+
+    x = rand(n, c, h, wd, seed=10)
+    w = rand(oc, c // groups, kh, kw, seed=11)
+    b = rand(oc, seed=12)
+    offset = rand(n, 2 * offset_groups * kh * kw, oh, ow, seed=13) * 0.5
+    mask = tp.zeros((n, 1), dtype=tp.float32)
+    grad_output = rand(n, oc, oh, ow, seed=14)
+    output_mask = [1, 1, 1, 0, 1]
+
+    got = tp._C.deform_conv2d_backward(
+        grad_output.to("npu"), x.to("npu"), w.to("npu"), offset.to("npu"),
+        mask.to("npu"), b.to("npu"), stride, padding, dilation,
+        groups, offset_groups, False, output_mask)
+    want = tp._C.deform_conv2d_backward(
+        grad_output, x, w, offset, mask, b, stride, padding, dilation,
+        groups, offset_groups, False, output_mask)
+    for i in (0, 1, 2, 4):
+        close(got[i], want[i], 1e-4, f"deform_conv2d_backward output {i} groups={groups}")
