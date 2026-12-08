@@ -1037,6 +1037,21 @@ def main():
     cpu_ms, _ = bench(tp.trapezoid, tr_cpu, dx=0.5)
     report("trapezoid(4096x256)", npu_ms, cpu_ms)
 
+    sbg = tp.randn(4096, 1024, device="npu")
+    sbu = tp.randn(4096, 1024, device="npu")
+    sbd = tp.randn(4096, 1024, device="npu")
+    sbg_cpu, sbu_cpu, sbd_cpu = sbg.cpu(), sbu.cpu(), sbd.cpu()
+    npu_ms, _ = bench(tp.silu_mul_backward, sbd, sbg, sbu)
+    cpu_ms, _ = bench(tp.silu_mul_backward, sbd_cpu, sbg_cpu, sbu_cpu)
+    report("silu_mul_backward(4096x1024)", npu_ms, cpu_ms)
+
+    hl_a = tp.randn(4096, 256, device="npu")
+    hl_b = tp.randn(4096, 256, device="npu")
+    hl_a_cpu, hl_b_cpu = hl_a.cpu(), hl_b.cpu()
+    npu_ms, _ = bench(tp.huber_loss, hl_a, hl_b, reduction=1, delta=1.0)
+    cpu_ms, _ = bench(tp.huber_loss, hl_a_cpu, hl_b_cpu, reduction=1, delta=1.0)
+    report("huber_loss(4096x256)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

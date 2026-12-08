@@ -4250,3 +4250,65 @@ def test_nuclear_norm():
     close(tp.nuclear_norm(x.to("npu")), tp.nuclear_norm(x), 1e-4, "nuclear_norm")
     close(tp.nuclear_norm(x.to("npu"), True), tp.nuclear_norm(x, True), 1e-4,
           "nuclear_norm keepdim")
+
+
+# -- P72: SiLU backward and the huber / margin losses ------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_silu_products_backward(dtype, tol):
+    grad = rand(8, 16, seed=64, dtype=dtype)
+    gate = rand(8, 16, seed=65, dtype=dtype)
+    up = rand(8, 16, seed=66, dtype=dtype)
+    want_gate, want_up = tp.silu_mul_backward(grad, gate, up)
+    got_gate, got_up = tp.silu_mul_backward(grad.to("npu"), gate.to("npu"), up.to("npu"))
+    close(got_gate, want_gate, tol, "silu_mul_backward gate")
+    close(got_up, want_up, tol, "silu_mul_backward up")
+    want_packed = tp.silu_and_mul_backward(grad, tp.cat((gate, up), dim=1))
+    got_packed = tp.silu_and_mul_backward(grad.to("npu"),
+                                          tp.cat((gate, up), dim=1).to("npu"))
+    close(got_packed, want_packed, tol, "silu_and_mul_backward")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_huber_loss(dtype, tol):
+    a = rand(4, 8, seed=67, dtype=dtype)
+    b = rand(4, 8, seed=68, dtype=dtype)
+    for reduction in (0, 1, 2):
+        for delta in (0.5, 1.0, 2.0):
+            want = tp.huber_loss(a, b, reduction=reduction, delta=delta)
+            got = tp.huber_loss(a.to("npu"), b.to("npu"), reduction=reduction, delta=delta)
+            close(got, want, tol, f"huber_loss reduction={reduction} delta={delta}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_huber_loss_backward(dtype, tol):
+    a = rand(4, 8, seed=69, dtype=dtype)
+    b = rand(4, 8, seed=70, dtype=dtype)
+    for reduction in (0, 1, 2):
+        g = tp.tensor(0.7, dtype=dtype) if reduction else rand(4, 8, seed=71, dtype=dtype)
+        want = tp.huber_loss_backward(g, a, b, reduction, 1.0)
+        got = tp.huber_loss_backward(g.to("npu"), a.to("npu"), b.to("npu"), reduction, 1.0)
+        close(got, want, tol, f"huber_loss_backward reduction={reduction}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_margin_ranking_loss(dtype, tol):
+    a = rand(4, 6, seed=72, dtype=dtype)
+    b = rand(4, 6, seed=73, dtype=dtype)
+    t = rand(4, 6, seed=74, dtype=dtype)
+    for reduction in (0, 1, 2):
+        want = tp.margin_ranking_loss(a, b, t, margin=1.5, reduction=reduction)
+        got = tp.margin_ranking_loss(a.to("npu"), b.to("npu"), t.to("npu"), margin=1.5,
+                                     reduction=reduction)
+        close(got, want, tol, f"margin_ranking_loss reduction={reduction}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_hinge_embedding_loss(dtype, tol):
+    x = rand(4, 6, seed=75, dtype=dtype)
+    t = tp.sign(rand(4, 6, seed=76, dtype=dtype))
+    for reduction in (0, 1, 2):
+        want = tp.hinge_embedding_loss(x, t, margin=2.0, reduction=reduction)
+        got = tp.hinge_embedding_loss(x.to("npu"), t.to("npu"), margin=2.0,
+                                      reduction=reduction)
+        close(got, want, tol, f"hinge_embedding_loss reduction={reduction}")
