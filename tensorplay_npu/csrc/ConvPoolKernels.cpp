@@ -326,6 +326,37 @@ TP_NPU_CONV_GRAD(conv3d_grad_weight, 1)
 TP_NPU_CONV_GRAD(conv3d_grad_bias, 2)
 #undef TP_NPU_CONV_GRAD
 
+// The transposed convolution walks the operands in the other direction, so its
+// gradients reuse the same backward launch with the transposed flag set.  As
+// before, the mask names which of the three gradients the caller wants and the
+// rest are scratch.
+#define TP_NPU_CONV_TRANSPOSE_GRAD(NAME, WANT)                                    \
+    Tensor NAME##_kernel(const Tensor& grad_output, const Tensor& input,           \
+                         const Tensor& weight, const std::vector<int64_t>& stride, \
+                         const std::vector<int64_t>& padding,                      \
+                         const std::vector<int64_t>& output_padding, int64_t groups, \
+                         const std::vector<int64_t>& dilation) {                   \
+        if (!conv_backward_operands(grad_output, input, weight, groups)) {         \
+            return cpu_fallback::Kernel<#NAME, sig::NAME>::call(                   \
+                grad_output, input, weight, stride, padding, output_padding, groups, \
+                dilation);                                                         \
+        }                                                                          \
+        return std::get<WANT>(conv_backward_launch(                                 \
+            grad_output, input, weight, {}, stride, padding, dilation, true,        \
+            output_padding, groups, {WANT == 0, WANT == 1, WANT == 2}));            \
+    }
+
+TP_NPU_CONV_TRANSPOSE_GRAD(conv_transpose1d_grad_input, 0)
+TP_NPU_CONV_TRANSPOSE_GRAD(conv_transpose1d_grad_weight, 1)
+TP_NPU_CONV_TRANSPOSE_GRAD(conv_transpose1d_grad_bias, 2)
+TP_NPU_CONV_TRANSPOSE_GRAD(conv_transpose2d_grad_input, 0)
+TP_NPU_CONV_TRANSPOSE_GRAD(conv_transpose2d_grad_weight, 1)
+TP_NPU_CONV_TRANSPOSE_GRAD(conv_transpose2d_grad_bias, 2)
+TP_NPU_CONV_TRANSPOSE_GRAD(conv_transpose3d_grad_input, 0)
+TP_NPU_CONV_TRANSPOSE_GRAD(conv_transpose3d_grad_weight, 1)
+TP_NPU_CONV_TRANSPOSE_GRAD(conv_transpose3d_grad_bias, 2)
+#undef TP_NPU_CONV_TRANSPOSE_GRAD
+
 std::tuple<Tensor, Tensor, Tensor> convolution_backward_kernel(
     const Tensor& grad_output, const Tensor& input, const Tensor& weight,
     const std::optional<std::vector<int64_t>>& bias_sizes, const std::vector<int64_t>& stride,
@@ -2372,6 +2403,24 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("conv3d_grad_input", static_cast<sig::conv3d_grad_input*>(&conv3d_grad_input_kernel));
     m.impl("conv3d_grad_weight", static_cast<sig::conv3d_grad_weight*>(&conv3d_grad_weight_kernel));
     m.impl("conv3d_grad_bias", static_cast<sig::conv3d_grad_bias*>(&conv3d_grad_bias_kernel));
+    m.impl("conv_transpose1d_grad_input",
+           static_cast<sig::conv_transpose1d_grad_input*>(&conv_transpose1d_grad_input_kernel));
+    m.impl("conv_transpose1d_grad_weight",
+           static_cast<sig::conv_transpose1d_grad_weight*>(&conv_transpose1d_grad_weight_kernel));
+    m.impl("conv_transpose1d_grad_bias",
+           static_cast<sig::conv_transpose1d_grad_bias*>(&conv_transpose1d_grad_bias_kernel));
+    m.impl("conv_transpose2d_grad_input",
+           static_cast<sig::conv_transpose2d_grad_input*>(&conv_transpose2d_grad_input_kernel));
+    m.impl("conv_transpose2d_grad_weight",
+           static_cast<sig::conv_transpose2d_grad_weight*>(&conv_transpose2d_grad_weight_kernel));
+    m.impl("conv_transpose2d_grad_bias",
+           static_cast<sig::conv_transpose2d_grad_bias*>(&conv_transpose2d_grad_bias_kernel));
+    m.impl("conv_transpose3d_grad_input",
+           static_cast<sig::conv_transpose3d_grad_input*>(&conv_transpose3d_grad_input_kernel));
+    m.impl("conv_transpose3d_grad_weight",
+           static_cast<sig::conv_transpose3d_grad_weight*>(&conv_transpose3d_grad_weight_kernel));
+    m.impl("conv_transpose3d_grad_bias",
+           static_cast<sig::conv_transpose3d_grad_bias*>(&conv_transpose3d_grad_bias_kernel));
     m.impl("conv3d", static_cast<sig::conv3d*>(&conv3d_kernel));
     m.impl("max_pool2d", static_cast<sig::max_pool2d*>(&max_pool2d_kernel));
     m.impl("max_pool2d_with_indices",
