@@ -1309,6 +1309,31 @@ Tensor multi_dot_kernel(const std::vector<Tensor>& tensors) {
     return result.reshape(output_shape);
 }
 
+// Each output row is one coefficient row applied to the input's first axis:
+// the two operands flatten to a matrix product whose rows are the outputs.
+Tensor compute_linear_combination_kernel(const Tensor& input, const Tensor& coefficients) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"_compute_linear_combination",
+                                    sig::_compute_linear_combination>::call(input, coefficients);
+    };
+    if (!input.device().is_privateuse1() || !coefficients.device().is_privateuse1() ||
+        !is_native_float(input.dtype()) || input.dim() < 1 || coefficients.dim() != 2 ||
+        coefficients.size(1) != input.size(0) || coefficients.size(0) == 0 ||
+        input.numel() == 0 || has_negative_stride(input) ||
+        has_negative_stride(coefficients)) {
+        return host();
+    }
+    const Tensor coeffs = compute_operand(coefficients, input.dtype());
+    const int64_t rows = input.size(0);
+    const Tensor flat = input.reshape({rows, input.numel() / rows});
+    const Tensor product = coeffs.mm(flat);
+    if (!product.device().is_privateuse1()) return host();
+    std::vector<int64_t> shape = input.sizes().vec();
+    shape[0] = coefficients.size(0);
+    const Tensor out = product.reshape(shape);
+    return out.device().is_privateuse1() ? out : host();
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
@@ -1329,6 +1354,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("linalg_cholesky_ex",
            static_cast<sig::linalg_cholesky_ex*>(&linalg_cholesky_ex_kernel));
     m.impl("cholesky_solve", static_cast<sig::cholesky_solve*>(&cholesky_solve_kernel));
+    m.impl("_cholesky_solve_helper",
+           static_cast<sig::_cholesky_solve_helper*>(&cholesky_solve_kernel));
     m.impl("cholesky_inverse", static_cast<sig::cholesky_inverse*>(&cholesky_inverse_kernel));
     m.impl("matrix_power", static_cast<sig::matrix_power*>(&matrix_power_kernel));
     m.impl("linalg_matrix_power",
@@ -1339,6 +1366,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("linalg_solve_triangular",
            static_cast<sig::linalg_solve_triangular*>(&solve_triangular_kernel));
     m.impl("linalg_multi_dot", static_cast<sig::linalg_multi_dot*>(&multi_dot_kernel));
+    m.impl("_compute_linear_combination",
+           static_cast<sig::_compute_linear_combination*>(&compute_linear_combination_kernel));
     m.impl("cross", static_cast<sig::cross*>(&cross_kernel));
     m.impl("linalg_qr", static_cast<sig::linalg_qr*>(&linalg_qr_kernel));
     m.impl("svd", static_cast<sig::svd*>(&svd_kernel));
