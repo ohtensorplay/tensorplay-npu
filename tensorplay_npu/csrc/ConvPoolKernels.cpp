@@ -89,6 +89,73 @@ Tensor conv2d_relu_kernel(const Tensor& input, const Tensor& weight,
     return out.device().is_privateuse1() ? out : host();
 }
 
+// -- deformable conv2d ------------------------------------------------------
+
+const OpApi& deform_conv2d_api() {
+    static const OpApi api("aclnnDeformableConv2d");
+    return api;
+}
+
+// Sampling positions are read per output element with bilinear weights the
+// offset tensor encodes.  That tensor carries the horizontal and vertical
+// shifts in its channel axis.  A separate mask would first have to be packed
+// into those channels, which one descriptor cannot express, so the masked
+// spelling keeps the host result.
+Tensor deform_conv2d_kernel(const Tensor& input, const Tensor& weight, const Tensor& offset,
+                            const Tensor& mask, const std::optional<Tensor>& bias,
+                            const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+                            const std::vector<int64_t>& dilation, int64_t groups,
+                            int64_t offset_groups, bool use_mask) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"deform_conv2d", sig::deform_conv2d>::call(
+            input, weight, offset, mask, bias, stride, padding, dilation, groups, offset_groups,
+            use_mask);
+    };
+    if (!input.device().is_privateuse1() || !weight.device().is_privateuse1() ||
+        !offset.device().is_privateuse1() ||
+        (bias.has_value() && bias->defined() && !bias->device().is_privateuse1()) ||
+        !is_native_float(input.dtype()) || input.dtype() != weight.dtype() ||
+        input.dtype() != offset.dtype() || input.dim() != 4 || weight.dim() != 4 ||
+        offset.dim() != 4 || has_negative_stride(input) || has_negative_stride(weight) ||
+        has_negative_stride(offset) || use_mask || !deform_conv2d_api().valid()) {
+        return host();
+    }
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    const int64_t N = input.sizes()[0];
+    const int64_t C_in = input.sizes()[1];
+    const int64_t C_out = weight.sizes()[0];
+    const int64_t kH = weight.sizes()[2];
+    const int64_t kW = weight.sizes()[3];
+    const int64_t H_out = offset.sizes()[2];
+    const int64_t W_out = offset.sizes()[3];
+    if (weight.sizes()[1] * groups != C_in || offset.sizes()[1] != offset_groups * 2 * kH * kW) {
+        return host();
+    }
+    const std::vector<int64_t> out_shape = {N, C_out, H_out, W_out};
+    Tensor out = empty_on(out_shape, dtype, index);
+    if (out.numel() == 0) return out;
+    const std::vector<int64_t> deformed_shape = {N, C_in, H_out * kH, W_out * kW};
+    Tensor deformed = empty_on(deformed_shape, dtype, index);
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCHW);
+    const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCHW);
+    const AclTensorRef ofr = args.tensor_format(offset, ACL_FORMAT_NCHW);
+    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclIntArrayRef ksr = args.ints({kH, kW});
+    const AclIntArrayRef strr = args.ints(stride);
+    const AclIntArrayRef padr = args.ints(padding);
+    const AclIntArrayRef dilr = args.ints(dilation);
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
+    const AclTensorRef defr = args.tensor_format(deformed, ACL_FORMAT_NCHW);
+    deform_conv2d_api().run(index, ir, wr, ofr, br, ksr, strr, padr, dilr, groups, offset_groups,
+                            false, outr, defr);
+    // The deformed view is a scratch output the launch only writes; keep it
+    // alive until the launch has read it back.
+    synchronize(index);
+    return out;
+}
+
 // -- depthwise conv2d -------------------------------------------------------
 
 // One filter run per input channel, so the weight keeps a singleton input
@@ -2388,6 +2455,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("conv_transpose3d", static_cast<sig::conv_transpose3d*>(&conv_transpose3d_kernel));
     m.impl("conv2d", static_cast<sig::conv2d*>(&conv2d_kernel));
     m.impl("conv2d_relu", static_cast<sig::conv2d_relu*>(&conv2d_relu_kernel));
+    m.impl("deform_conv2d", static_cast<sig::deform_conv2d*>(&deform_conv2d_kernel));
     m.impl("_conv_depthwise2d", static_cast<sig::_conv_depthwise2d*>(&conv_depthwise2d_kernel));
     m.impl("convolution_backward",
            static_cast<sig::convolution_backward*>(&convolution_backward_kernel));
