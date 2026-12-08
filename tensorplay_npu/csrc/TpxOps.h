@@ -18,9 +18,48 @@ namespace ops {
 
 Tensor add(const Tensor& self, const Tensor& other, Scalar alpha);
 Tensor add(const Tensor& self, Scalar other, Scalar alpha);
+Tensor sub(const Tensor& self, const Tensor& other, Scalar alpha);
+Tensor sub(const Tensor& self, Scalar other, Scalar alpha);
 Tensor mul(const Tensor& self, const Tensor& other);
 Tensor mul(const Tensor& self, Scalar other);
 Tensor div(const Tensor& self, const Tensor& other);
+Tensor relu(const Tensor& self);
+Tensor relu6(const Tensor& self);
+Tensor leaky_relu(const Tensor& self, Scalar negative_slope);
+Tensor elu(const Tensor& self, Scalar alpha, Scalar scale, Scalar input_scale);
+Tensor hardswish(const Tensor& self);
+Tensor hardsigmoid(const Tensor& self);
+Tensor clamp(const Tensor& self, std::optional<Scalar> min, std::optional<Scalar> max);
+Tensor conv1d(const Tensor& input, const Tensor& weight, const std::optional<Tensor>& bias,
+              const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+              const std::vector<int64_t>& dilation, int64_t groups);
+Tensor conv2d(const Tensor& input, const Tensor& weight, const std::optional<Tensor>& bias,
+              const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+              const std::vector<int64_t>& dilation, int64_t groups);
+Tensor conv3d(const Tensor& input, const Tensor& weight, const std::optional<Tensor>& bias,
+              const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+              const std::vector<int64_t>& dilation, int64_t groups);
+Tensor max_pool2d(const Tensor& self, const std::vector<int64_t>& kernel_size,
+                  const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+                  const std::vector<int64_t>& dilation, bool ceil_mode);
+Tensor max_pool3d(const Tensor& self, const std::vector<int64_t>& kernel_size,
+                  const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+                  const std::vector<int64_t>& dilation, bool ceil_mode);
+Tensor linear(const Tensor& input, const Tensor& weight, const std::optional<Tensor>& bias);
+Tensor batch_norm(const Tensor& input, const std::optional<Tensor>& weight,
+                  const std::optional<Tensor>& bias, const std::optional<Tensor>& running_mean,
+                  const std::optional<Tensor>& running_var, bool training, double momentum,
+                  double eps);
+Tensor layer_norm(const Tensor& input, const std::vector<int64_t>& normalized_shape,
+                  const std::optional<Tensor>& weight, const std::optional<Tensor>& bias,
+                  double eps);
+Tensor group_norm(const Tensor& input, int64_t num_groups,
+                  const std::optional<Tensor>& weight, const std::optional<Tensor>& bias,
+                  double eps);
+Tensor instance_norm(const Tensor& input, const std::optional<Tensor>& weight,
+                     const std::optional<Tensor>& bias, const std::optional<Tensor>& running_mean,
+                     const std::optional<Tensor>& running_var, bool use_input_stats,
+                     double momentum, double eps);
 Tensor neg(const Tensor& self);
 Tensor sigmoid(const Tensor& self);
 Tensor tanh(const Tensor& self);
@@ -49,7 +88,6 @@ Tensor sum(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim, DT
 Tensor mean(const Tensor& self, DType dtype);
 Tensor where(const Tensor& condition, const Tensor& self, const Tensor& other);
 Tensor eq(const Tensor& self, Scalar other);
-Tensor zeros_like(const Tensor& self, DType dtype);
 std::tuple<Tensor, Tensor> _ctc_loss(const Tensor& log_probs, const Tensor& targets,
                                      const Tensor& input_lengths,
                                      const Tensor& target_lengths, int64_t blank,
