@@ -615,6 +615,40 @@ def main():
                       attn_mask=mask_cpu)
     report("sdpa mask (4,8,256,32)", npu_ms, cpu_ms)
 
+    scan = tp.randn(2048, 2048, device="npu")
+    scan_cpu = scan.cpu()
+    npu_ms, _ = bench(tp.cumsum_, scan, 1)
+    cpu_ms, _ = bench(tp.cumsum_, scan_cpu, 1)
+    report("cumsum_ 2048x2048", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(tp.swish, xa)
+    cpu_ms, _ = bench(tp.swish, xa_cpu)
+    report("swish(8x1024x1024)", npu_ms, cpu_ms)
+
+    dw_x = tp.randn(8, 64, 128, 128, device="npu")
+    dw_w = tp.randn(64, 1, 3, 3, device="npu")
+    dw_b = tp.randn(64, device="npu")
+    dw_x_cpu, dw_w_cpu, dw_b_cpu = dw_x.cpu(), dw_w.cpu(), dw_b.cpu()
+    dw_kwargs = dict(kernel_size=[3, 3], stride=[1, 1], padding=[1, 1], dilation=[1, 1])
+    npu_ms, _ = bench(tp._C._conv_depthwise2d, self=dw_x, weight=dw_w, bias=dw_b, **dw_kwargs)
+    cpu_ms, _ = bench(tp._C._conv_depthwise2d, self=dw_x_cpu, weight=dw_w_cpu,
+                      bias=dw_b_cpu, **dw_kwargs)
+    report("depthwise_conv2d(8,64,128,128)", npu_ms, cpu_ms)
+
+    in_x = tp.randn(8, 32, 64, 64, device="npu")
+    in_w = tp.randn(32, device="npu")
+    in_b = tp.randn(32, device="npu")
+    npu_ms, _ = bench(tp.instance_norm, in_x, in_w, in_b, None, None, True, 0.1, 1e-5)
+    cpu_ms, _ = bench(tp.instance_norm, in_x.cpu(), in_w.cpu(), in_b.cpu(), None, None,
+                      True, 0.1, 1e-5)
+    report("instance_norm(8,32,64,64)", npu_ms, cpu_ms)
+
+    vm = tp.randn(2048, 2048, device="npu")
+    vm_cpu = vm.cpu()
+    npu_ms, _ = bench(tp.var_mean, vm)
+    cpu_ms, _ = bench(tp.var_mean, vm_cpu)
+    report("var_mean(2048x2048)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

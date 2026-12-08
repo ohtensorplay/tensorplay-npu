@@ -3016,3 +3016,102 @@ def test_addmm_inplace(dtype, tol, beta, alpha):
     tp.addmm_(got_t, m1.to("npu"), m2.to("npu"), beta=beta, alpha=alpha)
     tp.addmm_(want_t, m1, m2, beta=beta, alpha=alpha)
     close(got_t, want_t, tol, "addmm_ strided accumulator")
+
+
+# -- P49: writing scans, the linear-unit spelling, the smooth-L1 gradient,
+#    depthwise convolution, the normalized entries and the paired moments -----
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_cumsum_cumprod_inplace(dtype, tol):
+    x = rand(8, 16, dtype=dtype)
+    got = x.to("npu").clone()
+    want = x.clone()
+    tp.cumsum_(got, 1)
+    tp.cumsum_(want, 1)
+    close(got, want, tol, "cumsum_")
+    got = x.to("npu").clone()
+    want = x.clone()
+    tp.cumprod_(got, 0)
+    tp.cumprod_(want, 0)
+    close(got, want, tol, "cumprod_")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_cumsum_inplace_strided(dtype, tol):
+    base = rand(16, 8, dtype=dtype)
+    got = base.to("npu").t()
+    want = base.t()
+    tp.cumsum_(got, 0)
+    tp.cumsum_(want, 0)
+    close(got, want, tol, "cumsum_ transposed")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_swish(dtype, tol):
+    x = rand(8, 16, dtype=dtype).mul(3).sub(1.5)
+    close(tp.swish(x.to("npu")), tp.swish(x), tol, "swish")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_smooth_l1_loss_backward(dtype, tol, reduction):
+    x = rand(8, 16, dtype=dtype)
+    t = rand(8, 16, seed=1, dtype=dtype)
+    code = {"none": 0, "mean": 1, "sum": 2}[reduction]
+    dy = rand(8, 16, seed=2, dtype=dtype) if code == 0 else tp.tensor(1.0).to(dtype)
+    close(tp._C.smooth_l1_loss_backward(dy.to("npu"), x.to("npu"), t.to("npu"), code, 0.5),
+          tp._C.smooth_l1_loss_backward(dy, x, t, code, 0.5), tol,
+          f"smooth_l1_loss backward {reduction}")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float16, 4e-3)])
+@pytest.mark.parametrize("bias", [False, True])
+def test_conv_depthwise2d(dtype, tol, bias):
+    x = rand(2, 3, 8, 9, dtype=dtype)
+    w = rand(3, 1, 3, 2, seed=1, dtype=dtype)
+    b = rand(3, seed=2, dtype=dtype) if bias else None
+    got = tp._C._conv_depthwise2d(self=x.to("npu"), weight=w.to("npu"), kernel_size=[3, 2],
+                                 bias=b.to("npu") if bias else None, stride=[1, 1],
+                                 padding=[1, 2], dilation=[1, 1])
+    want = tp._C._conv_depthwise2d(self=x, weight=w, kernel_size=[3, 2], bias=b,
+                                  stride=[1, 1], padding=[1, 2], dilation=[1, 1])
+    close(got, want, tol, "conv_depthwise2d")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_instance_norm(dtype, tol):
+    x = rand(2, 4, 5, 6, dtype=dtype)
+    w = rand(4, seed=1, dtype=dtype)
+    b = rand(4, seed=2, dtype=dtype)
+    got = tp.instance_norm(x.to("npu"), w.to("npu"), b.to("npu"), None, None, True, 0.1, 1e-5)
+    want = tp.instance_norm(x, w, b, None, None, True, 0.1, 1e-5)
+    close(got, want, tol, "instance_norm")
+    # Without a scale and offset the per-instance statistic alone normalizes.
+    got = tp.instance_norm(x.to("npu"), None, None, None, None, True, 0.1, 1e-5)
+    want = tp.instance_norm(x, None, None, None, None, True, 0.1, 1e-5)
+    close(got, want, tol, "instance_norm without affine parameters")
+
+
+def test_layer_norm_backward():
+    x = rand(4, 5, 6)
+    w = rand(6, seed=1)
+    b = rand(6, seed=2)
+    dy = rand(4, 5, 6, seed=3)
+    got = tp._C.layer_norm_backward(dy.to("npu"), x.to("npu"), [6], w.to("npu"), b.to("npu"),
+                                    1e-5)
+    want = tp._C.layer_norm_backward(dy, x, [6], w, b, 1e-5)
+    for i, name in enumerate(("input", "weight", "bias")):
+        close(got[i], want[i], 1e-5, f"layer_norm backward {name}")
+    got = tp._C.layer_norm_backward(dy.to("npu"), x.to("npu"), [5, 6], None, None, 1e-3)
+    want = tp._C.layer_norm_backward(dy, x, [5, 6], None, None, 1e-3)
+    close(got[0], want[0], 1e-5, "layer_norm backward without affine parameters")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_var_mean_std_mean(dtype, tol):
+    x = rand(8, 16, dtype=dtype)
+    for name, fn in (("var_mean", tp.var_mean), ("std_mean", tp.std_mean)):
+        got = fn(x.to("npu"))
+        want = fn(x)
+        close(got[0], want[0], tol, f"{name} first")
+        close(got[1], want[1], tol, f"{name} second")
