@@ -4052,3 +4052,35 @@ def test_nanmean_all_holes_and_dtype_override():
     got = tp.nanmean(x.to("npu"), 1, dtype=tp.float16)
     assert got.dtype == want.dtype, (got.dtype, want.dtype)
     close_nan(got, want, 4e-3, "nanmean with a pinned dtype")
+
+
+# -- P68: broadcast lists and Vandermonde tables -----------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_broadcast_tensors(dtype, tol):
+    a = rand(3, 1, seed=35, dtype=dtype)
+    b = rand(4, seed=36, dtype=dtype)
+    want = tp.broadcast_tensors(a, b)
+    got = tp.broadcast_tensors(a.to("npu"), b.to("npu"))
+    assert len(got) == len(want)
+    for i, (g, w) in enumerate(zip(got, want)):
+        close(g, w, tol, f"broadcast_tensors[{i}]")
+    # A stretched axis repeats through a zero stride; a source that already
+    # has the common shape keeps its own layout.
+    assert got[0].stride(1) == 0 and got[1].stride(0) == 0
+    c = rand(3, 4, seed=37, dtype=dtype)
+    same = tp.broadcast_tensors(c.to("npu"))
+    assert len(same) == 1 and tuple(same[0].shape) == (3, 4)
+    close(same[0], c, tol, "broadcast_tensors with one operand")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_vander(dtype, tol):
+    x = rand(7, seed=38, dtype=dtype).mul(1.2)
+    for n in (None, 0, 1, 4):
+        for increasing in (False, True):
+            want = tp.vander(x, n, increasing=increasing)
+            got = tp.vander(x.to("npu"), n, increasing=increasing)
+            close(got, want, tol, f"vander n={n} increasing={increasing}")
+    close(tp.linalg_vander(x.to("npu"), N=3), tp.linalg_vander(x, N=3), tol,
+          "linalg_vander")

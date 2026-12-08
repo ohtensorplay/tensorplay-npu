@@ -945,6 +945,19 @@ def main():
     cpu_ms, _ = bench(tp.nanmean, nm_cpu, 1)
     report("nanmean(64,1024) dim=1", npu_ms, cpu_ms)
 
+    bt_a = tp.randn(4096, 1, device="npu")
+    bt_b = tp.randn(4096, device="npu")
+    bt_a_cpu, bt_b_cpu = bt_a.cpu(), bt_b.cpu()
+    npu_ms, _ = bench(tp.broadcast_tensors, bt_a, bt_b)
+    cpu_ms, _ = bench(tp.broadcast_tensors, bt_a_cpu, bt_b_cpu)
+    report("broadcast_tensors(4096x1,4096)", npu_ms, cpu_ms)
+
+    vd = tp.randn(1024, device="npu")
+    vd_cpu = vd.cpu()
+    npu_ms, _ = bench(tp.vander, vd, 64)
+    cpu_ms, _ = bench(tp.vander, vd_cpu, 64)
+    report("vander(1024) N=64", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
