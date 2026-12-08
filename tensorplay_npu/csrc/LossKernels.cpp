@@ -1,13 +1,16 @@
 // Regression losses through the Ascend operator library: smooth L1, L1,
 // mean-squared error backward and the cross-entropy family.
 
+#include <limits>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 #include "AscendOpApi.h"
 #include "AscendTensor.h"
 #include "CpuFallback.h"
 #include "Dispatcher.h"
+#include "TpxOps.h"
 #include "Utils.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
@@ -1095,9 +1098,132 @@ Tensor multi_margin_loss_backward_kernel(const Tensor& grad_output, const Tensor
     return grad.device().is_privateuse1() ? grad : host();
 }
 
+// -- connectionist temporal classification ----------------------------------
+
+namespace ops = tensorplay::tpx::ops;
+
+const OpApi& ctc_loss_api() {
+    static const OpApi api("aclnnCtcLoss");
+    return api;
+}
+
+// The launch reads the sequence lengths as plain integers, so they are read
+// back from wherever the caller placed them.
+std::vector<int64_t> lengths_on_host(const Tensor& lengths) {
+    Tensor host =
+        lengths.device().is_privateuse1() ? lengths.to(Device(DeviceType::CPU)) : lengths;
+    host = host.to(DType::Int64).contiguous();
+    const int64_t* p = host.data_ptr<int64_t>();
+    return std::vector<int64_t>(p, p + host.numel());
+}
+
+std::tuple<Tensor, Tensor> _ctc_loss_kernel(const Tensor& log_probs, const Tensor& targets,
+                                            const Tensor& input_lengths,
+                                            const Tensor& target_lengths, int64_t blank,
+                                            bool zero_infinity) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"_ctc_loss", sig::_ctc_loss>::call(
+            log_probs, targets, input_lengths, target_lengths, blank, zero_infinity);
+    };
+    if (!log_probs.device().is_privateuse1() || !targets.device().is_privateuse1() ||
+        log_probs.dtype() != DType::Float32 || targets.dtype() != DType::Float32 ||
+        (log_probs.dim() != 2 && log_probs.dim() != 3) || targets.dim() != 2 ||
+        has_negative_stride(log_probs) || has_negative_stride(targets) ||
+        !ctc_loss_api().valid()) {
+        return host();
+    }
+    const std::vector<int64_t> il = lengths_on_host(input_lengths);
+    const std::vector<int64_t> tl = lengths_on_host(target_lengths);
+    int64_t max_length = 0;
+    for (int64_t v : tl) max_length = std::max(max_length, v);
+
+    const int64_t T = log_probs.size(0);
+    const int64_t batch = log_probs.dim() == 2 ? 1 : log_probs.size(1);
+    const int64_t tail = 2 * max_length + 1;
+    // The table is padded to a whole number of eight-element lanes.
+    const int64_t tail_aligned = (tail + 7) / 8 * 8;
+    const int index = index_of(log_probs.device());
+    Tensor neg_log_likelihood =
+        empty_on(log_probs.dim() == 2 ? std::vector<int64_t>{}
+                                     : std::vector<int64_t>{batch},
+                 DType::Float32, index);
+    Tensor log_alpha = empty_on({batch, T, tail_aligned}, DType::Float32, index);
+
+    AclArgs args;
+    const AclTensorRef lr = args.tensor_format(log_probs, ACL_FORMAT_ND);
+    const AclTensorRef tr = args.tensor_format(targets, ACL_FORMAT_ND);
+    const AclIntArrayRef ilr = args.ints(il);
+    const AclIntArrayRef tlr = args.ints(tl);
+    const AclTensorRef nllr = args.tensor_format(neg_log_likelihood, ACL_FORMAT_ND);
+    const AclTensorRef lar = args.tensor_format(log_alpha, ACL_FORMAT_ND);
+    ctc_loss_api().run(index, lr, tr, ilr, tlr, blank, zero_infinity, nllr, lar);
+    return {neg_log_likelihood, log_alpha};
+}
+
+// The public entry points reduce the raw per-sequence likelihood: mean divides
+// by the (clamped) target length so an empty target contributes nothing, sum
+// totals, and none leaves the raw values; impossible alignments stay +inf and
+// zero_infinity clears them first.
+Tensor ctc_loss_compose_impl(const Tensor& log_probs, const Tensor& targets,
+                             const Tensor& input_lengths, const Tensor& target_lengths,
+                             int64_t blank, int64_t reduction, bool zero_infinity) {
+    const bool batched = log_probs.dim() == 3;
+    Tensor lp = batched ? log_probs : ops::unsqueeze(log_probs, 1);
+    Tensor res = std::get<0>(
+        ops::_ctc_loss(lp, targets, input_lengths, target_lengths, blank, zero_infinity));
+    if (zero_infinity) {
+        Tensor unreachable = ops::eq(res, Scalar(std::numeric_limits<double>::infinity()));
+        res = ops::where(unreachable, ops::zeros_like(res, DType::Undefined), res);
+    }
+    if (reduction == 1) {
+        Tensor lengths = target_lengths.to(res.device(), res.dtype());
+        return ops::mean(ops::div(res, ops::clamp_min(lengths, Scalar(1))), DType::Undefined);
+    }
+    if (reduction == 2) return ops::sum(res, DType::Undefined);
+    return batched ? res : ops::squeeze(res, 0);
+}
+
+Tensor ctc_loss_intlist_kernel(const Tensor& log_probs, const Tensor& targets,
+                               const std::vector<int64_t>& input_lengths,
+                               const std::vector<int64_t>& target_lengths, int64_t blank,
+                               int64_t reduction, bool zero_infinity) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"ctc_loss.IntList", sig::ctc_loss__IntList>::call(
+            log_probs, targets, input_lengths, target_lengths, blank, reduction,
+            zero_infinity);
+    };
+    if (!log_probs.device().is_privateuse1() || !targets.device().is_privateuse1()) {
+        return host();
+    }
+    const Device device = log_probs.device();
+    Tensor il = Tensor::tensor(input_lengths, DType::Int64, Device(DeviceType::CPU)).to(device);
+    Tensor tl = Tensor::tensor(target_lengths, DType::Int64, Device(DeviceType::CPU)).to(device);
+    return ctc_loss_compose_impl(log_probs, targets, il, tl, blank, reduction, zero_infinity);
+}
+
+Tensor ctc_loss_tensor_kernel(const Tensor& log_probs, const Tensor& targets,
+                              const Tensor& input_lengths, const Tensor& target_lengths,
+                              int64_t blank, int64_t reduction, bool zero_infinity) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"ctc_loss.Tensor", sig::ctc_loss__Tensor>::call(
+            log_probs, targets, input_lengths, target_lengths, blank, reduction,
+            zero_infinity);
+    };
+    if (!log_probs.device().is_privateuse1() || !targets.device().is_privateuse1()) {
+        return host();
+    }
+    return ctc_loss_compose_impl(log_probs, targets, input_lengths, target_lengths, blank,
+                                 reduction, zero_infinity);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
+    m.impl("_ctc_loss", static_cast<sig::_ctc_loss*>(&_ctc_loss_kernel));
+    m.impl("ctc_loss.IntList",
+           static_cast<sig::ctc_loss__IntList*>(&ctc_loss_intlist_kernel));
+    m.impl("ctc_loss.Tensor",
+           static_cast<sig::ctc_loss__Tensor*>(&ctc_loss_tensor_kernel));
     m.impl("smooth_l1_loss", static_cast<sig::smooth_l1_loss*>(&smooth_l1_loss_kernel));
     m.impl("l1_loss", static_cast<sig::l1_loss*>(&l1_loss_kernel));
     m.impl("l1_loss_backward",
