@@ -4136,3 +4136,45 @@ def test_block_diag(dtype, tol):
     want = tp.block_diag(*blocks)
     got = tp.block_diag(*[b.to("npu") for b in blocks])
     close(got, want, tol, "block_diag")
+
+
+# -- P70: reciprocal circular functions and sign copying ---------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_sec_csc_cot(dtype, tol):
+    tp.manual_seed(0)
+    x = tp.rand(8, 16, dtype=dtype).mul(1.2).add(1.25)  # inside [1.25, 2.45]
+    d = x.to("npu")
+    close(tp.sec(d), tp.sec(x), tol, "sec")
+    close(tp.csc(d), tp.csc(x), tol, "csc")
+    close(tp.cot(d), tp.cot(x), tol, "cot")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_entr(dtype, tol):
+    tp.manual_seed(0)
+    x = tp.rand(8, 16, dtype=dtype).abs().add(0.5)
+    close(tp.entr(x.to("npu")), tp.entr(x), tol, "entr")
+    zero = tp.zeros(4, dtype=dtype)
+    close(tp.entr(zero.to("npu")), tp.entr(zero), tol, "entr at zero")
+    below = tp.full((4,), -2.0, dtype=dtype)
+    assert tp.entr(below.to("npu")).cpu().tolist() == [-float("inf")] * 4
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_copysign(dtype, tol):
+    a = rand(4, 4, seed=50, dtype=dtype)
+    b = rand(4, 4, seed=51, dtype=dtype)
+    close(tp.copysign(a.to("npu"), b.to("npu")), tp.copysign(a, b), tol, "copysign")
+    close(tp.copysign(a.to("npu"), -0.0), tp.copysign(a, -0.0), tol,
+          "copysign with a negative zero")
+    close(tp.copysign(a.to("npu"), 3.0), tp.copysign(a, 3.0), tol,
+          "copysign with a positive scalar")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_squared_difference(dtype, tol):
+    a = rand(8, 16, seed=52, dtype=dtype)
+    b = rand(8, 16, seed=53, dtype=dtype)
+    close(tp.squared_difference(a.to("npu"), b.to("npu")), tp.squared_difference(a, b),
+          tol, "squared_difference")

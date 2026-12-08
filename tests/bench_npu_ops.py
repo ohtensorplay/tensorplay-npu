@@ -971,6 +971,33 @@ def main():
     cpu_ms, _ = bench(tp.block_diag, *bd_cpu)
     report("block_diag(4x128x128)", npu_ms, cpu_ms)
 
+    circ = tp.rand(4096, 1024, device="npu").mul(1.2).add(1.25)
+    circ_cpu = circ.cpu()
+    for name in ("sec", "csc", "cot"):
+        op = getattr(tp, name)
+        npu_ms, _ = bench(op, circ)
+        cpu_ms, _ = bench(op, circ_cpu)
+        report(f"{name}(4096x1024)", npu_ms, cpu_ms)
+
+    cs_a = tp.randn(4096, 1024, device="npu")
+    cs_b = tp.randn(4096, 1024, device="npu")
+    cs_a_cpu, cs_b_cpu = cs_a.cpu(), cs_b.cpu()
+    npu_ms, _ = bench(tp.copysign, cs_a, cs_b)
+    cpu_ms, _ = bench(tp.copysign, cs_a_cpu, cs_b_cpu)
+    report("copysign(4096x1024)", npu_ms, cpu_ms)
+
+    sq_b = tp.randn(4096, 1024, device="npu")
+    sq_b_cpu = sq_b.cpu()
+    npu_ms, _ = bench(tp.squared_difference, cs_a, sq_b)
+    cpu_ms, _ = bench(tp.squared_difference, cs_a_cpu, sq_b_cpu)
+    report("squared_difference(4096x1024)", npu_ms, cpu_ms)
+
+    en = tp.rand(4096, 1024, device="npu").add(0.5)
+    en_cpu = en.cpu()
+    npu_ms, _ = bench(tp.entr, en)
+    cpu_ms, _ = bench(tp.entr, en_cpu)
+    report("entr(4096x1024)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
