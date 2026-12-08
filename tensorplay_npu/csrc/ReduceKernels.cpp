@@ -945,6 +945,45 @@ Tensor linalg_norm_ord_str_kernel(const Tensor& self, const std::string& ord,
         self, ord, dim, keepdim, dtype);
 }
 
+// The `powsum` reduction: pow(abs(self), ord) summed over the named dims,
+// keeping them as size one when requested.
+Tensor linalg__powsum_kernel(const Tensor& self, const Scalar& ord,
+                             const std::optional<std::vector<int64_t>>& dim,
+                             bool keepdim, std::optional<DType> dtype) {
+    if (ord.isComplex()) {
+        TP_THROW(TypeError, "linalg power sum order must be real");
+    }
+    const DType out = dtype.value_or(self.dtype());
+    const bool native = self.device().is_privateuse1() &&
+                        self.dim() <= kMaxAclDims &&
+                        is_native_float(self.dtype()) &&
+                        !has_negative_stride(self);
+    if (!native) {
+        return cpu_fallback::Kernel<"linalg__powsum", sig::linalg__powsum>::call(
+            self, ord, dim, keepdim, dtype);
+    }
+    Tensor powers = self.abs().pow(ord);
+    if (!is_native_float(powers.dtype())) {
+        return cpu_fallback::Kernel<"linalg__powsum", sig::linalg__powsum>::call(
+            self, ord, dim, keepdim, dtype);
+    }
+    Tensor result;
+    if (!dim.has_value() || dim->empty()) {
+        if (keepdim) {
+            std::vector<int64_t> all(dim.value_or(std::vector<int64_t>{}));
+            all.clear();
+            for (int64_t d = 0; d < self.dim(); ++d) all.push_back(d);
+            result = powers.sum(all, true, out);
+        } else {
+            result = powers.sum(out);
+        }
+    } else {
+        result = powers.sum(*dim, keepdim, out);
+    }
+    if (result.dtype() != out) result = result.to(out);
+    return result;
+}
+
 // ``self - other`` over the broadcast shape, the operand ``dist`` reduces.
 std::optional<Tensor> broadcast_sub(const Tensor& a, const Tensor& b) {
     static const OpApi api("aclnnSub");
@@ -1205,6 +1244,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
     m.impl("linalg_norm", static_cast<sig::linalg_norm*>(&linalg_norm_kernel));
     m.impl("linalg_norm.ord_str",
            static_cast<sig::linalg_norm__ord_str*>(&linalg_norm_ord_str_kernel));
+    m.impl("linalg__powsum", static_cast<sig::linalg__powsum*>(&linalg__powsum_kernel));
     m.impl("pdist", static_cast<sig::pdist*>(&pdist_kernel));
     m.impl("pairwise_distance", static_cast<sig::pairwise_distance*>(&pairwise_distance_kernel));
     m.impl("sum_squared_error",
