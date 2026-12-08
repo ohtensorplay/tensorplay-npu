@@ -161,6 +161,84 @@ Tensor leaky_relu_backward_kernel(const Tensor& grad_output, const Tensor& self,
     return dx;
 }
 
+// -- rrelu_with_noise --------------------------------------------------------
+
+// The random stream is fixed, matching the other device random operators; the
+// multiplier the operator writes into ``noise`` is what the backward pass
+// multiplies by, so the buffer travels with the result.
+constexpr int64_t kRreluSeed = 67280421310721ULL;
+constexpr int64_t kRreluOffset = 0;
+
+Tensor rrelu_with_noise_kernel(const Tensor& self, Tensor& noise, const Scalar& lower,
+                               const Scalar& upper, bool training,
+                               ::std::optional<Generator> generator) {
+    static const OpApi api("aclnnRReluWithNoise");
+    // The training draw writes one multiplier per input element into the
+    // noise buffer, so that buffer has to be packed and large enough; the
+    // evaluation form never touches it, it only has to be non-empty.
+    const bool noise_ready =
+        training ? (noise.is_contiguous() && noise.numel() >= self.numel())
+                 : noise.numel() > 0;
+    const bool native = native_operand(self) && noise.device().is_privateuse1() &&
+                        noise.dtype() == self.dtype() && noise_ready &&
+                        !generator.has_value() && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"rrelu_with_noise", sig::rrelu_with_noise>::call(
+            self, noise, lower, upper, training, generator);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    const Tensor x = dense(self);
+    const Tensor n = compute_operand(noise, dtype);
+    Tensor out = empty_on(x.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef nr = args.tensor(n);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, nr, args.scalar(lower, dtype), args.scalar(upper, dtype), training,
+            kRreluSeed, kRreluOffset, outr);
+    // Only the training draw records the multipliers; the evaluation mode is
+    // a plain leaky form and leaves the buffer as the caller passed it.
+    if (training && n.unsafeGetTensorImpl() != noise.unsafeGetTensorImpl()) {
+        strided_copy(noise, n);
+    }
+    return out;
+}
+
+Tensor rrelu_with_noise_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                        const Tensor& noise, const Scalar& lower,
+                                        const Scalar& upper, bool training,
+                                        bool self_is_result) {
+    if (!training) {
+        return leaky_relu_backward_kernel(
+            grad_output, self, Scalar((lower.toDouble() + upper.toDouble()) / 2.0),
+            self_is_result);
+    }
+    if (!native_operand(grad_output) || !native_operand(noise) ||
+        grad_output.dtype() != noise.dtype() ||
+        noise.numel() != grad_output.numel()) {
+        return cpu_fallback::Kernel<"rrelu_with_noise_backward",
+                                    sig::rrelu_with_noise_backward>::call(
+            grad_output, self, noise, lower, upper, training, self_is_result);
+    }
+    // The stored multiplier already carries the slope or one, so the gradient
+    // is the incoming one scaled by it elementwise.
+    const Tensor dy = compute_operand(grad_output, grad_output.dtype());
+    const Tensor n = compute_operand(noise, dy.dtype());
+    return dy.mul(n);
+}
+
+// The writing form computes the same result and replaces the caller's buffer;
+// the noise operand comes back filled from the same launch.
+Tensor& rrelu_with_noise__kernel(Tensor& self, Tensor& noise, const Scalar& lower,
+                                 const Scalar& upper, bool training,
+                                 ::std::optional<Generator> generator) {
+    const Tensor out = rrelu_with_noise_kernel(self, noise, lower, upper, training, generator);
+    strided_copy(self, out);
+    return self;
+}
+
 // -- softplus ---------------------------------------------------------------
 
 Tensor softplus_kernel(const Tensor& self, const Scalar& beta, const Scalar& threshold) {
@@ -758,6 +836,10 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUActivationKernels) {
     m.impl("elu", static_cast<sig::elu*>(&elu_kernel));
     m.impl("elu_backward", static_cast<sig::elu_backward*>(&elu_backward_kernel));
     m.impl("leaky_relu", static_cast<sig::leaky_relu*>(&leaky_relu_kernel));
+    m.impl("rrelu_with_noise", static_cast<sig::rrelu_with_noise*>(&rrelu_with_noise_kernel));
+    m.impl("rrelu_with_noise_", static_cast<sig::rrelu_with_noise_*>(&rrelu_with_noise__kernel));
+    m.impl("rrelu_with_noise_backward",
+           static_cast<sig::rrelu_with_noise_backward*>(&rrelu_with_noise_backward_kernel));
     m.impl("leaky_relu_backward",
            static_cast<sig::leaky_relu_backward*>(&leaky_relu_backward_kernel));
     m.impl("softplus", static_cast<sig::softplus*>(&softplus_kernel));
