@@ -71,6 +71,24 @@ Tensor conv2d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
     return out;
 }
 
+// The fused spelling is the convolution followed by the rectifier, so the
+// device path chains the two operators and keeps a missing bias undefined.
+Tensor conv2d_relu_kernel(const Tensor& input, const Tensor& weight,
+                          const std::optional<Tensor>& bias,
+                          const std::vector<int64_t>& stride,
+                          const std::vector<int64_t>& padding,
+                          const std::vector<int64_t>& dilation, int64_t groups) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"conv2d_relu", sig::conv2d_relu>::call(
+            input, weight, bias, stride, padding, dilation, groups);
+    };
+    const Tensor b = bias.has_value() && bias->defined() ? *bias : Tensor();
+    Tensor conv = conv2d_kernel(input, weight, b, stride, padding, dilation, groups);
+    if (!conv.device().is_privateuse1()) return host();
+    Tensor out = conv.relu();
+    return out.device().is_privateuse1() ? out : host();
+}
+
 // -- depthwise conv2d -------------------------------------------------------
 
 // One filter run per input channel, so the weight keeps a singleton input
@@ -2315,6 +2333,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("conv_transpose2d", static_cast<sig::conv_transpose2d*>(&conv_transpose2d_kernel));
     m.impl("conv_transpose3d", static_cast<sig::conv_transpose3d*>(&conv_transpose3d_kernel));
     m.impl("conv2d", static_cast<sig::conv2d*>(&conv2d_kernel));
+    m.impl("conv2d_relu", static_cast<sig::conv2d_relu*>(&conv2d_relu_kernel));
     m.impl("_conv_depthwise2d", static_cast<sig::_conv_depthwise2d*>(&conv_depthwise2d_kernel));
     m.impl("convolution_backward",
            static_cast<sig::convolution_backward*>(&convolution_backward_kernel));
