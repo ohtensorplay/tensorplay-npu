@@ -1621,6 +1621,88 @@ Tensor linalg_matrix_sqrth_kernel(const Tensor& self) {
     return ops::mul(symmetric, Scalar(0.5));
 }
 
+// -- tensor inverse and solve over trailing dimensions ----------------------
+
+// Splitting the rank at ``ind`` turns the operand into the square matrix the
+// trailing block indexes; inverting it and restoring the trailing block in
+// front gives the tensor inverse.
+Tensor linalg_tensorinv_kernel(const Tensor& self, int64_t ind) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"linalg_tensorinv", sig::linalg_tensorinv>::call(self, ind);
+    };
+    if (!self.device().is_privateuse1() ||
+        (self.dtype() != DType::Float32 && self.dtype() != DType::Float16) ||
+        self.dim() == 0 || self.dim() > kMaxAclDims || ind <= 0 || ind > self.dim() ||
+        has_negative_stride(self) || self.numel() == 0) {
+        return host();
+    }
+    const std::vector<int64_t> shape = self.sizes().vec();
+    int64_t front = 1;
+    for (int64_t i = 0; i < ind; ++i) front *= shape[static_cast<size_t>(i)];
+    int64_t tail = 1;
+    for (int64_t i = ind; i < static_cast<int64_t>(shape.size()); ++i)
+        tail *= shape[static_cast<size_t>(i)];
+    if (front == 0 || front != tail) return host();
+    std::vector<int64_t> result_shape(shape.begin() + ind, shape.end());
+    result_shape.insert(result_shape.end(), shape.begin(), shape.begin() + ind);
+    const Tensor matrix = ops::reshape(self, {tail, front});
+    const Tensor inverse = matrix.inverse();
+    if (!inverse.device().is_privateuse1()) return host();
+    return ops::reshape(inverse, result_shape);
+}
+
+// The right-hand side occupies the leading dimensions of the operand; the
+// remaining block is the square matrix to invert, and the product with the
+// flattened right-hand side is reshaped back over that block.
+Tensor linalg_tensorsolve_kernel(const Tensor& self, const Tensor& other,
+                                 const std::optional<std::vector<int64_t>>& dims) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"linalg_tensorsolve", sig::linalg_tensorsolve>::call(
+            self, other, dims);
+    };
+    if (!self.device().is_privateuse1() || !other.device().is_privateuse1() ||
+        self.dtype() != other.dtype() ||
+        (self.dtype() != DType::Float32 && self.dtype() != DType::Float16) ||
+        self.dim() == 0 || self.dim() > kMaxAclDims ||
+        has_negative_stride(self) || has_negative_stride(other) ||
+        self.numel() == 0 || other.numel() == 0) {
+        return host();
+    }
+    Tensor working = self;
+    if (dims.has_value() && !dims->empty()) {
+        const int64_t ndim = self.dim();
+        std::vector<int64_t> normalized;
+        normalized.reserve(dims->size());
+        std::vector<bool> selected(static_cast<size_t>(ndim), false);
+        for (int64_t dim : *dims) {
+            if (dim < 0) dim += ndim;
+            if (dim < 0 || dim >= ndim || selected[static_cast<size_t>(dim)]) return host();
+            selected[static_cast<size_t>(dim)] = true;
+            normalized.push_back(dim);
+        }
+        std::vector<int64_t> destination;
+        destination.reserve(normalized.size());
+        const int64_t first_destination = ndim - static_cast<int64_t>(normalized.size());
+        for (size_t i = 0; i < normalized.size(); ++i)
+            destination.push_back(first_destination + static_cast<int64_t>(i));
+        working = working.movedim(normalized, destination);
+    }
+    if (other.dim() > working.dim()) return host();
+    const std::vector<int64_t> working_shape = working.sizes().vec();
+    const auto split = working_shape.begin() + other.dim();
+    const std::vector<int64_t> result_shape(split, working_shape.end());
+    int64_t result_product = 1;
+    for (int64_t size : result_shape) result_product *= size;
+    if (result_product == 0 || result_product != other.numel()) return host();
+    const Tensor matrix = ops::reshape(working, {result_product, result_product});
+    const Tensor rhs = ops::reshape(other, {result_product});
+    const Tensor inverse = matrix.inverse();
+    if (!inverse.device().is_privateuse1()) return host();
+    const Tensor solved = inverse.mv(rhs);
+    if (!solved.device().is_privateuse1()) return host();
+    return ops::reshape(solved, result_shape);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
@@ -1632,6 +1714,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("grouped_mm", static_cast<sig::grouped_mm*>(&grouped_mm_kernel));
     m.impl("linalg_matrix_sqrth",
            static_cast<sig::linalg_matrix_sqrth*>(&linalg_matrix_sqrth_kernel));
+    m.impl("linalg_tensorinv", static_cast<sig::linalg_tensorinv*>(&linalg_tensorinv_kernel));
+    m.impl("linalg_tensorsolve", static_cast<sig::linalg_tensorsolve*>(&linalg_tensorsolve_kernel));
     m.impl("linear", static_cast<sig::linear*>(&linear_kernel));
     m.impl("dot", static_cast<sig::dot*>(&dot_kernel));
     m.impl("vdot", static_cast<sig::vdot*>(&vdot_kernel));
