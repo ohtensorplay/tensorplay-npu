@@ -401,11 +401,108 @@ std::tuple<Tensor, Tensor> multilabel_margin_loss_forward_kernel(
     return {out, is_target};
 }
 
+// -- huber and margin losses -------------------------------------------------
+
+// A total over the loss plane: the mean or the sum, both of which the device
+// reduction produces in the operand's own type.
+Tensor reduce_plane(const Tensor& loss, int64_t reduction) {
+    if (reduction == 0) return loss;
+    return reduction == 1 ? loss.mean() : loss.sum();
+}
+
+// 0.5 d^2 inside the delta band and delta (|d| - delta/2) outside it.
+Tensor huber_loss_kernel(const Tensor& self, const Tensor& target, int64_t reduction,
+                         double delta) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"huber_loss", sig::huber_loss>::call(self, target, reduction,
+                                                                          delta);
+    };
+    if (!loss_pair(self, target) || !loss_reduction(reduction) || delta <= 0.0 ||
+        self.sizes().vec() != target.sizes().vec() || self.numel() == 0) {
+        return host();
+    }
+    const Tensor diff = self.sub(target);
+    const Tensor magnitude = diff.abs();
+    const Tensor inside = diff.mul(diff).mul(Scalar(0.5));
+    const Tensor outside = magnitude.sub(Scalar(0.5 * delta)).mul(Scalar(delta));
+    const Tensor loss = Tensor::where(magnitude.le(Scalar(delta)), inside, outside);
+    if (!loss.device().is_privateuse1()) return host();
+    const Tensor out = reduce_plane(loss, reduction);
+    return out.device().is_privateuse1() ? out : host();
+}
+
+// The gradient of the same piecewise function, scaled by the mean's divisor.
+Tensor huber_loss_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                  const Tensor& target, int64_t reduction, double delta) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"huber_loss_backward", sig::huber_loss_backward>::call(
+            grad_output, self, target, reduction, delta);
+    };
+    if (!loss_pair(self, target) || !loss_reduction(reduction) || delta <= 0.0 ||
+        self.sizes().vec() != target.sizes().vec() || self.numel() == 0 ||
+        !grad_output.device().is_privateuse1() || grad_output.dtype() != self.dtype() ||
+        grad_output.dim() > kMaxAclDims || has_negative_stride(grad_output)) {
+        return host();
+    }
+    const Tensor diff = self.sub(target);
+    const Tensor slope = Tensor::where(diff.abs().le(Scalar(delta)), diff,
+                                       diff.sign().mul(Scalar(delta)));
+    Tensor g = slope.mul(grad_output);
+    if (reduction == 1) g = g.div(Scalar(static_cast<double>(self.numel())));
+    return g.device().is_privateuse1() ? g : host();
+}
+
+// max(0, margin - (a - b) t), clamped at zero from below.
+Tensor margin_ranking_loss_kernel(const Tensor& input1, const Tensor& input2,
+                                  const Tensor& target, double margin, int64_t reduction) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"margin_ranking_loss", sig::margin_ranking_loss>::call(
+            input1, input2, target, margin, reduction);
+    };
+    if (!loss_pair(input1, input2) || !loss_pair(input1, target) ||
+        !loss_reduction(reduction) || input1.sizes().vec() != input2.sizes().vec() ||
+        input1.sizes().vec() != target.sizes().vec() || input1.numel() == 0) {
+        return host();
+    }
+    const Tensor shifted = input2.sub(input1).mul(target).add(Scalar(margin));
+    const Tensor loss = Tensor::where(shifted.lt(Scalar(0.0)), Scalar(0.0), shifted);
+    if (!loss.device().is_privateuse1()) return host();
+    const Tensor out = reduce_plane(loss, reduction);
+    return out.device().is_privateuse1() ? out : host();
+}
+
+// x when the target lane is 1, max(0, margin - x) when it is -1, and their sum
+// for any other lane.
+Tensor hinge_embedding_loss_kernel(const Tensor& input, const Tensor& target, double margin,
+                                   int64_t reduction) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"hinge_embedding_loss", sig::hinge_embedding_loss>::call(
+            input, target, margin, reduction);
+    };
+    if (!loss_pair(input, target) || !loss_reduction(reduction) ||
+        input.sizes().vec() != target.sizes().vec() || input.numel() == 0) {
+        return host();
+    }
+    const Tensor zero = input.mul(Scalar(0.0));
+    const Tensor slack = input.neg().add(Scalar(margin));
+    const Tensor clamped = Tensor::where(slack.lt(Scalar(0.0)), Scalar(0.0), slack);
+    const Tensor margin_part = Tensor::where(target.ne(Scalar(1.0)), clamped, zero);
+    const Tensor self_part = Tensor::where(target.ne(Scalar(-1.0)), input, zero);
+    const Tensor loss = margin_part.add(self_part);
+    if (!loss.device().is_privateuse1()) return host();
+    const Tensor out = reduce_plane(loss, reduction);
+    return out.device().is_privateuse1() ? out : host();
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
     m.impl("smooth_l1_loss", static_cast<sig::smooth_l1_loss*>(&smooth_l1_loss_kernel));
     m.impl("l1_loss", static_cast<sig::l1_loss*>(&l1_loss_kernel));
+    m.impl("huber_loss", static_cast<sig::huber_loss*>(&huber_loss_kernel));
+    m.impl("huber_loss_backward", static_cast<sig::huber_loss_backward*>(&huber_loss_backward_kernel));
+    m.impl("margin_ranking_loss", static_cast<sig::margin_ranking_loss*>(&margin_ranking_loss_kernel));
+    m.impl("hinge_embedding_loss", static_cast<sig::hinge_embedding_loss*>(&hinge_embedding_loss_kernel));
     m.impl("soft_margin_loss", static_cast<sig::soft_margin_loss*>(&soft_margin_loss_kernel));
     m.impl("kl_div", static_cast<sig::kl_div*>(&kl_div_kernel));
     m.impl("binary_cross_entropy",

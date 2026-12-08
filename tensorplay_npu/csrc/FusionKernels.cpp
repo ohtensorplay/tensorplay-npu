@@ -10,6 +10,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "AscendOpApi.h"
@@ -299,6 +300,71 @@ Tensor silu_and_mul_kernel(const Tensor& input) {
     return out.device().is_privateuse1() ? out : host();
 }
 
+// -- SiLU gating backward ----------------------------------------------------
+
+// The two branch gradients of silu(gate) * up: the gate receives
+// grad * up * s * (1 + gate * (1 - s)) and the up branch grad * silu(gate),
+// with s the sigmoid of the gate.
+std::optional<std::tuple<Tensor, Tensor>> silu_mul_grad(const Tensor& grad, const Tensor& gate,
+                                                        const Tensor& up) {
+    if (!grad.device().is_privateuse1() || !gate.device().is_privateuse1() ||
+        !up.device().is_privateuse1() || grad.dtype() != gate.dtype() ||
+        gate.dtype() != up.dtype() || !is_native_float(gate.dtype()) ||
+        grad.sizes().vec() != gate.sizes().vec() ||
+        gate.sizes().vec() != up.sizes().vec() || gate.numel() == 0 ||
+        has_negative_stride(grad) || has_negative_stride(gate) || has_negative_stride(up)) {
+        return std::nullopt;
+    }
+    const Tensor s = gate.sigmoid();
+    const Tensor inner = gate.mul(s.neg().add(Scalar(1))).add(Scalar(1));
+    const Tensor gate_grad = grad.mul(up).mul(s).mul(inner);
+    const Tensor up_grad = grad.mul(gate).mul(s);
+    if (!gate_grad.device().is_privateuse1() || !up_grad.device().is_privateuse1()) {
+        return std::nullopt;
+    }
+    return std::make_tuple(gate_grad, up_grad);
+}
+
+std::tuple<Tensor, Tensor> silu_mul_backward_kernel(const Tensor& grad, const Tensor& gate,
+                                                   const Tensor& up) {
+    if (auto r = silu_mul_grad(grad, gate, up)) return *r;
+    return cpu_fallback::Kernel<"silu_mul_backward", sig::silu_mul_backward>::call(
+        grad, gate, up);
+}
+
+std::tuple<Tensor, Tensor> fused_swiglu_backward_kernel(const Tensor& grad, const Tensor& gate,
+                                                        const Tensor& up) {
+    if (auto r = silu_mul_grad(grad, gate, up)) return *r;
+    return cpu_fallback::Kernel<"fused_swiglu_backward", sig::fused_swiglu_backward>::call(
+        grad, gate, up);
+}
+
+// The packed forward splits the last axis, so the gradient follows the same
+// split and is written back as one packed operand.
+Tensor silu_and_mul_backward_kernel(const Tensor& grad, const Tensor& input) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"silu_and_mul_backward",
+                                    sig::silu_and_mul_backward>::call(grad, input);
+    };
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) ||
+        input.dim() == 0 || grad.device() != input.device()) {
+        return host();
+    }
+    const int64_t axis = input.dim() - 1;
+    const int64_t width = input.size(axis);
+    const int64_t half = width / 2;
+    if (width != 2 * half || grad.dim() != input.dim()) return host();
+    std::vector<int64_t> expect = input.sizes().vec();
+    expect[static_cast<size_t>(axis)] = half;
+    if (grad.sizes().vec() != expect) return host();
+    const Tensor gate = input.narrow(axis, 0, half);
+    const Tensor up = input.narrow(axis, half, half);
+    auto r = silu_mul_grad(grad, gate, up);
+    if (!r) return host();
+    const Tensor out = Tensor::cat({std::get<0>(*r), std::get<1>(*r)}, axis);
+    return out.device().is_privateuse1() ? out : host();
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUFusionKernels) {
@@ -308,6 +374,11 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUFusionKernels) {
     m.impl("silu_mul", static_cast<sig::silu_mul*>(&silu_mul_kernel));
     m.impl("fused_swiglu", static_cast<sig::fused_swiglu*>(&fused_swiglu_kernel));
     m.impl("silu_and_mul", static_cast<sig::silu_and_mul*>(&silu_and_mul_kernel));
+    m.impl("silu_mul_backward", static_cast<sig::silu_mul_backward*>(&silu_mul_backward_kernel));
+    m.impl("fused_swiglu_backward",
+           static_cast<sig::fused_swiglu_backward*>(&fused_swiglu_backward_kernel));
+    m.impl("silu_and_mul_backward",
+           static_cast<sig::silu_and_mul_backward*>(&silu_and_mul_backward_kernel));
 }
 
 } // namespace npu
