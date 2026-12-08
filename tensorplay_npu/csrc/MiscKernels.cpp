@@ -486,6 +486,65 @@ Tensor box_iou_kernel(const Tensor& boxes1, const Tensor& boxes2) {
     return out.device().is_privateuse1() ? out : host();
 }
 
+
+// -- cov and corrcoef --------------------------------------------------------
+
+// The sample covariance of an observation matrix (or a vector), normalized by
+// the degrees of freedom (N - correction).  The weighted forms need an on
+// device minimum check and the non-positive degrees-of-freedom corner warns
+// and answers zero, so both take the host.
+Tensor cov_kernel(const Tensor& self, int64_t correction,
+                  const std::optional<Tensor>& fweights,
+                  const std::optional<Tensor>& aweights) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"cov", sig::cov>::call(
+            self, correction, fweights, aweights);
+    };
+    const bool weighted = fweights.has_value() || aweights.has_value();
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        weighted || self.dim() == 0 || self.dim() > 2 ||
+        self.dim() > kMaxAclDims || has_negative_stride(self)) {
+        return host();
+    }
+    const int64_t n = self.size(0);
+    const int64_t fact = n - correction;
+    if (fact <= 0 || n == 0) return host();
+    Tensor x = self.dim() == 1 ? self.reshape({n, 1}) : self;
+    Tensor average = x.mean(0);
+    if (!average.device().is_privateuse1()) return host();
+    Tensor centered = x.sub(average.unsqueeze(0));
+    if (!centered.device().is_privateuse1()) return host();
+    Tensor c = centered.transpose(0, 1)
+                   .matmul(centered)
+                   .div(Scalar(static_cast<double>(fact)));
+    if (!c.device().is_privateuse1()) return host();
+    return self.dim() == 1 ? c.squeeze() : c;
+}
+
+// The correlation coefficient rescales the covariance by the square root of
+// its diagonal; a scalar covariance answers its own ratio.
+Tensor corrcoef_kernel(const Tensor& self) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"corrcoef", sig::corrcoef>::call(self);
+    };
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        self.dim() > 2) {
+        return host();
+    }
+    Tensor c = cov_kernel(self, 1, std::nullopt, std::nullopt);
+    if (!c.device().is_privateuse1()) return host();
+    if (c.dim() == 0) {
+        Tensor ratio = c.div(c);
+        return ratio.device().is_privateuse1() ? ratio : host();
+    }
+    Tensor s = c.diagonal().sqrt();
+    if (!s.device().is_privateuse1()) return host();
+    Tensor r = c.div(s.unsqueeze(1)).div(s.unsqueeze(0));
+    if (!r.device().is_privateuse1()) return host();
+    Tensor out = r.clamp(Scalar(-1.0), Scalar(1.0));
+    return out.device().is_privateuse1() ? out : host();
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMiscKernels) {
@@ -505,6 +564,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMiscKernels) {
                &cumulative_trapezoid_backward_kernel));
     m.impl("box_iou", static_cast<sig::box_iou*>(&box_iou_kernel));
     m.impl("isreal", static_cast<sig::isreal*>(&isreal_kernel));
+    m.impl("cov", static_cast<sig::cov*>(&cov_kernel));
+    m.impl("corrcoef", static_cast<sig::corrcoef*>(&corrcoef_kernel));
 }
 
 } // namespace npu
