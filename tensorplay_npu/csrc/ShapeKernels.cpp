@@ -1517,6 +1517,26 @@ Tensor permute_backward_kernel(const Tensor& grad_output, const Tensor& self,
     return grad_output.permute(inverse);
 }
 
+// The axes are reordered in the metadata alone: the result is a view whose
+// sizes and strides follow the requested order over the same storage.
+Tensor permute_kernel(const Tensor& self, const std::vector<int64_t>& dims) {
+    const int64_t ndim = self.dim();
+    TP_CHECK(static_cast<int64_t>(dims.size()) == ndim,
+             "permute(): number of dimensions in the tensor input does not match the length "
+             "of the desired ordering of dimensions");
+    std::vector<int64_t> new_sizes(static_cast<size_t>(ndim));
+    std::vector<int64_t> new_strides(static_cast<size_t>(ndim));
+    std::vector<bool> seen(static_cast<size_t>(ndim), false);
+    for (int64_t i = 0; i < ndim; ++i) {
+        const int64_t d = wrap_dim(dims[static_cast<size_t>(i)], ndim);
+        TP_CHECK(!seen[static_cast<size_t>(d)], "permute(): duplicate dims are not allowed.");
+        seen[static_cast<size_t>(d)] = true;
+        new_sizes[static_cast<size_t>(i)] = self.size(d);
+        new_strides[static_cast<size_t>(i)] = self.stride(d);
+    }
+    return self.as_strided(new_sizes, new_strides);
+}
+
 // -- squeeze/select/slice backward -------------------------------------------
 
 bool native_gradient_operand(const Tensor& t) {
@@ -1629,6 +1649,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("diagonal_backward",
            static_cast<sig::diagonal_backward*>(&diagonal_backward_kernel));
     m.impl("trace_backward", static_cast<sig::trace_backward*>(&trace_backward_kernel));
+    m.impl("permute", static_cast<sig::permute*>(&permute_kernel));
     m.impl("permute_backward", static_cast<sig::permute_backward*>(&permute_backward_kernel));
     m.impl("squeeze_backward", static_cast<sig::squeeze_backward*>(&squeeze_backward_kernel));
     m.impl("select_backward", static_cast<sig::select_backward*>(&select_backward_kernel));
