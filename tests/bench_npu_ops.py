@@ -643,6 +643,26 @@ def main():
                       True, 0.1, 1e-5)
     report("instance_norm(8,32,64,64)", npu_ms, cpu_ms)
 
+    cb_x = tp.randn(8, 64, 128, 128, device="npu")
+    cb_w = tp.randn(64, 64, 3, 3, device="npu")
+    cb_dy = tp.randn(8, 64, 128, 128, device="npu")
+    cb_x_cpu, cb_w_cpu, cb_dy_cpu = cb_x.cpu(), cb_w.cpu(), cb_dy.cpu()
+    cb_args = ([1, 1], [1, 1], [1, 1], 1)
+    npu_ms, _ = bench(tp._C.conv2d_grad_input, cb_dy, cb_x, cb_w, *cb_args)
+    cpu_ms, _ = bench(tp._C.conv2d_grad_input, cb_dy_cpu, cb_x_cpu, cb_w_cpu, *cb_args)
+    report("conv2d_grad_input(8,64,128,128)", npu_ms, cpu_ms)
+    npu_ms, _ = bench(tp._C.conv2d_grad_weight, cb_dy, cb_x, cb_w, *cb_args)
+    cpu_ms, _ = bench(tp._C.conv2d_grad_weight, cb_dy_cpu, cb_x_cpu, cb_w_cpu, *cb_args)
+    report("conv2d_grad_weight(64,64,3,3)", npu_ms, cpu_ms)
+    npu_ms, _ = bench(tp._C.conv2d_grad_bias, cb_dy, cb_x, cb_w, *cb_args)
+    cpu_ms, _ = bench(tp._C.conv2d_grad_bias, cb_dy_cpu, cb_x_cpu, cb_w_cpu, *cb_args)
+    report("conv2d_grad_bias(64)", npu_ms, cpu_ms)
+    npu_ms, _ = bench(tp._C.instance_norm_backward, cb_dy, in_x, in_w, in_b, None, None,
+                      True, 1e-5)
+    cpu_ms, _ = bench(tp._C.instance_norm_backward, cb_dy.cpu(), in_x.cpu(), in_w.cpu(),
+                      in_b.cpu(), None, None, True, 1e-5)
+    report("instance_norm_backward(8,32,64,64)", npu_ms, cpu_ms)
+
     vm = tp.randn(2048, 2048, device="npu")
     vm_cpu = vm.cpu()
     npu_ms, _ = bench(tp.var_mean, vm)

@@ -3115,3 +3115,92 @@ def test_var_mean_std_mean(dtype, tol):
         want = fn(x)
         close(got[0], want[0], tol, f"{name} first")
         close(got[1], want[1], tol, f"{name} second")
+
+
+# -- P50: the convolution gradients and the per-instance gradient ------------
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float16, 4e-3)])
+def test_conv2d_non_square(dtype, tol):
+    x = rand(2, 3, 8, 9, dtype=dtype)
+    w = rand(4, 3, 3, 2, seed=1, dtype=dtype)
+    b = rand(4, seed=2, dtype=dtype)
+    got = F.conv2d(x.to("npu"), w.to("npu"), b.to("npu"), [1, 1], [1, 2], [1, 1])
+    want = F.conv2d(x, w, b, [1, 1], [1, 2], [1, 1])
+    close(got, want, tol, "conv2d non-square")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float16, 4e-3)])
+def test_conv3d_non_square(dtype, tol):
+    x = rand(2, 3, 6, 7, 8, dtype=dtype)
+    w = rand(4, 3, 2, 3, 1, seed=1, dtype=dtype)
+    close(F.conv3d(x.to("npu"), w.to("npu")), F.conv3d(x, w), tol, "conv3d non-square")
+
+
+@pytest.mark.parametrize("dtype,tol", [(tp.float32, 1e-4), (tp.float16, 1e-3)])
+def test_conv2d_backward(dtype, tol):
+    x = rand(2, 3, 8, 9, dtype=dtype)
+    w = rand(4, 3, 3, 2, seed=1, dtype=dtype)
+    dy = rand(2, 4, 8, 12, seed=2, dtype=dtype)
+    args = ([1, 1], [1, 2], [1, 1], 1)
+    close(tp._C.conv2d_grad_input(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv2d_grad_input(dy, x, w, *args), tol, "conv2d grad input")
+    close(tp._C.conv2d_grad_weight(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv2d_grad_weight(dy, x, w, *args), tol, "conv2d grad weight")
+    close(tp._C.conv2d_grad_bias(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv2d_grad_bias(dy, x, w, *args), tol, "conv2d grad bias")
+
+
+def test_conv1d_backward():
+    x = rand(2, 3, 10)
+    w = rand(4, 3, 3, seed=1)
+    dy = rand(2, 4, 8, seed=2)
+    args = ([1], [0], [1], 1)
+    close(tp._C.conv1d_grad_input(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv1d_grad_input(dy, x, w, *args), 1e-4, "conv1d grad input")
+    close(tp._C.conv1d_grad_weight(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv1d_grad_weight(dy, x, w, *args), 1e-4, "conv1d grad weight")
+    close(tp._C.conv1d_grad_bias(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv1d_grad_bias(dy, x, w, *args), 1e-4, "conv1d grad bias")
+
+
+def test_conv3d_backward():
+    x = rand(1, 2, 4, 5, 6)
+    w = rand(3, 2, 2, 2, 2, seed=1)
+    dy = rand(1, 3, 3, 4, 5, seed=2)
+    args = ([1, 1, 1], [0, 0, 0], [1, 1, 1], 1)
+    close(tp._C.conv3d_grad_input(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv3d_grad_input(dy, x, w, *args), 1e-4, "conv3d grad input")
+    close(tp._C.conv3d_grad_weight(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv3d_grad_weight(dy, x, w, *args), 1e-4, "conv3d grad weight")
+    close(tp._C.conv3d_grad_bias(dy.to("npu"), x.to("npu"), w.to("npu"), *args),
+          tp._C.conv3d_grad_bias(dy, x, w, *args), 1e-4, "conv3d grad bias")
+
+
+def test_convolution_backward():
+    x = rand(2, 3, 8, 9)
+    w = rand(4, 3, 3, 2, seed=1)
+    dy = rand(2, 4, 8, 12, seed=2)
+    args = ([4], [1, 1], [1, 2], [1, 1], False, [0, 0], 1, [True, True, True])
+    got = tp._C.convolution_backward(dy.to("npu"), x.to("npu"), w.to("npu"), *args)
+    want = tp._C.convolution_backward(dy, x, w, *args)
+    for i, name in enumerate(("input", "weight", "bias")):
+        close(got[i], want[i], 1e-4, f"convolution backward {name}")
+    # A mask without the weight and bias leaves both undefined.
+    got = tp._C.convolution_backward(dy.to("npu"), x.to("npu"), w.to("npu"), [4], [1, 1],
+                                     [1, 2], [1, 1], False, [0, 0], 1, [True, False, False])
+    close(got[0], tp._C.convolution_backward(dy, x, w, [4], [1, 1], [1, 2], [1, 1], False,
+                                             [0, 0], 1, [True, False, False])[0],
+          1e-4, "convolution backward input only")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_instance_norm_backward(dtype, tol):
+    x = rand(2, 4, 5, 6, dtype=dtype)
+    w = rand(4, seed=1, dtype=dtype)
+    b = rand(4, seed=2, dtype=dtype)
+    dy = rand(2, 4, 5, 6, seed=3, dtype=dtype)
+    got = tp._C.instance_norm_backward(dy.to("npu"), x.to("npu"), w.to("npu"), b.to("npu"),
+                                      None, None, True, 1e-5)
+    want = tp._C.instance_norm_backward(dy, x, w, b, None, None, True, 1e-5)
+    for i, name in enumerate(("input", "weight", "bias")):
+        close(got[i], want[i], tol, f"instance_norm backward {name}")
