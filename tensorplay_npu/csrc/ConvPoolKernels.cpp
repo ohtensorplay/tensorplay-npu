@@ -325,6 +325,19 @@ std::tuple<Tensor, Tensor, Tensor> convolution_backward_kernel(
                                 dilation, transposed, output_padding, groups, output_mask);
 }
 
+// The extension point for backends registered outside this tree answers the
+// same routing as the convolution backward pass; the bias shape comes from
+// the caller's mask rather than a separate argument.
+std::tuple<Tensor, Tensor, Tensor> convolution_backward_overrideable_kernel(
+    const Tensor& grad_output, const Tensor& input, const Tensor& weight,
+    const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation, bool transposed,
+    const std::vector<int64_t>& output_padding, int64_t groups,
+    const std::vector<bool>& output_mask) {
+    return convolution_backward_kernel(grad_output, input, weight, std::nullopt, stride, padding,
+                                       dilation, transposed, output_padding, groups, output_mask);
+}
+
 // A transposed convolution walks the same operands in the other direction:
 // every input position spreads over the kernel and the stride decides how far
 // apart the results land.  The output length follows from that geometry and
@@ -2305,6 +2318,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("_conv_depthwise2d", static_cast<sig::_conv_depthwise2d*>(&conv_depthwise2d_kernel));
     m.impl("convolution_backward",
            static_cast<sig::convolution_backward*>(&convolution_backward_kernel));
+    m.impl("convolution_backward_overrideable",
+           static_cast<sig::convolution_backward_overrideable*>(
+               &convolution_backward_overrideable_kernel));
     m.impl("conv1d_grad_input", static_cast<sig::conv1d_grad_input*>(&conv1d_grad_input_kernel));
     m.impl("conv1d_grad_weight", static_cast<sig::conv1d_grad_weight*>(&conv1d_grad_weight_kernel));
     m.impl("conv1d_grad_bias", static_cast<sig::conv1d_grad_bias*>(&conv1d_grad_bias_kernel));

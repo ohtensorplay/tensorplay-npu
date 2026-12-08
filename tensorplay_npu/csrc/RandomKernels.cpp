@@ -1,9 +1,11 @@
 // Random operators through the Ascend operator library:
 // rand, randn, randint, randperm, multinomial, bernoulli, bernoulli.p,
-// bernoulli_, normal_, uniform_, random_.
+// bernoulli_, normal_, uniform_, random_, exponential_ and the dropout pair.
 
+#include <cmath>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "AscendOpApi.h"
@@ -299,6 +301,95 @@ Tensor& random___kernel(Tensor& self, ::std::optional<Generator> generator) {
     return self;
 }
 
+// -- exponential_ ------------------------------------------------------------
+
+// A uniform draw mapped through the inverse distribution function: the
+// logarithm of one minus the draw, scaled by the rate.  The narrow types can
+// round a draw to exactly one, which would make the complement zero and the
+// logarithm unbounded; such lanes are held at the value just below one, which
+// is what half an element of precision buys in each width.
+Tensor& exponential_kernel(Tensor& self, double lambd, ::std::optional<Generator> generator) {
+    if (!(lambd > 0.0)) {
+        TP_THROW(RuntimeError, "exponential_ expects lambda > 0.0, but found lambda=", lambd);
+    }
+    if (self.numel() == 0) return self;
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) || !rand_api().valid()) {
+        return cpu_fallback::Kernel<"exponential_", sig::exponential_>::call(self, lambd, generator);
+    }
+    if (std::isinf(lambd)) {
+        self.zero_();
+        return self;
+    }
+    uniform___kernel(self, 0.0, 1.0, generator);
+    self.neg_();
+    self.add_(Scalar(1.0));
+    // The step is half the spacing at one, so the held value is the largest
+    // the type can hold below one.
+    const double below_one = self.dtype() == DType::Float16   ? 1.0 - 0x1p-11
+                             : self.dtype() == DType::BFloat16 ? 1.0 - 0x1p-8
+                                                               : 1.0 - 0x1p-24;
+    self.clamp_max_(Scalar(below_one));
+    self.log_();
+    self.mul_(Scalar(-1.0 / lambd));
+    return self;
+}
+
+// -- dropout -----------------------------------------------------------------
+
+// The mask keeps the lanes whose draw reaches the drop probability and the
+// kept lanes are rescaled so the expectation is unchanged.  A byte mask is
+// read through the element type of the gradient in the adjoint.
+std::tuple<Tensor, Tensor> native_dropout_kernel(const Tensor& input, double p,
+                                                 ::std::optional<bool> train) {
+    if (input.numel() == 0) {
+        return {input, Tensor::empty_like(input)};
+    }
+    if (p < 0.0 || p > 1.0) {
+        TP_THROW(ValueError, "native_dropout: p must be in [0, 1]");
+    }
+    auto host = [&] {
+        return cpu_fallback::Kernel<"native_dropout", sig::native_dropout>::call(input, p, train);
+    };
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) ||
+        !rand_api().valid()) {
+        return host();
+    }
+    const int index = index_of(input.device());
+    // Not training keeps every lane, and a drop probability of one drops all
+    // of them; neither branch needs a draw, only the mask value.
+    if (train.has_value() && !train.value()) {
+        return {input.clone(), Tensor::ones_like(input, DType::Bool)};
+    }
+    if (p == 1.0) {
+        return {Tensor::zeros_like(input), Tensor::zeros_like(input, DType::Bool)};
+    }
+    Tensor draw = empty_on(input.sizes().vec(), input.dtype(), index);
+    uniform___kernel(draw, 0.0, 1.0, std::nullopt);
+    const Tensor mask = draw.ge(Scalar(p));
+    const Tensor out = Tensor::where(mask, input.mul(Scalar(1.0 / (1.0 - p))), Scalar(0.0));
+    if (!mask.device().is_privateuse1() || !out.device().is_privateuse1()) return host();
+    return {out, mask};
+}
+
+// Multiplying by the kept mask and the same rescale is what the backward pass
+// of a drop layer does; that product is linear in the incoming gradient.
+Tensor native_dropout_backward_kernel(const Tensor& grad_output, const Tensor& mask,
+                                      double scale) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"native_dropout_backward", sig::native_dropout_backward>::call(
+            grad_output, mask, scale);
+    };
+    if (!grad_output.device().is_privateuse1() || !is_native_float(grad_output.dtype()) ||
+        !mask.device().is_privateuse1()) {
+        return host();
+    }
+    const Tensor scaled = grad_output.mul(Scalar(scale));
+    const Tensor out = mask.dtype() == DType::Bool
+                           ? Tensor::where(mask, scaled, Scalar(0.0))
+                           : scaled.mul(cast_on_device(mask, grad_output.dtype()));
+    return out.device().is_privateuse1() ? out : host();
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPURandomKernels) {
@@ -315,6 +406,10 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPURandomKernels) {
     m.impl("normal_", static_cast<sig::normal_*>(&normal___kernel));
     m.impl("uniform_", static_cast<sig::uniform_*>(&uniform___kernel));
     m.impl("random_", static_cast<sig::random_*>(&random___kernel));
+    m.impl("exponential_", static_cast<sig::exponential_*>(&exponential_kernel));
+    m.impl("native_dropout", static_cast<sig::native_dropout*>(&native_dropout_kernel));
+    m.impl("native_dropout_backward",
+           static_cast<sig::native_dropout_backward*>(&native_dropout_backward_kernel));
 }
 
 } // namespace npu

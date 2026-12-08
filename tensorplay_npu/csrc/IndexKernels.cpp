@@ -1251,6 +1251,40 @@ Tensor bucketize_scalar_kernel(const Scalar& self, const Tensor& boundaries, boo
                                       std::nullopt);
 }
 
+// -- repeat interleave -------------------------------------------------------
+
+// The index of the block each output position copies from: the total of the
+// counts is what the length depends on, so that total comes back to the host,
+// and the block boundaries then answer the rest on the device.
+Tensor repeat_interleave_indices_kernel(const Tensor& repeats,
+                                        ::std::optional<int64_t> output_size) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"repeat_interleave.Tensor",
+                                    sig::repeat_interleave__Tensor>::call(repeats, output_size);
+    };
+    if (!on_device(repeats) || repeats.dim() != 1 || !is_index_dtype(repeats.dtype())) {
+        return host();
+    }
+    const int index = index_of(repeats.device());
+    if (repeats.numel() == 0) return empty_on({0}, repeats.dtype(), index);
+    const Tensor counts = cast_on_device(repeats, DType::Int64);
+    if (counts.min().item().to<int64_t>() < 0) {
+        TP_THROW(RuntimeError, "repeats can not be negative");
+    }
+    const int64_t required = counts.sum().item().to<int64_t>();
+    TP_CHECK(output_size.value_or(required) == required,
+             "allocated size does not match required size");
+    if (required == 0) return empty_on({0}, repeats.dtype(), index);
+    const Tensor boundaries = counts.cumsum(0);
+    const Tensor positions = Tensor::arange(Scalar(int64_t(0)), Scalar(required),
+                                            Scalar(int64_t(1)), DType::Int64, repeats.device());
+    // The first boundary strictly above a position is the block it belongs
+    // to, which is the index repeated there.
+    const Tensor owner = searchsorted_tensor_kernel(boundaries, positions, false, true,
+                                                   std::nullopt, std::nullopt);
+    return cast_on_device(owner, repeats.dtype());
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
@@ -1306,6 +1340,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
            static_cast<sig::searchsorted__Tensor*>(&searchsorted_tensor_kernel));
     m.impl("searchsorted.Scalar",
            static_cast<sig::searchsorted__Scalar*>(&searchsorted_scalar_kernel));
+    m.impl("repeat_interleave.Tensor",
+           static_cast<sig::repeat_interleave__Tensor*>(&repeat_interleave_indices_kernel));
     m.impl("bucketize.Tensor", static_cast<sig::bucketize__Tensor*>(&bucketize_tensor_kernel));
     m.impl("bucketize.Scalar", static_cast<sig::bucketize__Scalar*>(&bucketize_scalar_kernel));
     m.impl("topk", static_cast<sig::topk*>(&topk_kernel));

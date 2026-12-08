@@ -13,6 +13,7 @@
 #include "AscendTensor.h"
 #include "CpuFallback.h"
 #include "Dispatcher.h"
+#include "OutWrite.h"
 #include "Utils.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
@@ -595,6 +596,34 @@ std::tuple<Tensor, Tensor, Tensor> linalg_svd_kernel(
         std::get<2>(result) = std::get<2>(result).narrow(-2, 0, 0);
     }
     return result;
+}
+
+// The variant that fills caller-provided buffers: the factors are computed
+// once at full extent and written into the destinations, keeping their
+// identity so views observe the answer.
+std::tuple<Tensor, Tensor, Tensor> linalg_svd_u_kernel(
+    const Tensor& A, bool full_matrices, bool compute_uv,
+    const std::optional<std::string>& driver, Tensor& U, Tensor& S, Tensor& Vh) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"_linalg_svd.U", sig::_linalg_svd__U>::call(
+            A, full_matrices, compute_uv, driver, U, S, Vh);
+    };
+    if (!A.device().is_privateuse1() || driver.has_value() || !U.device().is_privateuse1() ||
+        !S.device().is_privateuse1() || !Vh.device().is_privateuse1()) {
+        return host();
+    }
+    std::tuple<Tensor, Tensor, Tensor> result =
+        linalg_svd_kernel(A, full_matrices, compute_uv, driver);
+    // The decomposition routes some operand shapes elsewhere; the whole
+    // operator follows when the answer did not stay on the device.
+    if (std::get<0>(result).device() != U.device() || std::get<1>(result).device() != S.device() ||
+        std::get<2>(result).device() != Vh.device()) {
+        return host();
+    }
+    write_out(U, std::get<0>(result));
+    write_out(S, std::get<1>(result));
+    write_out(Vh, std::get<2>(result));
+    return std::make_tuple(U, S, Vh);
 }
 
 // The sum of the singular values of the trailing matrix.
@@ -1372,6 +1401,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("linalg_qr", static_cast<sig::linalg_qr*>(&linalg_qr_kernel));
     m.impl("svd", static_cast<sig::svd*>(&svd_kernel));
     m.impl("_linalg_svd", static_cast<sig::_linalg_svd*>(&linalg_svd_kernel));
+    m.impl("_linalg_svd.U", static_cast<sig::_linalg_svd__U*>(&linalg_svd_u_kernel));
     m.impl("nuclear_norm", static_cast<sig::nuclear_norm*>(&nuclear_norm_kernel));
     m.impl("linalg_matrix_norm", static_cast<sig::linalg_matrix_norm*>(&matrix_norm_kernel));
     m.impl("linalg_matrix_norm.str_ord",

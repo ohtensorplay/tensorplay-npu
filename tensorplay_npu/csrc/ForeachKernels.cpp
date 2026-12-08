@@ -275,6 +275,19 @@ void foreach_div_tensor_(TensorList self, const Tensor& other) {
 
 // -- addcmul / addcdiv -------------------------------------------------------
 
+// The packed form carries one constant per list entry; the values are read
+// once and the passes below then take the scalar form.
+std::vector<Scalar> unpack_scalars(const Tensor& scalars, size_t count) {
+    TP_CHECK(scalars.dim() == 1 && scalars.size(0) == static_cast<int64_t>(count),
+             "foreach: the packed constants must hold one entry per list element");
+    std::vector<Scalar> values;
+    values.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        values.push_back(scalars.select(0, static_cast<int64_t>(i)).item());
+    }
+    return values;
+}
+
 TensorList foreach_addcmul_scalar(const TensorList& self, const TensorList& tensor1,
                                   const TensorList& tensor2, const Scalar& value) {
     check_pair(self, tensor1);
@@ -315,6 +328,17 @@ void foreach_addcmul_scalar_list_(TensorList self, const TensorList& tensor1,
         self[i].addcmul_(tensor1[i], tensor2[i], scalars[i]);
 }
 
+TensorList foreach_addcmul_tensor(const TensorList& self, const TensorList& tensor1,
+                                  const TensorList& tensor2, const Tensor& scalars) {
+    return foreach_addcmul_scalar_list(self, tensor1, tensor2,
+                                       unpack_scalars(scalars, self.size()));
+}
+
+void foreach_addcmul_tensor_(TensorList self, const TensorList& tensor1,
+                             const TensorList& tensor2, const Tensor& scalars) {
+    foreach_addcmul_scalar_list_(self, tensor1, tensor2, unpack_scalars(scalars, self.size()));
+}
+
 TensorList foreach_addcdiv_scalar(const TensorList& self, const TensorList& tensor1,
                                   const TensorList& tensor2, const Scalar& value) {
     check_pair(self, tensor1);
@@ -353,6 +377,17 @@ void foreach_addcdiv_scalar_list_(TensorList self, const TensorList& tensor1,
     TP_CHECK(self.size() == scalars.size(), "foreach: the list and the constants must match");
     for (size_t i = 0; i < self.size(); ++i)
         self[i].addcdiv_(tensor1[i], tensor2[i], scalars[i]);
+}
+
+TensorList foreach_addcdiv_tensor(const TensorList& self, const TensorList& tensor1,
+                                  const TensorList& tensor2, const Tensor& scalars) {
+    return foreach_addcdiv_scalar_list(self, tensor1, tensor2,
+                                       unpack_scalars(scalars, self.size()));
+}
+
+void foreach_addcdiv_tensor_(TensorList self, const TensorList& tensor1,
+                             const TensorList& tensor2, const Tensor& scalars) {
+    foreach_addcdiv_scalar_list_(self, tensor1, tensor2, unpack_scalars(scalars, self.size()));
 }
 
 // -- unary -------------------------------------------------------------------
@@ -738,6 +773,10 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUForeachKernels) {
            static_cast<sig::_foreach_addcmul__ScalarList*>(&foreach_addcmul_scalar_list));
     m.impl("_foreach_addcmul_.ScalarList",
            static_cast<sig::_foreach_addcmul___ScalarList*>(&foreach_addcmul_scalar_list_));
+    m.impl("_foreach_addcmul.Tensor",
+           static_cast<sig::_foreach_addcmul__Tensor*>(&foreach_addcmul_tensor));
+    m.impl("_foreach_addcmul_.Tensor",
+           static_cast<sig::_foreach_addcmul___Tensor*>(&foreach_addcmul_tensor_));
 
     m.impl("_foreach_addcdiv.Scalar",
            static_cast<sig::_foreach_addcdiv__Scalar*>(&foreach_addcdiv_scalar));
@@ -747,6 +786,10 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUForeachKernels) {
            static_cast<sig::_foreach_addcdiv__ScalarList*>(&foreach_addcdiv_scalar_list));
     m.impl("_foreach_addcdiv_.ScalarList",
            static_cast<sig::_foreach_addcdiv___ScalarList*>(&foreach_addcdiv_scalar_list_));
+    m.impl("_foreach_addcdiv.Tensor",
+           static_cast<sig::_foreach_addcdiv__Tensor*>(&foreach_addcdiv_tensor));
+    m.impl("_foreach_addcdiv_.Tensor",
+           static_cast<sig::_foreach_addcdiv___Tensor*>(&foreach_addcdiv_tensor_));
 
     m.impl("_foreach_sqrt", static_cast<sig::_foreach_sqrt*>(&foreach_sqrt));
     m.impl("_foreach_sqrt_", static_cast<sig::_foreach_sqrt_*>(&foreach_sqrt_));

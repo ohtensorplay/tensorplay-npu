@@ -393,6 +393,30 @@ Tensor prelu_kernel(const Tensor& self, const Tensor& weight) {
     return out;
 }
 
+// The adjoint of the elementwise slope form: positive lanes pass the
+// incoming gradient through, the others take the slope, and the slope's own
+// gradient is the input it scaled.  Both answers carry the broadcast shape of
+// the three operands; folding the slope gradient onto the weight shape is the
+// caller's job.
+std::tuple<Tensor, Tensor> prelu_kernel_backward(const Tensor& grad_output, const Tensor& self,
+                                                 const Tensor& weight) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"_prelu_kernel_backward",
+                                    sig::_prelu_kernel_backward>::call(grad_output, self, weight);
+    };
+    if (!native_operand(self) || !native_operand(grad_output) || !native_operand(weight) ||
+        self.dtype() != weight.dtype() || self.dtype() != grad_output.dtype()) {
+        return host();
+    }
+    const Tensor positive = self.gt(Scalar(0.0));
+    const Tensor grad_self = Tensor::where(positive, grad_output, weight.mul(grad_output));
+    const Tensor grad_weight = Tensor::where(positive, Scalar(0.0), self.mul(grad_output));
+    if (!grad_self.device().is_privateuse1() || !grad_weight.device().is_privateuse1()) {
+        return host();
+    }
+    return {grad_self, grad_weight};
+}
+
 // -- log_sigmoid backward ---------------------------------------------------
 
 Tensor log_sigmoid_backward_kernel(const Tensor& grad_output, const Tensor& self) {
@@ -870,6 +894,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUActivationKernels) {
     m.impl("glu", static_cast<sig::glu*>(&glu_kernel));
     m.impl("glu_backward", static_cast<sig::glu_backward*>(&glu_backward_kernel));
     m.impl("_prelu_kernel", static_cast<sig::_prelu_kernel*>(&prelu_kernel));
+    m.impl("_prelu_kernel_backward",
+           static_cast<sig::_prelu_kernel_backward*>(&prelu_kernel_backward));
     // In-place forms.
     m.impl("elu_", static_cast<sig::elu_*>(&elu__kernel));
     m.impl("celu_", static_cast<sig::celu_*>(&celu__kernel));
