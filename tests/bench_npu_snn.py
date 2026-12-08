@@ -41,6 +41,24 @@ def main():
         cpu_ms, _ = bench(tp._C.snn_surrogate_grad, x, surrogate, *params)
         report(f"snn_surrogate_grad id={surrogate}", npu_ms, cpu_ms)
 
+    t, b, d = 64, 512, 256
+    x = tp.randn(t, b, d)
+    v = tp.randn(b, d)
+    decay = tp.rand(b, d) * 0.5 + 0.5
+    threshold = tp.rand(b, d) * 0.7 + 0.3
+    reset = tp.randn(b, d)
+    x_npu = x.to("npu")
+    v_npu = v.to("npu")
+    d_npu = decay.to("npu")
+    th_npu = threshold.to("npu")
+    r_npu = reset.to("npu")
+    npu_ms, _ = bench(tp._C.snn_lif_step, x_npu[0], v_npu, d_npu, th_npu, r_npu)
+    cpu_ms, _ = bench(tp._C.snn_lif_step, x[0], v, decay, threshold, reset)
+    report("snn_lif_step", npu_ms, cpu_ms)
+    npu_ms, _ = bench(tp._C.snn_lif_seq, x_npu, v_npu, d_npu, th_npu, r_npu)
+    cpu_ms, _ = bench(tp._C.snn_lif_seq, x, v, decay, threshold, reset)
+    report("snn_lif_seq", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
