@@ -104,3 +104,38 @@ def test_lstm(bidirectional):
     close(got[0], want[0], 1e-4, "lstm output")
     close(got[1], want[1], 1e-4, "lstm h_n")
     close(got[2], want[2], 1e-4, "lstm c_n")
+
+
+def rnn_params(layers, dirs, h, feat, seed):
+    tp.manual_seed(seed)
+    params = []
+    size_in = feat
+    for layer in range(layers):
+        for _ in range(dirs):
+            params.append(rand(h, size_in, seed=seed + len(params)))
+            params.append(rand(h, h, seed=seed + len(params)))
+            params.append(rand(h, seed=seed + len(params)))
+            params.append(rand(h, seed=seed + len(params)))
+        size_in = dirs * h
+    return params
+
+
+@pytest.mark.parametrize("name", ["rnn_relu", "rnn_tanh"])
+@pytest.mark.parametrize("bidirectional", [False, True])
+def test_vanilla_rnn(name, bidirectional):
+    steps, batch, feat, h = 5, 3, 4, 6
+    layers, dirs = 2, 2 if bidirectional else 1
+    x = rand(steps, batch, feat, seed=7)
+    h0 = rand(layers * dirs, batch, h, seed=8)
+    params = rnn_params(layers, dirs, h, feat, seed=30)
+    fn = getattr(tp, name)
+
+    def call(device):
+        dev = (lambda t: t.to(device))
+        return fn(dev(x), [dev(h0)], [dev(p) for p in params], True, layers, 0.0,
+                  False, bidirectional, False)
+
+    got = call("npu")
+    want = call("cpu")
+    close(got[0], want[0], 1e-4, name + " output")
+    close(got[1], want[1], 1e-4, name + " h_n")

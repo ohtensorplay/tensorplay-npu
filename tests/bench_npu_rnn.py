@@ -66,6 +66,14 @@ def main():
                                    False, False))
     report("lstm (T=32,N=16,H=256,L=3)", npu_ms, cpu_ms)
 
+    rnn_params = make_params(1, 3)
+    for name in ("rnn_relu", "rnn_tanh"):
+        fn = getattr(tp, name)
+        cpu_ms = bench(lambda: fn(x, [h0], rnn_params, True, layers, 0.0, False, False, False))
+        npu_ms = bench(lambda: fn(dev(x), [dev(h0)], [dev(p) for p in rnn_params], True,
+                                  layers, 0.0, False, False, False))
+        report(name + " (T=32,N=16,H=256,L=3)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

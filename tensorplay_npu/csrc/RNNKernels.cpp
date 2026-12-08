@@ -94,7 +94,7 @@ std::tuple<Tensor, Tensor, Tensor> rnn_compose(
                     Tensor o_ = ops::sigmoid(add_gate(gate_slice(ig, 3 * H, H), gate_slice(hg, 3 * H, H)));
                     c = add_gate(ops::mul(f_, c), ops::mul(i_, g_));
                     h = ops::mul(o_, ops::tanh(c));
-                } else {
+                } else if (kind == 1) {
                     Tensor b_r, b_z, b_n;
                     if (b_hh.defined()) {
                         b_r = ops::narrow(b_hh, 0, 0, H);
@@ -113,6 +113,13 @@ std::tuple<Tensor, Tensor, Tensor> rnn_compose(
                         add_gate(gate_slice(ig, 2 * H, H), ops::mul(r_, hn_lin)));
                     Tensor one_minus_z = ops::add(ops::neg(z_), Scalar(1), Scalar(1));
                     h = add_gate(ops::mul(one_minus_z, n_), ops::mul(z_, h));
+                } else {
+                    // Vanilla recurrent layer: one affine map per step,
+                    // followed by the layer's activation.  The hidden bias
+                    // joins the pre-activation.
+                    Tensor pre = add_gate(ig, hg);
+                    if (b_hh.defined()) pre = add_gate(pre, b_hh);
+                    h = (kind == 2) ? ops::tanh(pre) : ops::relu(pre);
                 }
                 steps[static_cast<size_t>(t)] = h;
             }
@@ -186,11 +193,45 @@ std::tuple<Tensor, Tensor, Tensor> lstm_kernel(const Tensor& input,
                        bidirectional, batch_first);
 }
 
+// A vanilla recurrent layer reuses the same composition with the plain
+// activation folded into the sequence loop.
+std::tuple<Tensor, Tensor> rnn_tanh_kernel(const Tensor& input, const std::vector<Tensor>& hx,
+                                           const std::vector<Tensor>& params, bool has_biases,
+                                           int64_t num_layers, double dropout_p, bool training,
+                                           bool bidirectional, bool batch_first) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"rnn_tanh", sig::rnn_tanh>::call(
+            input, hx, params, has_biases, num_layers, dropout_p, training, bidirectional,
+            batch_first);
+    };
+    if (!composable(2, input, hx, params, num_layers)) return host();
+    auto r = rnn_compose(2, input, hx, params, has_biases, num_layers, dropout_p, training,
+                         bidirectional, batch_first);
+    return {std::get<0>(r), std::get<1>(r)};
+}
+
+std::tuple<Tensor, Tensor> rnn_relu_kernel(const Tensor& input, const std::vector<Tensor>& hx,
+                                           const std::vector<Tensor>& params, bool has_biases,
+                                           int64_t num_layers, double dropout_p, bool training,
+                                           bool bidirectional, bool batch_first) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"rnn_relu", sig::rnn_relu>::call(
+            input, hx, params, has_biases, num_layers, dropout_p, training, bidirectional,
+            batch_first);
+    };
+    if (!composable(3, input, hx, params, num_layers)) return host();
+    auto r = rnn_compose(3, input, hx, params, has_biases, num_layers, dropout_p, training,
+                         bidirectional, batch_first);
+    return {std::get<0>(r), std::get<1>(r)};
+}
+
 }  // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPURNNKernels) {
     m.impl("gru", static_cast<sig::gru*>(&gru_kernel));
     m.impl("lstm", static_cast<sig::lstm*>(&lstm_kernel));
+    m.impl("rnn_relu", static_cast<sig::rnn_relu*>(&rnn_relu_kernel));
+    m.impl("rnn_tanh", static_cast<sig::rnn_tanh*>(&rnn_tanh_kernel));
 }
 
 }  // namespace npu
