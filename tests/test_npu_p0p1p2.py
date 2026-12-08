@@ -4625,3 +4625,36 @@ def test_constant_pad_nd_backward(dtype, tol, input_shape, pad, grad_shape):
     close(tp.constant_pad_nd_backward(g.to("npu"), list(pad)),
           tp.constant_pad_nd_backward(g, list(pad)), tol,
           f"constant_pad_nd_backward {input_shape} {pad}")
+
+
+# -- P77: cosine embedding loss ---------------------------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+@pytest.mark.parametrize("margin", [0.0, 0.5])
+def test_cosine_embedding_loss(dtype, tol, reduction, margin):
+    tp.manual_seed(110)
+    x1 = rand(8, 5, seed=110, dtype=dtype)
+    x2 = rand(8, 5, seed=111, dtype=dtype)
+    labels = tp.tensor([1.0, 1.0, -1.0, -1.0, 0.0, 1.0, -1.0, 1.0]).to(dtype)
+    close(tp.cosine_embedding_loss(x1.to("npu"), x2.to("npu"), labels.to("npu"),
+                                   margin, reduction),
+          tp.cosine_embedding_loss(x1, x2, labels, margin, reduction), tol,
+          f"cosine_embedding_loss red={reduction} margin={margin}")
+    grad = rand(8, seed=112, dtype=dtype) if reduction == 0 else tp.tensor(0.7).to(dtype)
+    got = tp.tp_cosine_embedding_loss_backward(grad.to("npu"), x1.to("npu"), x2.to("npu"),
+                                               labels.to("npu"), margin, reduction)
+    want = tp.tp_cosine_embedding_loss_backward(grad, x1, x2, labels, margin, reduction)
+    close(got[0], want[0], tol, f"cosine grad input1 red={reduction} margin={margin}")
+    close(got[1], want[1], tol, f"cosine grad input2 red={reduction} margin={margin}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_cosine_embedding_loss_integer_labels(dtype, tol):
+    tp.manual_seed(113)
+    x1 = rand(6, 4, seed=113, dtype=dtype)
+    x2 = rand(6, 4, seed=114, dtype=dtype)
+    labels = tp.tensor([1, -1, 0, 1, -1, 1])
+    close(tp.cosine_embedding_loss(x1.to("npu"), x2.to("npu"), labels.to("npu"), 0.5, 1),
+          tp.cosine_embedding_loss(x1, x2, labels, 0.5, 1), tol,
+          "cosine_embedding_loss integer labels")

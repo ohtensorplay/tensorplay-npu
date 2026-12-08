@@ -1166,6 +1166,20 @@ def main():
     cpu_ms, _ = bench(tp.clamp_backward, cg_cpu, cs_cpu, -0.5, 0.5)
     report("clamp_backward(4096x256)", npu_ms, cpu_ms)
 
+    ce1 = tp.randn(4096, 256, device="npu")
+    ce2 = tp.randn(4096, 256, device="npu")
+    ce_lab = tp.ones(4096, dtype=tp.int64, device="npu")
+    ce1_cpu, ce2_cpu, ce_lab_cpu = ce1.cpu(), ce2.cpu(), ce_lab.cpu()
+    npu_ms, _ = bench(tp.cosine_embedding_loss, ce1, ce2, ce_lab, 0.5, 1)
+    cpu_ms, _ = bench(tp.cosine_embedding_loss, ce1_cpu, ce2_cpu, ce_lab_cpu, 0.5, 1)
+    report("cosine_embedding_loss(4096x256)", npu_ms, cpu_ms)
+    ce_g = tp.randn(4096, device="npu")
+    ce_g_cpu = ce_g.cpu()
+    npu_ms, _ = bench(tp.tp_cosine_embedding_loss_backward, ce_g, ce1, ce2, ce_lab, 0.5, 0)
+    cpu_ms, _ = bench(tp.tp_cosine_embedding_loss_backward, ce_g_cpu, ce1_cpu, ce2_cpu,
+                      ce_lab_cpu, 0.5, 0)
+    report("cosine_embedding_loss_backward(4096x256)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
