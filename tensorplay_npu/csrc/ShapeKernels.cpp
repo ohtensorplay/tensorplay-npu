@@ -15,6 +15,8 @@
 #include "AscendTensor.h"
 #include "CpuFallback.h"
 #include "Dispatcher.h"
+#include "TypePromotion.h"
+#include "Utils.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
 namespace tensorplay {
@@ -97,6 +99,28 @@ Tensor expand_kernel(const Tensor& self, const std::vector<int64_t>& size, bool 
 
 Tensor broadcast_to_kernel(const Tensor& self, const std::vector<int64_t>& size) {
     return expand_impl(self, size);
+}
+
+// -- broadcast_tensors ------------------------------------------------------
+
+// The common shape of the operands, then one view per operand: an operand
+// already at that shape is returned untouched, the rest are stretched with
+// zero strides.  Shape mismatches raise through the shared broadcast rule.
+std::vector<Tensor> broadcast_tensors_kernel(const std::vector<Tensor>& tensors) {
+    std::vector<int64_t> shape;
+    for (const Tensor& t : tensors) {
+        shape = broadcast_shapes(shape, t.sizes().vec());
+    }
+    std::vector<Tensor> outs;
+    outs.reserve(tensors.size());
+    for (const Tensor& t : tensors) {
+        if (t.sizes().vec() == shape) {
+            outs.push_back(t);
+            continue;
+        }
+        outs.push_back(expand_impl(t, shape));
+    }
+    return outs;
 }
 
 // -- diagonal ---------------------------------------------------------------
@@ -641,6 +665,36 @@ Tensor diagflat_kernel(const Tensor& self, int64_t offset) {
     return out;
 }
 
+// -- vander -----------------------------------------------------------------
+
+// A Vandermonde matrix of the running powers of one vector: every later
+// column multiplies the previous one by the vector again, so a cumulative
+// product along the row builds the powers and the ones column heads them.
+Tensor vander_kernel(const Tensor& x, std::optional<int64_t> n, bool increasing) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"vander", sig::vander>::call(x, n, increasing);
+    };
+    const int64_t columns = n.value_or(x.dim() == 1 ? x.size(0) : 0);
+    const DType dtype = promoteTypes(x.dtype(), DType::Int64);
+    const bool native = on_device(x) && x.dim() == 1 && is_native_float(x.dtype()) &&
+                        is_native_float(dtype) && !has_negative_stride(x) &&
+                        (n.has_value() ? *n >= 0 : true) && x.numel() > 0;
+    if (!native) return host();
+    Tensor result = Tensor::ones({x.size(0), std::min<int64_t>(columns, 1)}, dtype,
+                                 x.device(), false);
+    if (columns > 1) {
+        Tensor powers = Tensor::cumprod(x.unsqueeze(1).expand({x.size(0), columns - 1}), 1,
+                                        dtype);
+        result = Tensor::cat({result, powers}, 1);
+    }
+    return increasing ? result : result.flip({1});
+}
+
+// The increasing-left form of the same matrix.
+Tensor linalg_vander_kernel(const Tensor& x, std::optional<int64_t> n) {
+    return vander_kernel(x, n, true);
+}
+
 // -- diag / trace -----------------------------------------------------------
 
 Tensor diag_kernel(const Tensor& self, int64_t diagonal) {
@@ -1133,6 +1187,10 @@ int64_t version_kernel(const Tensor& self) { return static_cast<int64_t>(self._v
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("expand", static_cast<sig::expand*>(&expand_kernel));
     m.impl("broadcast_to", static_cast<sig::broadcast_to*>(&broadcast_to_kernel));
+    m.impl("broadcast_tensors",
+           static_cast<sig::broadcast_tensors*>(&broadcast_tensors_kernel));
+    m.impl("vander", static_cast<sig::vander*>(&vander_kernel));
+    m.impl("linalg_vander", static_cast<sig::linalg_vander*>(&linalg_vander_kernel));
     m.impl("diagonal", static_cast<sig::diagonal*>(&diagonal_kernel));
     m.impl("tril", static_cast<sig::tril*>(&tril_kernel));
     m.impl("triu", static_cast<sig::triu*>(&triu_kernel));
