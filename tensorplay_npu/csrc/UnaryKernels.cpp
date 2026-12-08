@@ -1,6 +1,8 @@
 // Elementwise unary math and activations through the Ascend operator
 // library, with the backward kernels autograd calls for the activations.
 
+#include <cmath>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -114,6 +116,43 @@ TP_NPU_UNARY(ndtri, "aclnnNdtri", ndtri)
 // non-negative side, pi on the other.
 TP_NPU_UNARY(angle, "aclnnAngleV2", angle)
 #undef TP_NPU_UNARY
+
+// -- reciprocals of the circular functions ----------------------------------
+
+// ``sec``, ``csc`` and ``cot`` are the reciprocals of the cosine, sine and
+// tangent: a trigonometric pass followed by a reciprocal pass, both in the
+// operand's own width.
+Tensor sec_kernel(const Tensor& self) {
+    if (!native_operand(self)) return cpu_fallback::Kernel<"sec", sig::sec>::call(self);
+    return reciprocal_kernel(cos_kernel(self));
+}
+
+Tensor csc_kernel(const Tensor& self) {
+    if (!native_operand(self)) return cpu_fallback::Kernel<"csc", sig::csc>::call(self);
+    return reciprocal_kernel(sin_kernel(self));
+}
+
+Tensor cot_kernel(const Tensor& self) {
+    if (!native_operand(self)) return cpu_fallback::Kernel<"cot", sig::cot>::call(self);
+    return reciprocal_kernel(tan_kernel(self));
+}
+
+// -- entr -------------------------------------------------------------------
+
+// ``-x log(x)`` above zero, zero at zero and negative infinity below it; a
+// not-a-number operand stays not-a-number.  The cases are picked with masks,
+// so the pass stays elementwise.
+Tensor entr_kernel(const Tensor& self) {
+    auto host = [&]() { return cpu_fallback::Kernel<"entr", sig::entr>::call(self); };
+    if (!native_operand(self)) return host();
+    const Tensor x = self;
+    const Tensor positive = log_kernel(x).mul(x).neg();
+    Tensor out = Tensor::where(x.gt(Scalar(0.0)), positive,
+                               Scalar(-std::numeric_limits<double>::infinity()));
+    out = Tensor::where(x.eq(Scalar(0.0)), Scalar(0.0), out);
+    out = Tensor::where(x.isnan(), x, out);
+    return native_operand(out) ? out : host();
+}
 
 // In-place elementwise math.  Operators with a writing variant update the
 // operand where it lies; the rest compute a fresh result and copy it back over
@@ -573,6 +612,10 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
     m.impl("sgn", static_cast<sig::sgn*>(&sgn_kernel));
     m.impl("ndtri", static_cast<sig::ndtri*>(&ndtri_kernel));
     m.impl("angle", static_cast<sig::angle*>(&angle_kernel));
+    m.impl("sec", static_cast<sig::sec*>(&sec_kernel));
+    m.impl("csc", static_cast<sig::csc*>(&csc_kernel));
+    m.impl("cot", static_cast<sig::cot*>(&cot_kernel));
+    m.impl("entr", static_cast<sig::entr*>(&entr_kernel));
     // In-place forms of the same elementwise operators.
     m.impl("exp_", static_cast<sig::exp_*>(&exp__kernel));
     m.impl("log_", static_cast<sig::log_*>(&log__kernel));

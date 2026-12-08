@@ -321,6 +321,51 @@ Tensor div_kernel(const Tensor& self, const Tensor& other) {
     return cpu_fallback::Kernel<"div.Tensor", sig::div__Tensor>::call(self, other);
 }
 
+// -- copysign, squared difference -------------------------------------------
+
+// A negative zero keeps its sign bit without comparing below zero, so the sign
+// is probed through the reciprocal as well as the comparison; the infinity the
+// reciprocal produces carries that bit.
+Tensor sign_is_negative(const Tensor& t) {
+    const Tensor below = t.lt(Scalar(0.0));
+    const Tensor zero = t.eq(Scalar(0.0));
+    const Tensor neg_zero = zero.logical_and(t.reciprocal().lt(Scalar(0.0)));
+    return below.logical_or(neg_zero);
+}
+
+// The magnitude of one operand carrying the sign of the other, computed in the
+// promoted width of the pair.
+Tensor copysign_tensor_kernel(const Tensor& self, const Tensor& other) {
+    const DType dtype = promoteTypes(self.dtype(), other.dtype());
+    const bool native = self.device().is_privateuse1() && other.device().is_privateuse1() &&
+                        is_native_float(dtype) && self.dim() <= kMaxAclDims &&
+                        other.dim() <= kMaxAclDims && !has_negative_stride(self) &&
+                        !has_negative_stride(other);
+    if (!native) {
+        return cpu_fallback::Kernel<"copysign.Tensor", sig::copysign__Tensor>::call(self, other);
+    }
+    const Tensor a = compute_operand(self, dtype);
+    const Tensor b = compute_operand(other, dtype);
+    const Tensor mag = a.abs();
+    const Tensor out = Tensor::where(sign_is_negative(b), mag.neg(), mag);
+    if (!out.device().is_privateuse1()) {
+        return cpu_fallback::Kernel<"copysign.Tensor", sig::copysign__Tensor>::call(self, other);
+    }
+    return out;
+}
+
+// The scalar partner carries only a sign, which is known before the pass runs.
+Tensor copysign_scalar_kernel(const Tensor& self, const Scalar& other) {
+    const bool native = self.device().is_privateuse1() && is_native_float(self.dtype()) &&
+                        self.dim() <= kMaxAclDims && !has_negative_stride(self);
+    if (!native) {
+        return cpu_fallback::Kernel<"copysign.Scalar", sig::copysign__Scalar>::call(self, other);
+    }
+    const Tensor a = compute_operand(self, promoteTypes(self.dtype(), DType::Float32));
+    const Tensor mag = a.abs();
+    return std::signbit(other.toDouble()) ? mag.neg() : mag;
+}
+
 Tensor& add__kernel(Tensor& self, const Tensor& other, const Scalar& alpha) {
     if (binary(self, other, alpha.toDouble(), BinOp::Add, self)) return self;
     return cpu_fallback::Kernel<"add_.Tensor", sig::add___Tensor>::call(self, other, alpha);
@@ -396,6 +441,15 @@ bool native_pair(const Tensor& a, const Tensor& b) {
     return a.device().is_privateuse1() && b.device().is_privateuse1() &&
            is_native_float(binary_result_dtype(a, b)) && a.dim() <= kMaxAclDims &&
            b.dim() <= kMaxAclDims && !has_negative_stride(a) && !has_negative_stride(b);
+}
+
+// The subtraction multiplied by itself.
+Tensor squared_difference_kernel(const Tensor& self, const Tensor& other) {
+    if (!native_pair(self, other)) {
+        return cpu_fallback::Kernel<"squared_difference", sig::squared_difference>::call(self, other);
+    }
+    const Tensor d = sub_kernel(self, other, Scalar(1));
+    return mul_kernel(d, d);
 }
 
 // One out-of-place launch for a two-operand elementwise operator whose
@@ -2199,6 +2253,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("atan2_", static_cast<sig::atan2_*>(&atan2__kernel));
     m.impl("arctan2_", static_cast<sig::arctan2_*>(&arctan2__kernel));
     m.impl("xlog1py", static_cast<sig::xlog1py*>(&xlog1py_kernel));
+    m.impl("copysign.Tensor", static_cast<sig::copysign__Tensor*>(&copysign_tensor_kernel));
+    m.impl("copysign.Scalar", static_cast<sig::copysign__Scalar*>(&copysign_scalar_kernel));
+    m.impl("squared_difference", static_cast<sig::squared_difference*>(&squared_difference_kernel));
     m.impl("xlogy", static_cast<sig::xlogy*>(&xlogy_tensor_kernel));
     m.impl("xlogy.Tensor", static_cast<sig::xlogy__Tensor*>(&xlogy_tensor_kernel));
     m.impl("xlogy.Scalar_Self",
