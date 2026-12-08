@@ -1176,6 +1176,175 @@ Tensor inner_kernel(const Tensor& self, const Tensor& other) {
     return product.reshape(out_shape);
 }
 
+// -- gradients of the contractions -------------------------------------------
+
+// Every operand of these adjoints is a dense floating-point tensor the cube
+// can read; anything else takes the host.
+bool native_gradient_operand(const Tensor& t) {
+    return t.device().is_privateuse1() && is_native_float(t.dtype()) &&
+           t.dim() <= kMaxAclDims && !has_negative_stride(t);
+}
+
+// Fold ``input`` onto ``target`` by summing every axis the target broadcast
+// over -- the leading axes the target does not have included -- and viewing
+// the kept extents back to the target shape.  A size the target cannot
+// broadcast to is not this path's to answer.
+std::optional<Tensor> sum_to_shape_device(const Tensor& input,
+                                          const std::vector<int64_t>& target) {
+    const std::vector<int64_t> source = input.sizes().vec();
+    if (target.size() > source.size()) return std::nullopt;
+    const int64_t leading = static_cast<int64_t>(source.size()) -
+                            static_cast<int64_t>(target.size());
+    std::vector<int64_t> dims;
+    for (int64_t i = 0; i < leading; ++i) dims.push_back(i);
+    for (size_t i = 0; i < target.size(); ++i) {
+        const int64_t extent = source[static_cast<size_t>(leading) + i];
+        if (target[i] != 1 && target[i] != extent) return std::nullopt;
+        if (target[i] == 1 && extent != 1) {
+            dims.push_back(leading + static_cast<int64_t>(i));
+        }
+    }
+    if (dims.empty()) {
+        return source == target ? input : input.reshape(target);
+    }
+    Tensor folded = input.sum(dims, /*keepdim=*/true);
+    if (!folded.device().is_privateuse1()) return std::nullopt;
+    return folded.reshape(target);
+}
+
+// The gradient of one product operand is the incoming gradient contracted
+// with the other operand.  A vector operand is lifted to a row or a column
+// for the product and lowered again afterwards; the batch axes the product
+// broadcast over are summed back onto the operand's shape.
+Tensor matmul_backward_self_kernel(const Tensor& grad_output, const Tensor& self,
+                                   const Tensor& other) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"matmul_backward_self",
+                                    sig::matmul_backward_self>::call(grad_output, self, other);
+    };
+    if (!native_gradient_operand(grad_output) || !native_gradient_operand(self) ||
+        !native_gradient_operand(other) || grad_output.dtype() != other.dtype()) {
+        return host();
+    }
+    const bool self_vector = self.dim() == 1;
+    const bool other_vector = other.dim() == 1;
+    const Tensor self_matrix = self_vector ? self.unsqueeze(0) : self;
+    const Tensor other_matrix = other_vector ? other.unsqueeze(-1) : other;
+    Tensor grad_matrix = grad_output;
+    if (self_vector && other_vector) {
+        grad_matrix = grad_output.unsqueeze(0).unsqueeze(0);
+    } else if (self_vector) {
+        grad_matrix = grad_output.unsqueeze(-2);
+    } else if (other_vector) {
+        grad_matrix = grad_output.unsqueeze(-1);
+    }
+    Tensor grad = matmul_kernel(grad_matrix, other_matrix.transpose(-2, -1));
+    if (!grad.device().is_privateuse1()) return host();
+    const std::optional<Tensor> folded =
+        sum_to_shape_device(grad, self_matrix.sizes().vec());
+    if (!folded) return host();
+    grad = *folded;
+    if (self_vector) grad = grad.squeeze(0);
+    if (grad.dtype() != self.dtype()) grad = cast_on_device(grad, self.dtype());
+    return grad.device().is_privateuse1() ? grad : host();
+}
+
+Tensor matmul_backward_other_kernel(const Tensor& grad_output, const Tensor& self,
+                                    const Tensor& other) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"matmul_backward_other",
+                                    sig::matmul_backward_other>::call(grad_output, self, other);
+    };
+    if (!native_gradient_operand(grad_output) || !native_gradient_operand(self) ||
+        !native_gradient_operand(other) || grad_output.dtype() != self.dtype()) {
+        return host();
+    }
+    const bool self_vector = self.dim() == 1;
+    const bool other_vector = other.dim() == 1;
+    const Tensor self_matrix = self_vector ? self.unsqueeze(0) : self;
+    const Tensor other_matrix = other_vector ? other.unsqueeze(-1) : other;
+    Tensor grad_matrix = grad_output;
+    if (self_vector && other_vector) {
+        grad_matrix = grad_output.unsqueeze(0).unsqueeze(0);
+    } else if (self_vector) {
+        grad_matrix = grad_output.unsqueeze(-2);
+    } else if (other_vector) {
+        grad_matrix = grad_output.unsqueeze(-1);
+    }
+    Tensor grad = matmul_kernel(self_matrix.transpose(-2, -1), grad_matrix);
+    if (!grad.device().is_privateuse1()) return host();
+    const std::optional<Tensor> folded =
+        sum_to_shape_device(grad, other_matrix.sizes().vec());
+    if (!folded) return host();
+    grad = *folded;
+    if (other_vector) grad = grad.squeeze(-1);
+    if (grad.dtype() != other.dtype()) grad = cast_on_device(grad, other.dtype());
+    return grad.device().is_privateuse1() ? grad : host();
+}
+
+// The contraction of the trailing axis in reverse: the product of the
+// incoming gradient with the other operand, viewed back to the operand's
+// shape.  Both operands are flattened to (rows, n) the way the forward
+// contraction reads them; a scalar operand contracts to a single answer.
+int64_t inner_rows_of(const Tensor& t) {
+    int64_t rows = 1;
+    for (int64_t d = 0; d + 1 < t.dim(); ++d) rows *= t.sizes()[d];
+    return rows;
+}
+
+Tensor inner_backward_self_kernel(const Tensor& grad_output, const Tensor& self,
+                                  const Tensor& other) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"inner_backward_self",
+                                    sig::inner_backward_self>::call(grad_output, self, other);
+    };
+    if (!native_gradient_operand(grad_output) || !native_gradient_operand(self) ||
+        !native_gradient_operand(other) || grad_output.dtype() != self.dtype() ||
+        grad_output.dtype() != other.dtype()) {
+        return host();
+    }
+    const std::vector<int64_t> shape = self.sizes().vec();
+    if (self.dim() == 0) {
+        Tensor total = grad_output.mul(other).sum();
+        if (!total.device().is_privateuse1()) return host();
+        return total.reshape(shape);
+    }
+    if (other.dim() == 0) return grad_output.mul(other);
+    const int64_t rows_a = inner_rows_of(self);
+    const int64_t rows_b = inner_rows_of(other);
+    const int64_t inner = other.sizes()[other.dim() - 1];
+    Tensor grad2 = grad_output.reshape({rows_a, rows_b});
+    Tensor out = matmul_kernel(grad2, other.reshape({rows_b, inner})).reshape(shape);
+    return out.device().is_privateuse1() ? out : host();
+}
+
+Tensor inner_backward_other_kernel(const Tensor& grad_output, const Tensor& self,
+                                   const Tensor& other) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"inner_backward_other",
+                                    sig::inner_backward_other>::call(grad_output, self, other);
+    };
+    if (!native_gradient_operand(grad_output) || !native_gradient_operand(self) ||
+        !native_gradient_operand(other) || grad_output.dtype() != self.dtype() ||
+        grad_output.dtype() != other.dtype()) {
+        return host();
+    }
+    const std::vector<int64_t> shape = other.sizes().vec();
+    if (other.dim() == 0) {
+        Tensor total = grad_output.mul(self).sum();
+        if (!total.device().is_privateuse1()) return host();
+        return total.reshape(shape);
+    }
+    if (self.dim() == 0) return grad_output.mul(self);
+    const int64_t rows_a = inner_rows_of(self);
+    const int64_t rows_b = inner_rows_of(other);
+    const int64_t inner = self.sizes()[self.dim() - 1];
+    Tensor grad2 = grad_output.reshape({rows_a, rows_b});
+    Tensor out = matmul_kernel(grad2.transpose(0, 1), self.reshape({rows_a, inner}))
+                     .reshape(shape);
+    return out.device().is_privateuse1() ? out : host();
+}
+
 // The Kronecker product interleaves one factor into every position of the
 // other, which is a broadcast product over interleaved extents followed by a
 // view back to the combined shape.
@@ -1391,6 +1560,14 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
            static_cast<sig::linalg_matrix_power*>(&matrix_power_kernel));
     m.impl("outer", static_cast<sig::outer*>(&outer_kernel));
     m.impl("inner", static_cast<sig::inner*>(&inner_kernel));
+    m.impl("matmul_backward_self",
+           static_cast<sig::matmul_backward_self*>(&matmul_backward_self_kernel));
+    m.impl("matmul_backward_other",
+           static_cast<sig::matmul_backward_other*>(&matmul_backward_other_kernel));
+    m.impl("inner_backward_self",
+           static_cast<sig::inner_backward_self*>(&inner_backward_self_kernel));
+    m.impl("inner_backward_other",
+           static_cast<sig::inner_backward_other*>(&inner_backward_other_kernel));
     m.impl("kron", static_cast<sig::kron*>(&kron_kernel));
     m.impl("linalg_solve_triangular",
            static_cast<sig::linalg_solve_triangular*>(&solve_triangular_kernel));

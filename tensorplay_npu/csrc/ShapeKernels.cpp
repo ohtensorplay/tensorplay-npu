@@ -1404,6 +1404,21 @@ bool is_coalesced_kernel(const Tensor& self) { return self.is_coalesced(); }
 
 int64_t version_kernel(const Tensor& self) { return static_cast<int64_t>(self._version()); }
 
+// The adjoint of a permutation maps the incoming gradient back through the
+// inverse order; the view shares the storage, so no element is moved.
+Tensor permute_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                               const std::vector<int64_t>& dims) {
+    (void)self;
+    const int64_t ndim = grad_output.dim();
+    TP_CHECK(static_cast<int64_t>(dims.size()) == ndim,
+             "permute_backward: dims size mismatch");
+    std::vector<int64_t> inverse(static_cast<size_t>(ndim));
+    for (int64_t i = 0; i < ndim; ++i) {
+        inverse[static_cast<size_t>(wrap_dim(dims[static_cast<size_t>(i)], ndim))] = i;
+    }
+    return grad_output.permute(inverse);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
@@ -1461,6 +1476,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("diagonal_backward",
            static_cast<sig::diagonal_backward*>(&diagonal_backward_kernel));
     m.impl("trace_backward", static_cast<sig::trace_backward*>(&trace_backward_kernel));
+    m.impl("permute_backward", static_cast<sig::permute_backward*>(&permute_backward_kernel));
     m.impl("diag_embed", static_cast<sig::diag_embed*>(&diag_embed_kernel));
     m.impl("flip", static_cast<sig::flip*>(&flip_kernel));
     m.impl("diff", static_cast<sig::diff*>(&diff_kernel));

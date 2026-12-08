@@ -390,6 +390,25 @@ Tensor native_dropout_backward_kernel(const Tensor& grad_output, const Tensor& m
     return out.device().is_privateuse1() ? out : host();
 }
 
+// The second derivative of the dropout scaling: the map is linear in its
+// incoming gradient, so the same mask-and-scale factor applies and the
+// intermediate gradient contributes no term of its own.
+Tensor native_dropout_double_backward_kernel(const Tensor& ggI, const Tensor& grad,
+                                             const Tensor& mask, double scale) {
+    (void)grad;
+    auto host = [&] {
+        return cpu_fallback::Kernel<"native_dropout_double_backward",
+                                    sig::native_dropout_double_backward>::call(ggI, grad, mask,
+                                                                               scale);
+    };
+    if (!ggI.device().is_privateuse1() || !is_native_float(ggI.dtype()) ||
+        !mask.device().is_privateuse1()) {
+        return host();
+    }
+    const Tensor out = native_dropout_backward_kernel(ggI, mask, scale);
+    return out.device().is_privateuse1() ? out : host();
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPURandomKernels) {
@@ -410,6 +429,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPURandomKernels) {
     m.impl("native_dropout", static_cast<sig::native_dropout*>(&native_dropout_kernel));
     m.impl("native_dropout_backward",
            static_cast<sig::native_dropout_backward*>(&native_dropout_backward_kernel));
+    m.impl("native_dropout_double_backward",
+           static_cast<sig::native_dropout_double_backward*>(
+               &native_dropout_double_backward_kernel));
 }
 
 } // namespace npu

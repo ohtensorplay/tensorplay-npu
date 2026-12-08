@@ -599,6 +599,16 @@ void foreach_pow_scalar_list_(TensorList self, const std::vector<Scalar>& expone
     for (size_t i = 0; i < self.size(); ++i) self[i].pow_(exponents[i]);
 }
 
+// One scalar base raised to a list of exponents: a null-shaped constant of
+// the exponent's own type and device stands in for the base, so the element
+// step is the plain two-tensor power of that device.
+TensorList foreach_pow_scalar_tensor(const Scalar& self, const TensorList& exponent) {
+    return map_list(exponent, [&](const Tensor& value) {
+        Tensor base = Tensor::full({}, self, value.dtype(), value.device());
+        return base.pow(value);
+    });
+}
+
 // -- lerp ---------------------------------------------------------------------
 
 TensorList foreach_lerp_scalar(const TensorList& self, const TensorList& tensors1,
@@ -707,6 +717,11 @@ TensorList foreach_copy(const TensorList& self, const TensorList& src, bool non_
     return map_list(src, [](const Tensor& s) { return s.clone(); });
 }
 
+// A fresh tensor per entry, on the entry's own device and in its own type.
+TensorList foreach_clone(const TensorList& self, std::optional<int64_t> memory_format) {
+    return map_list(self, [&](const Tensor& t) { return t.clone(memory_format); });
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUForeachKernels) {
@@ -798,6 +813,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUForeachKernels) {
     m.impl("_foreach_zero_", static_cast<sig::_foreach_zero_*>(&foreach_zero_));
     m.impl("_foreach_copy", static_cast<sig::_foreach_copy*>(&foreach_copy));
     m.impl("_foreach_copy_", static_cast<sig::_foreach_copy_*>(&foreach_copy_));
+    m.impl("_foreach_clone", static_cast<sig::_foreach_clone*>(&foreach_clone));
 #define TP_FOREACH_UNARY_IMPL(name)                                                 \
     m.impl("_foreach_" #name, static_cast<sig::_foreach_##name*>(&foreach_##name));   \
     m.impl("_foreach_" #name "_",                                                    \
@@ -895,6 +911,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUForeachKernels) {
            static_cast<sig::_foreach_pow__ScalarList*>(&foreach_pow_scalar_list));
     m.impl("_foreach_pow_.ScalarList",
            static_cast<sig::_foreach_pow___ScalarList*>(&foreach_pow_scalar_list_));
+    m.impl("_foreach_pow.ScalarAndTensor",
+           static_cast<sig::_foreach_pow__ScalarAndTensor*>(&foreach_pow_scalar_tensor));
 
     m.impl("_foreach_lerp.Scalar", static_cast<sig::_foreach_lerp__Scalar*>(&foreach_lerp_scalar));
     m.impl("_foreach_lerp_.Scalar",
