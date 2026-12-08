@@ -156,6 +156,92 @@ Tensor deform_conv2d_kernel(const Tensor& input, const Tensor& weight, const Ten
     return out;
 }
 
+// -- deformable conv2d backward --------------------------------------------
+
+const OpApi& deform_conv2d_backward_api() {
+    static const OpApi api("aclnnDeformableConv2dBackward");
+    return api;
+}
+
+// The backward reads the deformable offsets the forward computes, so the
+// spelling that keeps the forward's second output recomputes it here and
+// hands it over rather than carrying it through a separate schema operand.
+std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> deform_conv2d_backward_kernel(
+        const Tensor& grad_output, const Tensor& input, const Tensor& weight,
+        const Tensor& offset, const Tensor& mask, const std::optional<Tensor>& bias,
+        const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+        const std::vector<int64_t>& dilation, int64_t groups, int64_t offset_groups,
+        bool use_mask, const std::vector<bool>& output_mask) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"deform_conv2d_backward", sig::deform_conv2d_backward>::call(
+            grad_output, input, weight, offset, mask, bias, stride, padding, dilation,
+            groups, offset_groups, use_mask, output_mask);
+    };
+    if (!grad_output.device().is_privateuse1() || !input.device().is_privateuse1() ||
+        !weight.device().is_privateuse1() || !offset.device().is_privateuse1() ||
+        (bias.has_value() && bias->defined() && !bias->device().is_privateuse1()) ||
+        !is_native_float(input.dtype()) || grad_output.dtype() != input.dtype() ||
+        input.dtype() != weight.dtype() || input.dtype() != offset.dtype() ||
+        grad_output.dim() != 4 || input.dim() != 4 || weight.dim() != 4 || offset.dim() != 4 ||
+        has_negative_stride(grad_output) || has_negative_stride(input) ||
+        has_negative_stride(weight) || has_negative_stride(offset) ||
+        use_mask || output_mask.size() != 5 || output_mask[3] ||
+        !deform_conv2d_backward_api().valid() || !deform_conv2d_api().valid()) {
+        return host();
+    }
+    const int index = index_of(input.device());
+    const DType dtype = input.dtype();
+    const int64_t N = input.sizes()[0];
+    const int64_t C_in = input.sizes()[1];
+    const int64_t C_out = weight.sizes()[0];
+    const int64_t kH = weight.sizes()[2];
+    const int64_t kW = weight.sizes()[3];
+    const int64_t H_out = offset.sizes()[2];
+    const int64_t W_out = offset.sizes()[3];
+    if (weight.sizes()[1] * groups != C_in || offset.sizes()[1] != offset_groups * 2 * kH * kW) {
+        return host();
+    }
+    const std::vector<int64_t> conv_shape = {N, C_out, H_out, W_out};
+    Tensor conv = empty_on(conv_shape, dtype, index);
+    const std::vector<int64_t> offset_out_shape = {N, C_in, H_out * kH, W_out * kW};
+    Tensor offset_out = empty_on(offset_out_shape, dtype, index);
+    const std::vector<int64_t> grad_input_shape(input.sizes().begin(), input.sizes().end());
+    Tensor grad_input = empty_on(grad_input_shape, dtype, index);
+    const std::vector<int64_t> grad_weight_shape(weight.sizes().begin(), weight.sizes().end());
+    Tensor grad_weight = empty_on(grad_weight_shape, dtype, index);
+    const std::vector<int64_t> grad_offset_shape(offset.sizes().begin(), offset.sizes().end());
+    Tensor grad_offset = empty_on(grad_offset_shape, dtype, index);
+    Tensor grad_bias = empty_on({C_out}, dtype, index);
+    AclArgs args;
+    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCHW);
+    const AclTensorRef gr = args.tensor_format(grad_output, ACL_FORMAT_NCHW);
+    const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCHW);
+    const AclTensorRef ofr = args.tensor_format(offset, ACL_FORMAT_NCHW);
+    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclIntArrayRef ksr = args.ints({kH, kW});
+    const AclIntArrayRef strr = args.ints(stride);
+    const AclIntArrayRef padr = args.ints(padding);
+    const AclIntArrayRef dilr = args.ints(dilation);
+    const AclTensorRef convr = args.tensor_format(conv, ACL_FORMAT_NCHW);
+    const AclTensorRef ofor = args.tensor_format(offset_out, ACL_FORMAT_NCHW);
+    const AclTensorRef gir = args.tensor_format(grad_input, ACL_FORMAT_NCHW);
+    const AclTensorRef gwr = args.tensor_format(grad_weight, ACL_FORMAT_NCHW);
+    const AclTensorRef gofr = args.tensor_format(grad_offset, ACL_FORMAT_NCHW);
+    const AclTensorRef gbr = args.tensor_format(grad_bias, ACL_FORMAT_ND);
+    deform_conv2d_api().run(index, ir, wr, ofr, br, ksr, strr, padr, dilr,
+                            groups, offset_groups, false, convr, ofor);
+    deform_conv2d_backward_api().run(index, ir, gr, ofor, wr, ofr, ksr, strr, padr, dilr,
+                                     groups, offset_groups, false, gir, gwr, gofr, gbr);
+    // The launch only writes the recomputed offsets and the four gradients;
+    // keep them alive until it has read them back.
+    synchronize(index);
+    // The mask gradient has no operator-library answer and the call does not
+    // ask for it here.
+    const std::vector<int64_t> grad_mask_shape = {N, offset_groups * kH * kW, H_out, W_out};
+    Tensor grad_mask = empty_on(grad_mask_shape, dtype, index);
+    return std::make_tuple(grad_input, grad_weight, grad_offset, grad_mask, grad_bias);
+}
+
 // -- depthwise conv2d -------------------------------------------------------
 
 // One filter run per input channel, so the weight keeps a singleton input
@@ -2456,6 +2542,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("conv2d", static_cast<sig::conv2d*>(&conv2d_kernel));
     m.impl("conv2d_relu", static_cast<sig::conv2d_relu*>(&conv2d_relu_kernel));
     m.impl("deform_conv2d", static_cast<sig::deform_conv2d*>(&deform_conv2d_kernel));
+    m.impl("deform_conv2d_backward",
+           static_cast<sig::deform_conv2d_backward*>(&deform_conv2d_backward_kernel));
     m.impl("_conv_depthwise2d", static_cast<sig::_conv_depthwise2d*>(&conv_depthwise2d_kernel));
     m.impl("convolution_backward",
            static_cast<sig::convolution_backward*>(&convolution_backward_kernel));
