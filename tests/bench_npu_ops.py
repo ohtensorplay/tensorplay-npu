@@ -897,6 +897,21 @@ def main():
     cpu_ms, _ = bench(tp._foreach_copy_, fc_dst_cpu, fc_src_cpu, False)
     report("_foreach_copy_(4x1M)", npu_ms, cpu_ms)
 
+    lc = tp.randn(256, 256, device="npu")
+    lc = lc @ lc.transpose(0, 1) + tp.eye(256, device="npu") * 256
+    lc_cpu = lc.cpu()
+    npu_ms, _ = bench(tp.cholesky, lc, False)
+    cpu_ms, _ = bench(tp.cholesky, lc_cpu, False)
+    report("cholesky(256,256)", npu_ms, cpu_ms)
+
+    cc_a = tp.randn(1024, 3, device="npu")
+    cc_b = tp.randn(1024, 3, device="npu")
+    cc_a_cpu = cc_a.cpu()
+    cc_b_cpu = cc_b.cpu()
+    npu_ms, _ = bench(tp.cross, cc_a, cc_b, 1)
+    cpu_ms, _ = bench(tp.cross, cc_a_cpu, cc_b_cpu, 1)
+    report("cross(1024,3)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

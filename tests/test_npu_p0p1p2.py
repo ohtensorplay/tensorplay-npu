@@ -3831,3 +3831,89 @@ def test_foreach_copy_cast_and_broadcast():
     close(dev_dst[0], src[0].to(tp.float16), 4e-3, "_foreach_copy_ cast")
     close(dev_dst[1], src[1].expand(2, 3).to(tp.float16), 4e-3,
           "_foreach_copy_ broadcast")
+
+
+# -- P63: the cholesky surface and the three-wide product --------------------
+
+def spd(*batch, n=4, seed=0, dtype=tp.float32):
+    """A well-conditioned symmetric positive-definite matrix batch."""
+    a = rand(*batch, n, n, seed=seed, dtype=dtype) * 0.3
+    return a @ a.transpose(-1, -2) + tp.eye(n, dtype=dtype) * float(n)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("upper", [False, True])
+def test_cholesky(dtype, tol, upper):
+    matrix = spd(2, dtype=dtype)
+    want = tp.cholesky(matrix, upper)
+    got = tp.cholesky(matrix.to("npu"), upper)
+    close(got, want, tol, f"cholesky upper={upper}")
+
+
+@pytest.mark.parametrize("upper", [False, True])
+def test_linalg_cholesky_ex(upper):
+    matrix = spd(3)
+    want = tp.linalg_cholesky_ex(matrix, upper=upper, check_errors=True)
+    got = tp.linalg_cholesky_ex(matrix.to("npu"), upper=upper, check_errors=True)
+    close(got[0], want[0], 1e-4, "linalg_cholesky_ex factor")
+    assert got[1].device.type == "npu"
+    assert got[1].dtype == tp.int32
+    assert tuple(got[1].shape) == tuple(want[1].shape)
+    assert got[1].cpu().abs().max().item() == 0
+
+
+def test_linalg_cholesky_ex_reports_failure():
+    bad = -tp.eye(4)
+    want = tp.linalg_cholesky_ex(bad, upper=False, check_errors=False)
+    got = tp.linalg_cholesky_ex(bad.to("npu"), upper=False, check_errors=False)
+    assert got[1].device.type == "npu"
+    assert got[1].dtype == tp.int32
+    assert got[1].cpu().item() == want[1].item() > 0
+
+
+@pytest.mark.parametrize("upper", [False, True])
+def test_cholesky_solve(upper):
+    matrix = spd(2)
+    factor = tp.cholesky(matrix, upper)
+    rhs = rand(2, 4, 3, seed=11)
+    want = tp.cholesky_solve(rhs, factor, upper)
+    got = tp.cholesky_solve(rhs.to("npu"), factor.to("npu"), upper)
+    close(got, want, 1e-4, f"cholesky_solve upper={upper}")
+
+
+def test_cholesky_solve_broadcast_rhs():
+    matrix = spd(2)
+    factor = tp.cholesky(matrix, False)
+    rhs = rand(4, 3, seed=12)
+    want = tp.cholesky_solve(rhs, factor, False)
+    got = tp.cholesky_solve(rhs.to("npu"), factor.to("npu"), False)
+    close(got, want, 1e-4, "cholesky_solve with a broadcast right-hand side")
+
+
+@pytest.mark.parametrize("upper", [False, True])
+def test_cholesky_inverse(upper):
+    matrix = spd(2)
+    factor = tp.cholesky(matrix, upper)
+    want = tp.cholesky_inverse(factor, upper)
+    got = tp.cholesky_inverse(factor.to("npu"), upper)
+    close(got, want, 1e-4, f"cholesky_inverse upper={upper}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_cross(dtype, tol):
+    for shape, dims in (((3, 4, 5), (0, -3)), ((4, 5, 3), (2, -1))):
+        a = rand(*shape, seed=13, dtype=dtype)
+        b = rand(*shape, seed=14, dtype=dtype)
+        for dim in dims:
+            want = tp.cross(a, b, dim)
+            got = tp.cross(a.to("npu"), b.to("npu"), dim)
+            close(got, want, tol, f"cross{shape} dim={dim}")
+
+
+def test_cross_broadcast_and_default_axis():
+    a = rand(4, 5, 3, seed=15)
+    b = rand(1, 5, 3, seed=16)
+    close(tp.cross(a.to("npu"), b.to("npu"), -1), tp.cross(a, b, -1), 1e-4,
+          "cross with a broadcast operand")
+    close(tp.cross(a.to("npu"), a.to("npu")), tp.cross(a, a), 1e-4,
+          "cross on the implicit axis")
