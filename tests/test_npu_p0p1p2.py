@@ -4178,3 +4178,75 @@ def test_squared_difference(dtype, tol):
     b = rand(8, 16, seed=53, dtype=dtype)
     close(tp.squared_difference(a.to("npu"), b.to("npu")), tp.squared_difference(a, b),
           tol, "squared_difference")
+
+
+# -- P71: normal tail, gated products, error reductions, spacing --------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_ndtr(dtype, tol):
+    x = rand(8, 16, seed=54, dtype=dtype).mul(2.5)
+    d = x.to("npu")
+    close(tp.ndtr(d), tp.ndtr(x), tol, "ndtr")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_silu_products(dtype, tol):
+    gate = rand(8, 16, seed=55, dtype=dtype)
+    up = rand(8, 16, seed=56, dtype=dtype)
+    want = tp.nn.functional.silu(gate).mul(up)
+    close(tp.silu_mul(gate.to("npu"), up.to("npu")), want, tol, "silu_mul")
+    close(tp.fused_swiglu(gate.to("npu"), up.to("npu")), want, tol, "fused_swiglu")
+    packed = tp.cat((gate, up), dim=1)
+    close(tp.silu_and_mul(packed.to("npu")), want, tol, "silu_and_mul")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_fused_error_reductions(dtype, tol):
+    a = rand(4, 8, seed=57, dtype=dtype)
+    b = rand(4, 8, seed=58, dtype=dtype)
+    diff = a.sub(b)
+    close(tp.sum_squared_error(a.to("npu"), b.to("npu")), diff.square().sum(), tol,
+          "sum_squared_error")
+    close(tp.sum_squared_error(a.to("npu"), b.to("npu"), dim=1),
+          diff.square().sum(1), tol, "sum_squared_error dim")
+    close(tp.sum_abs_error(a.to("npu"), b.to("npu"), dim=[1], keepdim=True),
+          diff.abs().sum(1, keepdim=True), tol, "sum_abs_error")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("p", [1.0, 2.0, 3.0, float("inf")])
+def test_pairwise_distance(dtype, tol, p):
+    x1 = rand(6, 9, seed=59, dtype=dtype)
+    x2 = rand(6, 9, seed=60, dtype=dtype)
+    want = x1.sub(x2).add(1e-6).norm(p, dim=-1)
+    close(tp.pairwise_distance(x1.to("npu"), x2.to("npu"), p=p), want, tol,
+          f"pairwise_distance p={p}")
+    close(tp.pairwise_distance(x1.to("npu"), x2.to("npu"), p=p, keepdim=True),
+          want.unsqueeze(-1), tol, f"pairwise_distance keepdim p={p}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_trapezoid(dtype, tol):
+    y = rand(3, 11, seed=61, dtype=dtype)
+    knots = tp.linspace(0.0, 1.0, 11).to(dtype)
+    for dim in (1, -1):
+        close(tp.trapezoid(y.to("npu"), dx=0.3, dim=dim), tp.trapezoid(y, dx=0.3, dim=dim),
+              tol, "trapezoid uniform")
+        close(tp.trapezoid(y.to("npu"), x=knots.to("npu"), dim=dim),
+              tp.trapezoid(y, x=knots, dim=dim), tol, "trapezoid sampled")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_isreal(dtype, tol):
+    x = rand(4, 6, seed=62, dtype=dtype)
+    want = tp.isreal(x)
+    got = tp.isreal(x.to("npu"))
+    assert got.dtype == tp.bool
+    assert got.cpu().tolist() == want.tolist()
+
+
+def test_nuclear_norm():
+    x = rand(2, 5, 4, seed=63, dtype=tp.float32)
+    close(tp.nuclear_norm(x.to("npu")), tp.nuclear_norm(x), 1e-4, "nuclear_norm")
+    close(tp.nuclear_norm(x.to("npu"), True), tp.nuclear_norm(x, True), 1e-4,
+          "nuclear_norm keepdim")
