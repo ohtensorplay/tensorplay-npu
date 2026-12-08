@@ -3557,3 +3557,80 @@ def test_index_put_impl(accumulate, unsafe):
                            pair.to("npu"), accumulate, unsafe)
     want = tp._C._index_put_impl_(base.clone(), [first, second], pair, accumulate, unsafe)
     close(dn, want, 1e-5, "index_put_impl pair of indices")
+
+
+# -- P56: the randomized relu and its recorded slopes ------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_rrelu_with_noise_training(dtype, tol):
+    lower, upper = 0.125, 0.25
+    x = rand(6, 8, seed=1, dtype=dtype)
+    noise = tp.zeros(list(x.shape), dtype=dtype).to("npu")
+    got = tp._C.rrelu_with_noise(x.to("npu"), noise, lower, upper, True, None)
+    close(got, x.mul(noise.cpu()), tol, "rrelu_with_noise training output")
+    xs = x.cpu().to(tp.float64).reshape(-1).tolist()
+    ns = noise.cpu().to(tp.float64).reshape(-1).tolist()
+    for xi, ni in zip(xs, ns):
+        if xi > 0:
+            assert abs(ni - 1.0) <= tol, (xi, ni)
+        else:
+            assert lower - tol <= ni <= upper + tol, (xi, ni)
+    # The draw varies across the non-positive elements.
+    negative = {round(n, 3) for x_i, n in zip(xs, ns) if x_i <= 0}
+    assert len(negative) > 1
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_rrelu_with_noise_eval(dtype, tol):
+    lower, upper = 0.2, 0.4
+    x = rand(5, 7, seed=2, dtype=dtype)
+    noise = tp.zeros(list(x.shape), dtype=dtype).to("npu")
+    got = tp._C.rrelu_with_noise(x.to("npu"), noise, lower, upper, False, None)
+    want = tp.nn.functional.leaky_relu(x, (lower + upper) / 2)
+    close(got, want, tol, "rrelu_with_noise evaluation output")
+    # The evaluation form never touches the buffer the caller passed.
+    assert noise.abs().max().item() == 0
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_rrelu_with_noise_backward(dtype, tol):
+    lower, upper = 0.125, 0.25
+    x = rand(6, 8, seed=3, dtype=dtype)
+    dy = rand(6, 8, seed=4, dtype=dtype)
+    dn = tp.zeros(list(x.shape), dtype=dtype).to("npu")
+    tp._C.rrelu_with_noise(x.to("npu"), dn, lower, upper, True, None)
+    noise = dn.cpu()
+    got = tp._C.rrelu_with_noise_backward(dy.to("npu"), x.to("npu"), dn, lower, upper,
+                                          True, False)
+    want = tp._C.rrelu_with_noise_backward(dy, x, noise, lower, upper, True, False)
+    close(got, want, tol, "rrelu_with_noise_backward training")
+
+    got = tp._C.rrelu_with_noise_backward(dy.to("npu"), x.to("npu"), dn, lower, upper,
+                                          False, False)
+    want = tp._C.rrelu_with_noise_backward(dy, x, noise, lower, upper, False, False)
+    close(got, want, tol, "rrelu_with_noise_backward evaluation")
+
+
+def test_rrelu_with_noise_inplace():
+    x = rand(4, 6, seed=5)
+    want = tp._C.rrelu_with_noise(x, tp.zeros(4, 6), 0.125, 0.25, False, None)
+    dn = x.to("npu")
+    dn_noise = tp.zeros(4, 6).to("npu")
+    got = tp._C.rrelu_with_noise_(dn, dn_noise, 0.125, 0.25, False, None)
+    assert got.device.type == "npu"
+    close(dn, want, 1e-5, "rrelu_with_noise_ in place")
+    close(dn_noise, tp.zeros(4, 6), 1e-6, "rrelu_with_noise_ noise untouched")
+
+
+def test_rrelu_training_autograd():
+    lower, upper = 0.125, 1.0 / 3.0
+    x = rand(6, 8, seed=6)
+    dn = x.to("npu").requires_grad_(True)
+    F.rrelu(dn, lower, upper, True).sum().backward()
+    grad = dn.grad
+    assert grad.device.type == "npu"
+    values = grad.cpu().to(tp.float64).reshape(-1).tolist()
+    for value in values:
+        assert abs(value - 1.0) <= 1e-4 or lower - 1e-4 <= value <= upper + 1e-4, value
+    close(F.rrelu(x.to("npu"), lower, upper, False),
+          F.leaky_relu(x, (lower + upper) / 2), 1e-5, "rrelu evaluation")

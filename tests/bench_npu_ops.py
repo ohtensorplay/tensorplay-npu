@@ -816,6 +816,23 @@ def main():
     cpu_ms, _ = bench(tp.var_mean, vm_cpu)
     report("var_mean(2048x2048)", npu_ms, cpu_ms)
 
+    rr_x = tp.randn(512, 512, device="npu")
+    rr_x_cpu = rr_x.cpu()
+    rr_n = tp.zeros([512, 512], device="npu")
+    rr_n_cpu = tp.zeros([512, 512])
+    npu_ms, _ = bench(tp._C.rrelu_with_noise, rr_x, rr_n, 0.125, 1.0 / 3.0, True, None)
+    cpu_ms, _ = bench(tp._C.rrelu_with_noise, rr_x_cpu, rr_n_cpu, 0.125, 1.0 / 3.0,
+                      True, None)
+    report("rrelu_with_noise train (512x512)", npu_ms, cpu_ms)
+
+    rr_dy = tp.randn(512, 512, device="npu")
+    rr_dy_cpu = rr_dy.cpu()
+    npu_ms, _ = bench(tp._C.rrelu_with_noise_backward, rr_dy, rr_x, rr_n, 0.125,
+                      1.0 / 3.0, True, False)
+    cpu_ms, _ = bench(tp._C.rrelu_with_noise_backward, rr_dy_cpu, rr_x_cpu, rr_n_cpu,
+                      0.125, 1.0 / 3.0, True, False)
+    report("rrelu_with_noise_backward (512x512)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
