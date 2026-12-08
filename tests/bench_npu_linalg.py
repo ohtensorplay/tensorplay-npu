@@ -54,6 +54,12 @@ def main():
     cpu_ms, _ = bench(tp._C.linalg_tensorsolve, a, b, None)
     report("linalg_tensorsolve(64,64)", npu_ms, cpu_ms)
 
+    polar = tp.randn(2, 64, 64)
+    polar_npu = polar.to("npu")
+    npu_ms, _ = bench(tp._C.linalg_polar, polar_npu)
+    cpu_ms, _ = bench(tp._C.linalg_polar, polar)
+    report("linalg_polar(2,64,64)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

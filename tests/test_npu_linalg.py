@@ -83,3 +83,12 @@ def test_linalg_tensorsolve(dims, dtype, tol):
     got = tp._C.linalg_tensorsolve(a.to("npu"), b.to("npu"), dims)
     want = tp._C.linalg_tensorsolve(a, b, dims)
     close(got, want, tol, f"linalg_tensorsolve dims={dims}")
+
+
+@pytest.mark.parametrize("shape", [(2, 5, 4), (3, 4, 4)])
+def test_linalg_polar(shape):
+    a = rand(*shape, seed=7)
+    got_u, got_h = tp._C.linalg_polar(a.to("npu"))
+    want_u, want_h = tp._C.linalg_polar(a)
+    close(got_u, want_u, 1e-4, "linalg_polar U")
+    close(got_h, want_h, 1e-4, "linalg_polar H")
