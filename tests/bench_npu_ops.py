@@ -912,6 +912,12 @@ def main():
     cpu_ms, _ = bench(tp.cross, cc_a_cpu, cc_b_cpu, 1)
     report("cross(1024,3)", npu_ms, cpu_ms)
 
+    mp = tp.randn(32, 64, 64, device="npu")
+    mp_cpu = mp.cpu()
+    npu_ms, _ = bench(tp.matrix_power, mp, 3)
+    cpu_ms, _ = bench(tp.matrix_power, mp_cpu, 3)
+    report("matrix_power(32,64,64)^3", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)

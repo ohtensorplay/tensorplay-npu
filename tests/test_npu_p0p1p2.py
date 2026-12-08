@@ -3917,3 +3917,29 @@ def test_cross_broadcast_and_default_axis():
           "cross with a broadcast operand")
     close(tp.cross(a.to("npu"), a.to("npu")), tp.cross(a, a), 1e-4,
           "cross on the implicit axis")
+
+
+# -- P64: matrix powers ------------------------------------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("n", [0, 1, 2])
+def test_matrix_power(dtype, tol, n):
+    base = rand(2, 4, 4, seed=17, dtype=dtype) * 0.5
+    want = tp.matrix_power(base, n)
+    got = tp.matrix_power(base.to("npu"), n)
+    close(got, want, tol, f"matrix_power n={n}")
+
+
+@pytest.mark.parametrize("n", [3, 5, -1, -2])
+def test_matrix_power_exponents(n):
+    base = rand(4, 4, seed=18) * 0.5 + tp.eye(4)
+    want = tp.matrix_power(base, n)
+    got = tp.matrix_power(base.to("npu"), n)
+    close(got, want, 1e-4, f"matrix_power n={n}")
+
+
+def test_linalg_matrix_power():
+    base = rand(3, 5, 5, seed=19) * 0.4
+    want = tp.linalg_matrix_power(base, 3)
+    got = tp.linalg_matrix_power(base.to("npu"), 3)
+    close(got, want, 1e-4, "linalg_matrix_power")
