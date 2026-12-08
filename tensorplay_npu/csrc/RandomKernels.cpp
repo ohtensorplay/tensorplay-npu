@@ -74,6 +74,24 @@ Tensor randn_kernel(const std::vector<int64_t>& size, ::std::optional<DType> dty
     return out;
 }
 
+// -- rand_like / randn_like --------------------------------------------------
+
+// A fresh draw with the shape of ``self`` and the requested element type and
+// device; the draw itself is the plain uniform or normal kernel.
+Tensor rand_like_kernel(const Tensor& self, DType dtype, ::std::optional<Device> device) {
+    const DType dt = dtype == DType::Undefined ? self.dtype() : dtype;
+    const ::std::optional<Device> dev =
+        device.has_value() ? device : ::std::optional<Device>(self.device());
+    return rand_kernel(self.sizes().vec(), dt, dev);
+}
+
+Tensor randn_like_kernel(const Tensor& self, DType dtype, ::std::optional<Device> device) {
+    const DType dt = dtype == DType::Undefined ? self.dtype() : dtype;
+    const ::std::optional<Device> dev =
+        device.has_value() ? device : ::std::optional<Device>(self.device());
+    return randn_kernel(self.sizes().vec(), dt, dev);
+}
+
 // -- randint (uniform int [low, high)) ---------------------------------------
 
 const OpApi& randint_api() {
@@ -414,6 +432,8 @@ Tensor native_dropout_double_backward_kernel(const Tensor& ggI, const Tensor& gr
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPURandomKernels) {
     m.impl("rand", static_cast<sig::rand*>(&rand_kernel));
     m.impl("randn", static_cast<sig::randn*>(&randn_kernel));
+    m.impl("rand_like", static_cast<sig::rand_like*>(&rand_like_kernel));
+    m.impl("randn_like", static_cast<sig::randn_like*>(&randn_like_kernel));
     m.impl("randint", static_cast<sig::randint*>(&randint_kernel));
     m.impl("randperm", static_cast<sig::randperm*>(&randperm_kernel));
     m.impl("multinomial", static_cast<sig::multinomial*>(&multinomial_kernel));

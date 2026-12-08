@@ -1,6 +1,7 @@
 // Reductions (sum, mean) and softmax / log-softmax with their backward
 // kernels, through the Ascend operator library.
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -1077,11 +1078,90 @@ Tensor sum_abs_error_kernel(const Tensor& self, const Tensor& other,
     return cpu_fallback::Kernel<"sum_abs_error", sig::sum_abs_error>::call(
         self, other, dims, keepdim);
 }
+
+// -- mean/sum backward -------------------------------------------------------
+
+bool native_gradient_operand(const Tensor& t) {
+    return t.device().is_privateuse1() && is_native_float(t.dtype()) &&
+           t.dim() <= kMaxAclDims && !has_negative_stride(t);
+}
+
+// Deeper ranks may name the reduced axes from the end; the restored order is
+// ascending, because the surviving axes stay left-packed in the forward
+// answer.
+std::vector<int64_t> normalize_reduce_dims(const std::vector<int64_t>& dims, int64_t ndim,
+                                           bool check_duplicates, const char* name) {
+    std::vector<int64_t> normalized;
+    normalized.reserve(dims.size());
+    for (int64_t d : dims) {
+        if (d < 0) d += ndim;
+        if (d < 0 || d >= ndim) {
+            TP_THROW(IndexError, name, ": dimension out of range");
+        }
+        normalized.push_back(d);
+    }
+    std::sort(normalized.begin(), normalized.end());
+    if (check_duplicates &&
+        std::adjacent_find(normalized.begin(), normalized.end()) != normalized.end()) {
+        TP_THROW(RuntimeError, name, ": duplicate dimensions");
+    }
+    return normalized;
+}
+
+// The adjoint of a mean restores the reduced axes as unit dims, stretches them
+// back to the input shape and divides by how many elements the fold averaged.
+Tensor mean_dim_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                const std::vector<int64_t>& dim, bool keepdim) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"mean_dim_backward", sig::mean_dim_backward>::call(
+            grad_output, self, dim, keepdim);
+    };
+    if (!native_gradient_operand(grad_output) || !native_gradient_operand(self)) {
+        return host();
+    }
+    const std::vector<int64_t> normalized =
+        normalize_reduce_dims(dim, self.dim(), true, "mean.dim backward");
+    Tensor expanded = grad_output;
+    if (!keepdim) {
+        for (int64_t d : normalized) expanded = expanded.unsqueeze(d);
+    }
+    int64_t count = 1;
+    for (int64_t d : normalized) count *= self.size(d);
+    Tensor grad = expanded.expand(self.sizes().vec()).div(
+        Scalar(static_cast<float>(count)));
+    if (grad.dtype() != self.dtype()) grad = cast_on_device(grad, self.dtype());
+    return grad.device().is_privateuse1() ? grad : host();
+}
+
+// The adjoint of a sum restores the reduced axes as unit dims and stretches
+// them back; every element of a reduced axis receives the whole gradient.
+Tensor sum_dim_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                               const std::vector<int64_t>& dim, bool keepdim) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"_sum_dim_backward", sig::_sum_dim_backward>::call(
+            grad_output, self, dim, keepdim);
+    };
+    if (!native_gradient_operand(grad_output) || !native_gradient_operand(self)) {
+        return host();
+    }
+    const std::vector<int64_t> normalized =
+        normalize_reduce_dims(dim, self.dim(), false, "sum.dim backward");
+    Tensor expanded = grad_output;
+    if (!keepdim) {
+        for (int64_t d : normalized) expanded = expanded.unsqueeze(d);
+    }
+    Tensor grad = expanded.expand(self.sizes().vec());
+    return grad.device().is_privateuse1() ? grad : host();
+}
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
     m.impl("sum", static_cast<sig::sum*>(&sum_kernel));
     m.impl("sum.dim_IntList", static_cast<sig::sum__dim_IntList*>(&sum_dim_kernel));
+    m.impl("mean_dim_backward",
+           static_cast<sig::mean_dim_backward*>(&mean_dim_backward_kernel));
+    m.impl("_sum_dim_backward",
+           static_cast<sig::_sum_dim_backward*>(&sum_dim_backward_kernel));
     m.impl("mean", static_cast<sig::mean*>(&mean_kernel));
     m.impl("mean.dim", static_cast<sig::mean__dim*>(&mean_dim_kernel));
     m.impl("nansum", static_cast<sig::nansum*>(&nansum_kernel));

@@ -1419,6 +1419,51 @@ Tensor permute_backward_kernel(const Tensor& grad_output, const Tensor& self,
     return grad_output.permute(inverse);
 }
 
+// -- squeeze/select/slice backward -------------------------------------------
+
+bool native_gradient_operand(const Tensor& t) {
+    return on_device(t) && is_native_float(t.dtype()) && t.dim() <= kMaxAclDims &&
+           !has_negative_stride(t);
+}
+
+// The adjoint of a squeeze is a reshape; the view shares the storage.
+Tensor squeeze_backward_kernel(const Tensor& grad_output, const Tensor& self) {
+    return grad_output.reshape(self.sizes().vec());
+}
+
+// The adjoint of a select places the incoming gradient at the selected index
+// and leaves the rest a zero tensor.
+Tensor select_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                              int64_t dim, int64_t index) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"select_backward",
+                                    sig::select_backward>::call(grad_output, self, dim, index);
+    };
+    if (!native_gradient_operand(grad_output)) return host();
+    Tensor grad_input = Tensor::zeros(self.sizes().vec(), grad_output.dtype(),
+                                      grad_output.device());
+    grad_input.select(dim, index).copy_(grad_output);
+    return grad_input.device().is_privateuse1() ? grad_input : host();
+}
+
+// The adjoint of a slice places the incoming gradient in the sliced range and
+// leaves the rest a zero tensor.
+Tensor slice_backward_kernel(const Tensor& grad_output, const Tensor& self, int64_t dim,
+                             std::optional<int64_t> start, std::optional<int64_t> end,
+                             int64_t step) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"slice_backward", sig::slice_backward>::call(
+            grad_output, self, dim, start, end, step);
+    };
+    if (!native_gradient_operand(grad_output)) return host();
+    Tensor grad_input = Tensor::zeros(self.sizes().vec(), grad_output.dtype(),
+                                      grad_output.device());
+    grad_input.slice(dim, start.value_or(0),
+                     end.value_or(std::numeric_limits<int64_t>::max()), step)
+        .copy_(grad_output);
+    return grad_input.device().is_privateuse1() ? grad_input : host();
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
@@ -1477,6 +1522,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
            static_cast<sig::diagonal_backward*>(&diagonal_backward_kernel));
     m.impl("trace_backward", static_cast<sig::trace_backward*>(&trace_backward_kernel));
     m.impl("permute_backward", static_cast<sig::permute_backward*>(&permute_backward_kernel));
+    m.impl("squeeze_backward", static_cast<sig::squeeze_backward*>(&squeeze_backward_kernel));
+    m.impl("select_backward", static_cast<sig::select_backward*>(&select_backward_kernel));
+    m.impl("slice_backward", static_cast<sig::slice_backward*>(&slice_backward_kernel));
     m.impl("diag_embed", static_cast<sig::diag_embed*>(&diag_embed_kernel));
     m.impl("flip", static_cast<sig::flip*>(&flip_kernel));
     m.impl("diff", static_cast<sig::diff*>(&diff_kernel));
