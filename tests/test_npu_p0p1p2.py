@@ -3726,3 +3726,32 @@ def test_adaptive_max_pool2d_with_indices_backward(dtype, tol):
     got = tp.adaptive_max_pool2d_with_indices_backward(
         dy.to("npu"), x.to("npu"), [7, 9], indices.to("npu"))
     close(got, want, tol, "adaptive_max_pool2d_with_indices_backward")
+
+
+# -- P60: the gradient of unpooling -----------------------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_max_unpool2d_backward(dtype, tol):
+    x = rand(2, 3, 9, 9, seed=1, dtype=dtype)
+    _, indices = tp.max_pool2d_with_indices(x, 2, 2)
+    dy = rand(2, 3, 9, 9, seed=2, dtype=dtype)
+    want = tp.max_unpool2d_backward(dy, indices, [9, 9])
+    got = tp.max_unpool2d_backward(dy.to("npu"), indices.to("npu"), [9, 9])
+    close(got, want, tol, "max_unpool2d_backward")
+
+    # the unbatched form pools a single plane
+    x3 = rand(3, 7, 7, seed=3, dtype=dtype)
+    _, idx3 = tp.max_pool2d_with_indices(x3, 2, 2)
+    dy3 = rand(3, 7, 7, seed=4, dtype=dtype)
+    close(tp.max_unpool2d_backward(dy3.to("npu"), idx3.to("npu"), [7, 7]),
+          tp.max_unpool2d_backward(dy3, idx3, [7, 7]), tol, "max_unpool2d_backward 3d")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_max_unpool3d_backward(dtype, tol):
+    x = rand(1, 2, 5, 6, 7, seed=5, dtype=dtype)
+    _, indices = tp.max_pool3d_with_indices(x, 2, 2)
+    dy = rand(1, 2, 5, 6, 7, seed=6, dtype=dtype)
+    want = tp.max_unpool3d_backward(dy, indices, [5, 6, 7])
+    got = tp.max_unpool3d_backward(dy.to("npu"), indices.to("npu"), [5, 6, 7])
+    close(got, want, tol, "max_unpool3d_backward")

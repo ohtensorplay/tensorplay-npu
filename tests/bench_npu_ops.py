@@ -870,6 +870,14 @@ def main():
                       [14, 14], am_idx_cpu)
     report("adaptive_max_pool2d_with_indices_backward(8,32,56,56)", npu_ms, cpu_ms)
 
+    mu_x = tp.randn(8, 32, 56, 56, device="npu")
+    mu_x_cpu = mu_x.cpu()
+    _, mu_idx = tp.max_pool2d_with_indices(mu_x, 2, 2)
+    _, mu_idx_cpu = tp.max_pool2d_with_indices(mu_x_cpu, 2, 2)
+    npu_ms, _ = bench(tp.max_unpool2d_backward, mu_x, mu_idx, [56, 56])
+    cpu_ms, _ = bench(tp.max_unpool2d_backward, mu_x_cpu, mu_idx_cpu, [56, 56])
+    report("max_unpool2d_backward(8,32,56,56)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
