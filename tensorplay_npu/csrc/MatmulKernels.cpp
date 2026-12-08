@@ -615,6 +615,283 @@ Tensor nuclear_norm_kernel(const Tensor& self, bool keepdim) {
     return result.device().is_privateuse1() ? result : host();
 }
 
+// -- matrix norms -------------------------------------------------------------
+
+// The reduced axes have to be the trailing matrix pair, so the operand keeps
+// the row-major layout the device operators expect.
+bool trailing_matrix_dims(const Tensor& self, const std::vector<int64_t>& dim) {
+    if (self.dim() < 2 || dim.size() != 2) return false;
+    const int64_t first = dim[0] < 0 ? dim[0] + self.dim() : dim[0];
+    const int64_t second = dim[1] < 0 ? dim[1] + self.dim() : dim[1];
+    return first == self.dim() - 2 && second == self.dim() - 1;
+}
+
+// A non-empty trailing matrix the device can read.  An explicit accumulation
+// type may not widen the operand, because the operator writes its own type.
+bool matrix_operand(const Tensor& self, const std::optional<DType>& dtype) {
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        self.dim() < 2 || self.dim() > kMaxAclDims || self.numel() == 0 ||
+        has_negative_stride(self)) {
+        return false;
+    }
+    return !dtype.has_value() || *dtype == DType::Undefined || *dtype == self.dtype();
+}
+
+// The largest or the smallest singular value of the trailing matrix.  The
+// reduction covers the inner axis of the trailing pair, so a kept result
+// restores the second unit extent.
+Tensor extreme_singular_value(const Tensor& self, bool maximum, bool keepdim) {
+    const Tensor values = std::get<1>(svd_kernel(self, /*some=*/true, /*compute_uv=*/false));
+    if (!values.device().is_privateuse1()) return Tensor();
+    const std::vector<int64_t> axis{-1};
+    Tensor result = maximum ? Tensor::amax(values, axis, keepdim)
+                            : Tensor::amin(values, axis, keepdim);
+    if (!result.device().is_privateuse1()) return Tensor();
+    if (keepdim) result = result.unsqueeze(-1);
+    return result;
+}
+
+// The largest column sum, largest row sum or their smallest counterparts.  The
+// axis order decides which of the two sides is summed first; a removed axis
+// shifts the index of the one that follows when nothing is kept.
+Tensor matrix_norm_kernel(const Tensor& self, const Scalar& ord, const std::vector<int64_t>& dim,
+                          bool keepdim, std::optional<DType> dtype) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"linalg_matrix_norm", sig::linalg_matrix_norm>::call(
+            self, ord, dim, keepdim, dtype);
+    };
+    if (!matrix_operand(self, dtype) || !trailing_matrix_dims(self, dim) || ord.isComplex()) {
+        return host();
+    }
+    const double value = ord.toDouble();
+    const double absolute = std::abs(value);
+    if (absolute == 2.0) {
+        if (self.dtype() != DType::Float32) return host();
+        const Tensor out = extreme_singular_value(self, value > 0.0, keepdim);
+        return out.defined() ? out : host();
+    }
+    if (absolute != 1.0 && !std::isinf(absolute)) return host();
+    int64_t first = self.dim() - 2;
+    int64_t second = self.dim() - 1;
+    if (std::isinf(absolute)) std::swap(first, second);
+    const Tensor column = self.abs().sum(std::vector<int64_t>{first}, keepdim);
+    if (!column.device().is_privateuse1()) return host();
+    if (!keepdim && second > first) --second;
+    const std::vector<int64_t> axis{second};
+    const Tensor result = value > 0.0 ? Tensor::amax(column, axis, keepdim)
+                                      : Tensor::amin(column, axis, keepdim);
+    return result.device().is_privateuse1() ? result : host();
+}
+
+// The Frobenius order is the vector norm over both matrix axes; the nuclear
+// order sums the singular values.
+Tensor matrix_norm_string_kernel(const Tensor& self, const std::string& ord,
+                                 const std::vector<int64_t>& dim, bool keepdim,
+                                 std::optional<DType> dtype) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"linalg_matrix_norm.str_ord",
+                                    sig::linalg_matrix_norm__str_ord>::call(self, ord, dim,
+                                                                            keepdim, dtype);
+    };
+    if (!matrix_operand(self, dtype) || !trailing_matrix_dims(self, dim)) return host();
+    if (ord == "fro") {
+        const std::vector<int64_t> axes{self.dim() - 2, self.dim() - 1};
+        const Tensor out = self.norm(axes, 2.0, keepdim);
+        return out.device().is_privateuse1() ? out : host();
+    }
+    if (ord == "nuc" && self.dtype() == DType::Float32) {
+        return nuclear_norm_kernel(self, keepdim);
+    }
+    return host();
+}
+
+// -- condition numbers --------------------------------------------------------
+
+// The ratio between the largest and the smallest singular value, read with the
+// reciprocal order when the negative spectral order is asked for.
+Tensor spectral_cond(const Tensor& self, bool inverted) {
+    const Tensor values = std::get<1>(svd_kernel(self, /*some=*/true, /*compute_uv=*/false));
+    if (!values.device().is_privateuse1()) return Tensor();
+    const std::vector<int64_t> axis{-1};
+    const Tensor largest = Tensor::amax(values, axis, true);
+    const Tensor smallest = Tensor::amin(values, axis, true);
+    if (!largest.device().is_privateuse1() || !smallest.device().is_privateuse1()) {
+        return Tensor();
+    }
+    const Tensor ratio = inverted ? smallest.div(largest) : largest.div(smallest);
+    if (!ratio.device().is_privateuse1()) return Tensor();
+    return ratio.squeeze(-1);
+}
+
+// An infinite factor stays infinite even against a zero partner.
+Tensor cond_finish(const Tensor& product) {
+    const Scalar infinity(std::numeric_limits<double>::infinity());
+    return product.nan_to_num(infinity, std::optional<Scalar>(infinity),
+                              std::optional<Scalar>(-std::numeric_limits<double>::infinity()));
+}
+
+Tensor cond_kernel(const Tensor& self, const std::optional<Scalar>& p) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"linalg_cond", sig::linalg_cond>::call(self, p);
+    };
+    const Scalar order = p.value_or(Scalar(2));
+    if (!matrix_operand(self, std::nullopt) || order.isComplex()) return host();
+    const double value = order.toDouble();
+    const double absolute = std::abs(value);
+    if (absolute == 2.0) {
+        if (self.dtype() != DType::Float32) return host();
+        const Tensor out = spectral_cond(self, value < 0.0);
+        return out.defined() ? out : host();
+    }
+    if (absolute != 1.0 && !std::isinf(absolute)) return host();
+    if (self.size(-2) != self.size(-1)) return host();
+    const Tensor inverse = inverse_kernel(self);
+    if (!inverse.device().is_privateuse1()) return host();
+    const std::vector<int64_t> dim{-2, -1};
+    const Tensor forward = matrix_norm_kernel(self, order, dim, false, std::nullopt);
+    if (!forward.device().is_privateuse1()) return host();
+    const Tensor backward = matrix_norm_kernel(inverse, order, dim, false, std::nullopt);
+    if (!backward.device().is_privateuse1()) return host();
+    const Tensor product = forward.mul(backward);
+    return product.device().is_privateuse1() ? cond_finish(product) : host();
+}
+
+Tensor cond_string_kernel(const Tensor& self, const std::string& p) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"linalg_cond.p_str", sig::linalg_cond__p_str>::call(self, p);
+    };
+    if (!matrix_operand(self, std::nullopt) || (p != "fro" && p != "nuc")) return host();
+    if (self.size(-2) != self.size(-1)) return host();
+    if (p == "nuc") {
+        if (self.dtype() != DType::Float32) return host();
+        const Tensor values = std::get<1>(svd_kernel(self, /*some=*/true, /*compute_uv=*/false));
+        if (!values.device().is_privateuse1()) return host();
+        const std::vector<int64_t> axis{-1};
+        const Tensor total = values.sum(axis, false);
+        const Tensor reciprocal = values.reciprocal().sum(axis, false);
+        if (!total.device().is_privateuse1() || !reciprocal.device().is_privateuse1()) {
+            return host();
+        }
+        const Tensor out = total.mul(reciprocal);
+        return out.device().is_privateuse1() ? out : host();
+    }
+    const Tensor inverse = inverse_kernel(self);
+    if (!inverse.device().is_privateuse1()) return host();
+    const std::vector<int64_t> dim{-2, -1};
+    const Tensor forward = matrix_norm_string_kernel(self, p, dim, false, std::nullopt);
+    if (!forward.device().is_privateuse1()) return host();
+    const Tensor backward = matrix_norm_string_kernel(inverse, p, dim, false, std::nullopt);
+    if (!backward.device().is_privateuse1()) return host();
+    const Tensor product = forward.mul(backward);
+    return product.device().is_privateuse1() ? cond_finish(product) : host();
+}
+
+// -- matrix rank --------------------------------------------------------------
+
+// The machine epsilon of the accumulation type, used as the relative
+// tolerance when none is asked for.
+double machine_epsilon(DType dtype) {
+    switch (dtype) {
+        case DType::Float64: return std::numeric_limits<double>::epsilon();
+        case DType::Float16: return 0.0009765625;
+        case DType::BFloat16: return 0.0078125;
+        default: return std::numeric_limits<float>::epsilon();
+    }
+}
+
+// The number of singular values above max(atol, rtol * largest).  The count is
+// taken in float and then widened to the 64-bit result type, which is exact
+// because a rank never approaches the float mantissa.
+std::optional<Tensor> rank_on_device(const Tensor& self, double atol, double rtol) {
+    if (!matrix_operand(self, std::nullopt) || self.dtype() != DType::Float32) {
+        return std::nullopt;
+    }
+    const Tensor values = std::get<1>(svd_kernel(self, /*some=*/true, /*compute_uv=*/false));
+    if (!values.device().is_privateuse1()) return std::nullopt;
+    const std::vector<int64_t> axis{-1};
+    const Tensor largest = Tensor::amax(values, axis, true);
+    if (!largest.device().is_privateuse1()) return std::nullopt;
+    const Tensor scaled = largest.mul(Scalar(rtol));
+    if (!scaled.device().is_privateuse1()) return std::nullopt;
+    const Tensor threshold = Tensor::where(scaled.lt(Scalar(atol)), Scalar(atol), scaled);
+    if (!threshold.device().is_privateuse1()) return std::nullopt;
+    const Tensor above = values.gt(threshold);
+    if (!above.device().is_privateuse1()) return std::nullopt;
+    const Tensor counted = cast_on_device(above, self.dtype()).sum(axis, false);
+    if (!counted.device().is_privateuse1()) return std::nullopt;
+    return cast_on_device(counted, DType::Int64);
+}
+
+// The relative tolerance the family falls back on when none is given.
+double default_rtol(const Tensor& self, bool has_atol, double atol) {
+    if (has_atol && atol > 0.0) return 0.0;
+    return machine_epsilon(self.dtype()) *
+           static_cast<double>(std::max(self.size(-1), self.size(-2)));
+}
+
+Tensor matrix_rank_kernel(const Tensor& self, double tol, bool hermitian) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"linalg_matrix_rank", sig::linalg_matrix_rank>::call(
+            self, tol, hermitian);
+    };
+    if (hermitian) return host();
+    if (auto r = rank_on_device(self, tol, 0.0)) return *r;
+    return host();
+}
+
+// A tolerance that lives in host memory, so it can be read without a device
+// round-trip; a tolerance on the device defers to the host kernel.
+bool host_tolerance(const Tensor& tol, double* value) {
+    if (!tol.device().is_cpu() || tol.numel() != 1) return false;
+    *value = tol.item().toDouble();
+    return true;
+}
+
+Tensor matrix_rank_tol_tensor_kernel(const Tensor& input, const Tensor& tol, bool hermitian) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"linalg_matrix_rank.tol_tensor",
+                                    sig::linalg_matrix_rank__tol_tensor>::call(input, tol,
+                                                                               hermitian);
+    };
+    double value = 0.0;
+    if (hermitian || !host_tolerance(tol, &value)) return host();
+    if (auto r = rank_on_device(input, value, 0.0)) return *r;
+    return host();
+}
+
+Tensor matrix_rank_atol_rtol_float_kernel(const Tensor& self, std::optional<double> atol,
+                                          std::optional<double> rtol, bool hermitian) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"linalg_matrix_rank.atol_rtol_float",
+                                    sig::linalg_matrix_rank__atol_rtol_float>::call(
+            self, atol, rtol, hermitian);
+    };
+    if (hermitian || !self.device().is_privateuse1() || self.dim() < 2) return host();
+    const double absolute = atol.value_or(0.0);
+    const double relative = rtol.value_or(default_rtol(self, atol.has_value(), absolute));
+    if (auto r = rank_on_device(self, absolute, relative)) return *r;
+    return host();
+}
+
+Tensor matrix_rank_atol_rtol_tensor_kernel(const Tensor& input, const std::optional<Tensor>& atol,
+                                           const std::optional<Tensor>& rtol, bool hermitian) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"linalg_matrix_rank.atol_rtol_tensor",
+                                    sig::linalg_matrix_rank__atol_rtol_tensor>::call(
+            input, atol, rtol, hermitian);
+    };
+    if (hermitian || !input.device().is_privateuse1() || input.dim() < 2) return host();
+    const bool has_atol = atol.has_value() && atol->defined();
+    const bool has_rtol = rtol.has_value() && rtol->defined();
+    double absolute = 0.0;
+    if (has_atol && !host_tolerance(*atol, &absolute)) return host();
+    double relative = 0.0;
+    if (has_rtol && !host_tolerance(*rtol, &relative)) return host();
+    if (!has_rtol) relative = default_rtol(input, has_atol, absolute);
+    if (auto r = rank_on_device(input, absolute, relative)) return *r;
+    return host();
+}
+
 // -- triangular_solve ---------------------------------------------------------
 
 // Solving against a triangular operand returns the solution and the
@@ -932,6 +1209,20 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("svd", static_cast<sig::svd*>(&svd_kernel));
     m.impl("_linalg_svd", static_cast<sig::_linalg_svd*>(&linalg_svd_kernel));
     m.impl("nuclear_norm", static_cast<sig::nuclear_norm*>(&nuclear_norm_kernel));
+    m.impl("linalg_matrix_norm", static_cast<sig::linalg_matrix_norm*>(&matrix_norm_kernel));
+    m.impl("linalg_matrix_norm.str_ord",
+           static_cast<sig::linalg_matrix_norm__str_ord*>(&matrix_norm_string_kernel));
+    m.impl("linalg_cond", static_cast<sig::linalg_cond*>(&cond_kernel));
+    m.impl("linalg_cond.p_str", static_cast<sig::linalg_cond__p_str*>(&cond_string_kernel));
+    m.impl("linalg_matrix_rank", static_cast<sig::linalg_matrix_rank*>(&matrix_rank_kernel));
+    m.impl("linalg_matrix_rank.tol_tensor",
+           static_cast<sig::linalg_matrix_rank__tol_tensor*>(&matrix_rank_tol_tensor_kernel));
+    m.impl("linalg_matrix_rank.atol_rtol_float",
+           static_cast<sig::linalg_matrix_rank__atol_rtol_float*>(
+               &matrix_rank_atol_rtol_float_kernel));
+    m.impl("linalg_matrix_rank.atol_rtol_tensor",
+           static_cast<sig::linalg_matrix_rank__atol_rtol_tensor*>(
+               &matrix_rank_atol_rtol_tensor_kernel));
     m.impl("triangular_solve",
            static_cast<sig::triangular_solve*>(&triangular_solve_kernel));
     m.impl("mv", static_cast<sig::mv*>(&mv_kernel));
