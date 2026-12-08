@@ -1621,6 +1621,34 @@ Tensor linalg_matrix_sqrth_kernel(const Tensor& self) {
     return ops::mul(symmetric, Scalar(0.5));
 }
 
+// -- polar factorisation -----------------------------------------------------
+
+// The unitary factor is the product of the two orthonormal factors; the
+// Hermitian factor recombines the singular values between them.  Averaging
+// the result with its transpose restores the symmetry the computation only
+// carries up to round-off.
+std::tuple<Tensor, Tensor> linalg_polar_kernel(const Tensor& A) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"linalg_polar", sig::linalg_polar>::call(A);
+    };
+    if (!A.device().is_privateuse1() || A.dtype() != DType::Float32 || A.dim() < 2 ||
+        A.dim() > kMaxAclDims || A.numel() == 0 || A.size(-2) < A.size(-1) ||
+        has_negative_stride(A)) {
+        return host();
+    }
+    auto svd = ops::_linalg_svd(A, false, true, std::nullopt);
+    const Tensor& u = std::get<0>(svd);
+    const Tensor& s = std::get<1>(svd);
+    const Tensor& vh = std::get<2>(svd);
+    if (!u.device().is_privateuse1() || !vh.device().is_privateuse1()) return host();
+    const Tensor scaled = ops::mul(ops::unsqueeze(s, -1), vh);
+    Tensor h = ops::matmul(ops::transpose(vh, -2, -1), scaled);
+    h = ops::mul(ops::add(h, ops::transpose(h, -2, -1), Scalar(1)), Scalar(0.5));
+    const Tensor up = ops::matmul(u, vh);
+    if (!h.device().is_privateuse1() || !up.device().is_privateuse1()) return host();
+    return {up.contiguous(), h.contiguous()};
+}
+
 // -- tensor inverse and solve over trailing dimensions ----------------------
 
 // Splitting the rank at ``ind`` turns the operand into the square matrix the
@@ -1716,6 +1744,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
            static_cast<sig::linalg_matrix_sqrth*>(&linalg_matrix_sqrth_kernel));
     m.impl("linalg_tensorinv", static_cast<sig::linalg_tensorinv*>(&linalg_tensorinv_kernel));
     m.impl("linalg_tensorsolve", static_cast<sig::linalg_tensorsolve*>(&linalg_tensorsolve_kernel));
+    m.impl("linalg_polar", static_cast<sig::linalg_polar*>(&linalg_polar_kernel));
     m.impl("linear", static_cast<sig::linear*>(&linear_kernel));
     m.impl("dot", static_cast<sig::dot*>(&dot_kernel));
     m.impl("vdot", static_cast<sig::vdot*>(&vdot_kernel));
