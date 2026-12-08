@@ -666,6 +666,91 @@ Tensor linalg_cross_kernel(const Tensor& self, const Tensor& other, int64_t dim)
     return out;
 }
 
+// The named spelling of the three-wide product: an explicit axis is the only
+// form forwarded to the device operator, because the implicit axis depends on
+// the first extent of three and that rule stays on the host.
+Tensor cross_kernel(const Tensor& self, const Tensor& other, std::optional<int64_t> dim) {
+    if (!dim.has_value()) {
+        return cpu_fallback::Kernel<"cross", sig::cross>::call(self, other, dim);
+    }
+    return linalg_cross_kernel(self, other, *dim);
+}
+
+// -- cholesky, the named spellings -------------------------------------------
+
+// The plain name takes the same operand and the same triangle flag as the
+// fully qualified one.
+Tensor cholesky_kernel(const Tensor& self, bool upper) {
+    return linalg_cholesky_kernel(self, upper);
+}
+
+// The factor together with a per-matrix status word.  Every entry of the
+// status is zero when the factorization succeeded, and a matrix that is not
+// positive definite makes the operator refuse, which is exactly what the
+// raising form of the check asks for.  The non-raising form has to carry the
+// failing index back instead, so only the raising form stays on the device.
+std::tuple<Tensor, Tensor> linalg_cholesky_ex_kernel(const Tensor& A, bool upper,
+                                                     bool check_errors) {
+    static const OpApi api("aclnnLinalgCholesky");
+    const bool native = check_errors && A.device().is_privateuse1() && A.dim() >= 2 &&
+                        A.dim() <= kMaxAclDims && is_native_float(A.dtype()) &&
+                        !has_negative_stride(A) &&
+                        A.sizes()[A.dim() - 1] == A.sizes()[A.dim() - 2] && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"linalg_cholesky_ex", sig::linalg_cholesky_ex>::call(
+            A, upper, check_errors);
+    }
+    const int index = index_of(A.device());
+    Tensor factor = empty_on(A.sizes().vec(), A.dtype(), index);
+    const std::vector<int64_t> batch(A.sizes().begin(), A.sizes().end() - 2);
+    Tensor info = Tensor::zeros(batch, DType::Int32, A.device());
+    if (factor.numel() == 0) return std::make_tuple(factor, info);
+    AclArgs args;
+    const AclTensorRef ar = args.tensor(A);
+    const AclTensorRef fr = args.tensor(factor);
+    api.run(index, ar, upper, fr);
+    return std::make_tuple(factor, info);
+}
+
+// -- solving against a Cholesky factor ---------------------------------------
+
+// A matrix described by its triangular factor is solved in two passes over
+// that factor: the triangle the factor occupies first (transposed for an
+// upper factor), then the opposite triangle against the intermediate answer.
+// A pass that leaves the device ends the composition, and the whole solve is
+// redone by the host kernel so the answer keeps one device.
+Tensor cholesky_solve_kernel(const Tensor& self, const Tensor& input2, bool upper) {
+    if (self.device().is_privateuse1() && input2.device().is_privateuse1() &&
+        self.dtype() == DType::Float32 && input2.dtype() == DType::Float32) {
+        auto first = triangular_solve_kernel(self, input2, upper, upper, false);
+        if (std::get<0>(first).device().is_privateuse1()) {
+            auto second =
+                triangular_solve_kernel(std::get<0>(first), input2, upper, !upper, false);
+            if (std::get<0>(second).device().is_privateuse1()) return std::get<0>(second);
+        }
+    }
+    return cpu_fallback::Kernel<"cholesky_solve", sig::cholesky_solve>::call(self, input2, upper);
+}
+
+// The inverse of a positive-definite matrix that is given by its triangular
+// factor is the solution of the factor against the identity.
+Tensor cholesky_inverse_kernel(const Tensor& self, bool upper) {
+    const bool native = self.device().is_privateuse1() && self.dtype() == DType::Float32 &&
+                        self.dim() >= 2 && self.dim() <= kMaxAclDims && self.numel() > 0 &&
+                        !has_negative_stride(self) &&
+                        self.sizes()[self.dim() - 1] == self.sizes()[self.dim() - 2];
+    if (native) {
+        const int64_t n = self.sizes()[self.dim() - 1];
+        Tensor eye = Tensor::eye(n, n, DType::Float32, self.device());
+        auto first = triangular_solve_kernel(eye, self, upper, upper, false);
+        if (std::get<0>(first).device().is_privateuse1()) {
+            auto second = triangular_solve_kernel(std::get<0>(first), self, upper, !upper, false);
+            if (std::get<0>(second).device().is_privateuse1()) return std::get<0>(second);
+        }
+    }
+    return cpu_fallback::Kernel<"cholesky_inverse", sig::cholesky_inverse>::call(self, upper);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
@@ -682,6 +767,12 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("ger", static_cast<sig::ger*>(&ger_kernel));
     m.impl("slogdet", static_cast<sig::slogdet*>(&slogdet_kernel));
     m.impl("linalg_cholesky", static_cast<sig::linalg_cholesky*>(&linalg_cholesky_kernel));
+    m.impl("cholesky", static_cast<sig::cholesky*>(&cholesky_kernel));
+    m.impl("linalg_cholesky_ex",
+           static_cast<sig::linalg_cholesky_ex*>(&linalg_cholesky_ex_kernel));
+    m.impl("cholesky_solve", static_cast<sig::cholesky_solve*>(&cholesky_solve_kernel));
+    m.impl("cholesky_inverse", static_cast<sig::cholesky_inverse*>(&cholesky_inverse_kernel));
+    m.impl("cross", static_cast<sig::cross*>(&cross_kernel));
     m.impl("linalg_qr", static_cast<sig::linalg_qr*>(&linalg_qr_kernel));
     m.impl("svd", static_cast<sig::svd*>(&svd_kernel));
     m.impl("_linalg_svd", static_cast<sig::_linalg_svd*>(&linalg_svd_kernel));
