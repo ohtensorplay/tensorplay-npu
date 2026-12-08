@@ -771,6 +771,204 @@ Tensor batch_norm_kernel(const Tensor& input, const std::optional<Tensor>& weigh
         batch_norm_launch(input, weight, bias, running_mean, running_var, training, momentum, eps));
 }
 
+// -- batch normalization, training surface -----------------------------------
+
+const OpApi& batch_norm_stats_api() {
+    static const OpApi api("aclnnBatchNormStats");
+    return api;
+}
+
+const OpApi& batch_norm_elemt_api() {
+    static const OpApi api("aclnnBatchNormElemt");
+    return api;
+}
+
+const OpApi& batch_norm_gather_api() {
+    static const OpApi api("aclnnBatchNormGatherStatsWithCounts");
+    return api;
+}
+
+const OpApi& batch_norm_backward_api() {
+    static const OpApi api("aclnnBatchNormBackward");
+    return api;
+}
+
+// A per-channel vector on the given device: one dimension, one entry per
+// channel.
+bool channel_vector(const std::optional<Tensor>& option, int64_t channels, DType dtype,
+                    const Device& device) {
+    return option.has_value() && option->defined() && native_float_on_device(*option) &&
+           option->device() == device && option->dtype() == dtype &&
+           option->is_contiguous() && option->dim() == 1 && option->sizes()[0] == channels;
+}
+
+// The batch statistics of a channel-first input: one mean and one reciprocal
+// standard deviation per channel, always accumulated in float32.
+std::tuple<Tensor, Tensor> batch_norm_stats_kernel(const Tensor& input, double eps) {
+    const bool native = native_float_on_device(input) && input.is_contiguous() &&
+                        input.dim() >= 2 && input.dim() <= kMaxAclDims && input.numel() > 0 &&
+                        batch_norm_stats_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"batch_norm_stats", sig::batch_norm_stats>::call(input, eps);
+    }
+    const int index = index_of(input.device());
+    const int64_t channels = input.sizes()[1];
+    Tensor mean = empty_on({channels}, DType::Float32, index);
+    Tensor invstd = empty_on({channels}, DType::Float32, index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(input);
+    const AclTensorRef mr = args.tensor(mean);
+    const AclTensorRef ir = args.tensor(invstd);
+    batch_norm_stats_api().run(index, xr, eps, mr, ir);
+    return {mean, invstd};
+}
+
+// Normalizing with statistics the caller already holds; ``invstd`` is the
+// reciprocal standard deviation that already folds the epsilon in.
+Tensor batch_norm_elemt_kernel(const Tensor& input, const std::optional<Tensor>& weight,
+                               const std::optional<Tensor>& bias, const Tensor& mean,
+                               const Tensor& invstd, double eps) {
+    bool native = native_float_on_device(input) && input.is_contiguous() && input.dim() >= 2 &&
+                  input.dim() <= kMaxAclDims && input.numel() > 0;
+    int64_t channels = 0;
+    const DType stats = batch_norm_stats_dtype(input.dtype());
+    if (native) {
+        channels = input.sizes()[1];
+        const Device device = input.device();
+        native = channel_vector(std::optional<Tensor>(mean), channels, stats, device) &&
+                 channel_vector(std::optional<Tensor>(invstd), channels, stats, device) &&
+                 (!weight.has_value() || !weight->defined() ||
+                  channel_vector(weight, channels, input.dtype(), device)) &&
+                 (!bias.has_value() || !bias->defined() ||
+                  channel_vector(bias, channels, input.dtype(), device)) &&
+                 batch_norm_elemt_api().valid();
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"batch_norm_elemt", sig::batch_norm_elemt>::call(
+            input, weight, bias, mean, invstd, eps);
+    }
+    const int index = index_of(input.device());
+    Tensor out = empty_on(input.sizes().vec(), input.dtype(), index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(input);
+    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
+    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclTensorRef mr = args.tensor(mean);
+    const AclTensorRef ir = args.tensor(invstd);
+    const AclTensorRef orr = args.tensor(out);
+    batch_norm_elemt_api().run(index, xr, wr, br, mr, ir, eps, orr);
+    return out;
+}
+
+// Combining per-rank statistics into one set of batch statistics, weighting
+// each rank by the element count it contributed.
+std::tuple<Tensor, Tensor> batch_norm_gather_stats_kernel(
+    const Tensor& input, const Tensor& mean, const Tensor& invstd,
+    const std::optional<Tensor>& running_mean, const std::optional<Tensor>& running_var,
+    double momentum, double eps, const Tensor& counts) {
+    bool native = native_float_on_device(input) && input.is_contiguous() && input.dim() >= 2 &&
+                  input.dim() <= kMaxAclDims && input.numel() > 0 &&
+                  native_float_on_device(mean) && native_float_on_device(invstd) &&
+                  mean.is_contiguous() && invstd.is_contiguous() && mean.dim() == 2 &&
+                  invstd.sizes() == mean.sizes() && counts.device() == input.device() &&
+                  counts.numel() >= mean.sizes()[0];
+    int64_t channels = 0;
+    if (native) {
+        channels = input.sizes()[1];
+        const Device device = input.device();
+        native = mean.device() == device && invstd.device() == device &&
+                 mean.sizes()[1] == channels && mean.dtype() == invstd.dtype() &&
+                 (!running_mean.has_value() || !running_mean->defined() ||
+                  channel_vector(running_mean, channels, input.dtype(), device)) &&
+                 (!running_var.has_value() || !running_var->defined() ||
+                  channel_vector(running_var, channels, input.dtype(), device)) &&
+                 batch_norm_gather_api().valid();
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"batch_norm_gather_stats_with_counts",
+                                    sig::batch_norm_gather_stats_with_counts>::call(
+            input, mean, invstd, running_mean, running_var, momentum, eps, counts);
+    }
+    const int index = index_of(input.device());
+    const DType stats = batch_norm_stats_dtype(mean.dtype());
+    // The launch reads the counts as floating point, whatever form the caller
+    // kept them in.
+    const Tensor counts_f = cast_on_device(counts, DType::Float32);
+    const Tensor counts_c = counts_f.is_contiguous() ? counts_f : contiguous_on_device(counts_f);
+    Tensor mean_all = empty_on({channels}, stats, index);
+    Tensor invstd_all = empty_on({channels}, stats, index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(input);
+    const AclTensorRef mr = args.tensor(mean);
+    const AclTensorRef ir = args.tensor(invstd);
+    const AclMaybeTensorRef rmr = args.maybe_tensor(running_mean);
+    const AclMaybeTensorRef rvr = args.maybe_tensor(running_var);
+    const AclTensorRef cr = args.tensor(counts_c);
+    const AclTensorRef mar = args.tensor(mean_all);
+    const AclTensorRef iar = args.tensor(invstd_all);
+    batch_norm_gather_api().run(index, xr, mr, ir, rmr, rvr, momentum, eps, cr, mar, iar);
+    return {mean_all, invstd_all};
+}
+
+// The backward pass of the batch normalization: the input gradient uses the
+// saved batch statistics in training and the running ones in evaluation,
+// while the parameter gradients only exist in training.
+std::tuple<Tensor, Tensor, Tensor> native_batch_norm_backward_kernel(
+    const Tensor& grad_out, const Tensor& input, const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& running_mean, const std::optional<Tensor>& running_var,
+    const std::optional<Tensor>& save_mean, const std::optional<Tensor>& save_invstd,
+    bool train, double eps, const std::vector<bool>& output_mask) {
+    bool native = native_float_on_device(input) && input.is_contiguous() &&
+                  native_float_on_device(grad_out) && grad_out.dtype() == input.dtype() &&
+                  grad_out.is_contiguous() && input.dim() >= 2 && input.dim() <= kMaxAclDims &&
+                  input.numel() > 0 && output_mask.size() == 3;
+    int64_t channels = 0;
+    const DType stats = batch_norm_stats_dtype(input.dtype());
+    if (native) {
+        channels = input.sizes()[1];
+        const Device device = input.device();
+        native = (!weight.has_value() || !weight->defined() ||
+                  channel_vector(weight, channels, input.dtype(), device)) &&
+                 (!running_mean.has_value() || !running_mean->defined() ||
+                  channel_vector(running_mean, channels, input.dtype(), device)) &&
+                 (!running_var.has_value() || !running_var->defined() ||
+                  channel_vector(running_var, channels, input.dtype(), device));
+        // Training reads the statistics the forward saved; evaluation works
+        // from the running values instead.
+        if (native && train) {
+            native = channel_vector(save_mean, channels, stats, device) &&
+                     channel_vector(save_invstd, channels, stats, device);
+        }
+        native = native && batch_norm_backward_api().valid();
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"native_batch_norm_backward",
+                                    sig::native_batch_norm_backward>::call(
+            grad_out, input, weight, running_mean, running_var, save_mean, save_invstd, train,
+            eps, output_mask);
+    }
+    const int index = index_of(input.device());
+    Tensor grad_input = empty_on(input.sizes().vec(), input.dtype(), index);
+    Tensor grad_weight = empty_on({channels}, input.dtype(), index);
+    Tensor grad_bias = empty_on({channels}, input.dtype(), index);
+    AclArgs args;
+    const AclTensorRef gr = args.tensor(grad_out);
+    const AclTensorRef ir = args.tensor(input);
+    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
+    const AclMaybeTensorRef rmr = args.maybe_tensor(running_mean);
+    const AclMaybeTensorRef rvr = args.maybe_tensor(running_var);
+    const AclMaybeTensorRef smr = args.maybe_tensor(save_mean);
+    const AclMaybeTensorRef sir = args.maybe_tensor(save_invstd);
+    const AclBoolArrayRef maskr = args.bools(output_mask);
+    const AclTensorRef dxr = args.tensor(grad_input);
+    const AclTensorRef dwr = args.tensor(grad_weight);
+    const AclTensorRef dbr = args.tensor(grad_bias);
+    batch_norm_backward_api().run(index, gr, ir, wr, rmr, rvr, smr, sir, train, eps, maskr, dxr,
+                                  dwr, dbr);
+    return {output_mask[0] ? grad_input : Tensor(), output_mask[1] ? grad_weight : Tensor(),
+            output_mask[2] ? grad_bias : Tensor()};
+}
+
 const OpApi& nll_loss_api() {
     static const OpApi api("aclnnNLLLoss");
     return api;
@@ -1156,6 +1354,12 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUNormalizationKernels) {
            static_cast<sig::native_group_norm_backward*>(&native_group_norm_backward_kernel));
     m.impl("batch_norm", static_cast<sig::batch_norm*>(&batch_norm_kernel));
     m.impl("native_batch_norm", static_cast<sig::native_batch_norm*>(&batch_norm_native_kernel));
+    m.impl("batch_norm_stats", static_cast<sig::batch_norm_stats*>(&batch_norm_stats_kernel));
+    m.impl("batch_norm_elemt", static_cast<sig::batch_norm_elemt*>(&batch_norm_elemt_kernel));
+    m.impl("batch_norm_gather_stats_with_counts",
+           static_cast<sig::batch_norm_gather_stats_with_counts*>(&batch_norm_gather_stats_kernel));
+    m.impl("native_batch_norm_backward",
+           static_cast<sig::native_batch_norm_backward*>(&native_batch_norm_backward_kernel));
     m.impl("group_norm", static_cast<sig::group_norm*>(&group_norm_kernel));
     m.impl("group_norm_backward",
            static_cast<sig::group_norm_backward*>(&group_norm_backward_kernel));
