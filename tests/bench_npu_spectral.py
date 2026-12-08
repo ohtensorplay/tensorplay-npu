@@ -46,6 +46,19 @@ def main():
                    xn, w)
     report("stft (64 x 4096, n=512)", npu_ms, cpu_ms)
 
+    real = x
+    z = tp.complex(x, x)
+    zn = z.to("npu")
+    cpu_ms = bench(lambda t: tp.fft_fft(t, -1, -1, "backward"), z)
+    npu_ms = bench(lambda t: tp.fft_fft(t, -1, -1, "backward"), zn)
+    report("fft_fft (64 x 4096)", npu_ms, cpu_ms)
+
+    grid = tp.randn(64, 128).to(tp.float32)
+    gn = grid.to("npu")
+    cpu_ms = bench(lambda t: tp.fft_rfft2(t, None, [-2, -1], "backward"), grid)
+    npu_ms = bench(lambda t: tp.fft_rfft2(t, None, [-2, -1], "backward"), gn)
+    report("fft_rfft2 (64 x 128)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
