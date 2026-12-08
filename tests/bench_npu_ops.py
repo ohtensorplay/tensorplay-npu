@@ -32,6 +32,27 @@ def report(name, npu_ms, cpu_ms):
           f"speedup {speedup:6.1f}x")
 
 
+def _channel_stats(x, eps):
+    # Per-channel mean and reciprocal standard deviation over the batch and
+    # spatial axes; the host baseline for the batch-normalization statistics.
+    dims = [0] + list(range(2, x.dim()))
+    mean = x.mean(dim=dims)
+    var = x.var(dim=dims, correction=0)
+    return mean, (var + eps).rsqrt()
+
+
+def _bn_elemt(x, weight, bias, mean, invstd, eps):
+    # Normalizing with statistics the caller holds, as a host composition.
+    del eps
+    shape = [1, x.size(1)] + [1] * (x.dim() - 2)
+    out = (x - mean.view(shape)) * invstd.view(shape)
+    if weight is not None:
+        out = out * weight.view(shape)
+    if bias is not None:
+        out = out + bias.view(shape)
+    return out
+
+
 def main():
     from tensorplay.nn import functional as F
 
@@ -662,6 +683,25 @@ def main():
     cpu_ms, _ = bench(tp._C.instance_norm_backward, cb_dy.cpu(), in_x.cpu(), in_w.cpu(),
                       in_b.cpu(), None, None, True, 1e-5)
     report("instance_norm_backward(8,32,64,64)", npu_ms, cpu_ms)
+
+    bn_x = tp.randn(8, 64, 128, 128, device="npu")
+    bn_w = tp.randn(64, device="npu")
+    bn_x_cpu, bn_w_cpu = bn_x.cpu(), bn_w.cpu()
+    bn_mean, bn_invstd = _channel_stats(bn_x_cpu, 1e-5)
+    bn_mean_npu, bn_invstd_npu = bn_mean.to("npu"), bn_invstd.to("npu")
+    npu_ms, _ = bench(tp.batch_norm_stats, bn_x, 1e-5)
+    cpu_ms, _ = bench(_channel_stats, bn_x_cpu, 1e-5)
+    report("batch_norm_stats(8,64,128,128)", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(tp.batch_norm_elemt, bn_x, bn_w, None, bn_mean_npu, bn_invstd_npu, 1e-5)
+    cpu_ms, _ = bench(_bn_elemt, bn_x_cpu, bn_w_cpu, bn_mean, bn_invstd, 1e-5)
+    report("batch_norm_elemt(8,64,128,128)", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(tp._C.native_batch_norm_backward, cb_dy, bn_x, bn_w, None, None,
+                      bn_mean_npu, bn_invstd_npu, True, 1e-5, [True, True, True])
+    cpu_ms, _ = bench(tp._C.native_batch_norm_backward, cb_dy.cpu(), bn_x_cpu, bn_w_cpu,
+                      None, None, bn_mean, bn_invstd, True, 1e-5, [True, True, True])
+    report("native_batch_norm_backward(8,64,128,128)", npu_ms, cpu_ms)
 
     vm = tp.randn(2048, 2048, device="npu")
     vm_cpu = vm.cpu()

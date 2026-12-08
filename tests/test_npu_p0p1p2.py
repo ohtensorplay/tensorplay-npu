@@ -3204,3 +3204,114 @@ def test_instance_norm_backward(dtype, tol):
     want = tp._C.instance_norm_backward(dy, x, w, b, None, None, True, 1e-5)
     for i, name in enumerate(("input", "weight", "bias")):
         close(got[i], want[i], tol, f"instance_norm backward {name}")
+
+
+# -- P51: the batch-normalization training surface ---------------------------
+
+def _channel_stats(x, eps):
+    """Per-channel mean and reciprocal standard deviation over every axis
+    except the channel axis, accumulated in float32."""
+    dims = [0] + list(range(2, x.dim()))
+    flat = x.to(tp.float32)
+    mean = flat.mean(dim=dims)
+    var = flat.var(dim=dims, correction=0)
+    return mean, (var + eps).rsqrt()
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_batch_norm_stats(dtype, tol):
+    x = rand(2, 3, 4, 5, dtype=dtype)
+    mean, invstd = tp.batch_norm_stats(x.to("npu"), 1e-5)
+    want_mean, want_invstd = _channel_stats(x, 1e-5)
+    assert mean.dtype == tp.float32 and invstd.dtype == tp.float32
+    close(mean, want_mean, tol, "batch_norm_stats mean")
+    close(invstd, want_invstd, tol, "batch_norm_stats invstd")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_batch_norm_elemt(dtype, tol):
+    x = rand(2, 3, 4, 5, dtype=dtype)
+    w = rand(3, seed=1, dtype=dtype)
+    b = rand(3, seed=2, dtype=dtype)
+    mean, invstd = _channel_stats(x, 1e-5)
+    got = tp.batch_norm_elemt(x.to("npu"), w.to("npu"), b.to("npu"), mean.to("npu"),
+                              invstd.to("npu"), 1e-5)
+    shape = [1, 3, 1, 1]
+    want = ((x.to(tp.float32) - mean.view(shape)) * invstd.view(shape)
+            * w.to(tp.float32).view(shape) + b.to(tp.float32).view(shape)).to(dtype)
+    close(got, want, tol, "batch_norm_elemt")
+    # The affine parameters are optional.
+    got = tp.batch_norm_elemt(x.to("npu"), None, None, mean.to("npu"), invstd.to("npu"), 1e-5)
+    want = ((x.to(tp.float32) - mean.view(shape)) * invstd.view(shape)).to(dtype)
+    close(got, want, tol, "batch_norm_elemt without affine parameters")
+
+
+def test_batch_norm_gather_stats_with_counts():
+    eps, momentum = 1e-5, 0.1
+    ranks, channels = 3, 4
+    tp.manual_seed(0)
+    mean = tp.randn(ranks, channels)
+    invstd = tp.rand(ranks, channels).add(0.5)
+    counts = tp.tensor([6.0, 8.0, 10.0])
+    running_mean = tp.randn(channels)
+    running_var = tp.rand(channels).add(0.5)
+
+    def reference():
+        avg = [0.0] * channels
+        var_n = [0.0] * channels
+        n = 0.0
+        for j in range(ranks):
+            count = float(counts[j])
+            factor = 1.0 / (n + count)
+            for c in range(channels):
+                m = float(mean[j][c])
+                v = (1.0 / float(invstd[j][c])) ** 2 - eps
+                v *= count
+                var_n[c] += v + (avg[c] - m) ** 2 * n * count * factor
+                avg[c] = n * factor * avg[c] + count * factor * m
+            n += count
+        out_mean = [avg[c] for c in range(channels)]
+        out_invstd = [1.0 / ((var_n[c] / n + eps) ** 0.5) for c in range(channels)]
+        rm = [(1 - momentum) * float(running_mean[c]) + momentum * avg[c]
+              for c in range(channels)]
+        rv = [(1 - momentum) * float(running_var[c]) + momentum * var_n[c] / (n - 1)
+              for c in range(channels)]
+        return out_mean, out_invstd, rm, rv
+
+    want_mean, want_invstd, want_rm, want_rv = reference()
+    rm, rv = running_mean.to("npu"), running_var.to("npu")
+    got_mean, got_invstd = tp.batch_norm_gather_stats_with_counts(
+        tp.randn(6, channels, 4, 5, device="npu"), mean.to("npu"), invstd.to("npu"), rm, rv,
+        momentum, eps, counts.to("npu"))
+    close(got_mean, tp.tensor(want_mean), 1e-5, "gather stats mean")
+    close(got_invstd, tp.tensor(want_invstd), 1e-5, "gather stats invstd")
+    close(rm, tp.tensor(want_rm), 1e-5, "gather stats running mean")
+    close(rv, tp.tensor(want_rv), 1e-5, "gather stats running var")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_native_batch_norm_backward_training(dtype, tol):
+    x = rand(2, 3, 4, 5, dtype=dtype)
+    w = rand(3, seed=1, dtype=dtype)
+    dy = rand(2, 3, 4, 5, seed=2, dtype=dtype)
+    mean, invstd = _channel_stats(x, 1e-5)
+    args = (True, 1e-5, [True, True, True])
+    got = tp._C.native_batch_norm_backward(dy.to("npu"), x.to("npu"), w.to("npu"), None, None,
+                                           mean.to("npu"), invstd.to("npu"), *args)
+    want = tp._C.native_batch_norm_backward(dy, x, w, None, None, mean, invstd, *args)
+    for i, name in enumerate(("input", "weight", "bias")):
+        close(got[i], want[i], tol, f"batch_norm backward {name}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_native_batch_norm_backward_evaluation(dtype, tol):
+    x = rand(2, 3, 4, 5, dtype=dtype)
+    w = rand(3, seed=1, dtype=dtype)
+    dy = rand(2, 3, 4, 5, seed=2, dtype=dtype)
+    rm = rand(3, seed=3, dtype=dtype)
+    rv = rand(3, seed=4, dtype=dtype).abs().add(0.5)
+    args = (False, 1e-5, [True, False, False])
+    got = tp._C.native_batch_norm_backward(dy.to("npu"), x.to("npu"), w.to("npu"),
+                                           rm.to("npu"), rv.to("npu"), None, None, *args)
+    want = tp._C.native_batch_norm_backward(dy, x, w, rm, rv, None, None, *args)
+    close(got[0], want[0], tol, "batch_norm backward evaluation input")
