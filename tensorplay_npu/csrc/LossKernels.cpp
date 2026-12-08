@@ -494,6 +494,241 @@ Tensor hinge_embedding_loss_kernel(const Tensor& input, const Tensor& target, do
     return out.device().is_privateuse1() ? out : host();
 }
 
+// -- Poisson and multilabel losses -------------------------------------------
+
+// A floating type that is accumulated in a wider lane: half-wide operands and
+// whole numbers answer at single precision, double stays double.
+DType soft_loss_dtype(DType dtype) {
+    return dtype == DType::Float64 ? DType::Float64 : DType::Float32;
+}
+
+// The Poisson negative log likelihood.  A log-rate input enters through its
+// exponential, a rate input through a logarithm; the optional Stirling term
+// only applies to a target above one.
+Tensor poisson_nll_loss_kernel(const Tensor& input, const Tensor& target, bool log_input,
+                               bool full, double eps, int64_t reduction) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"poisson_nll_loss", sig::poisson_nll_loss>::call(
+            input, target, log_input, full, eps, reduction);
+    };
+    if (!loss_pair(input, target) || !loss_reduction(reduction) ||
+        input.sizes().vec() != target.sizes().vec() || input.numel() == 0) {
+        return host();
+    }
+    Tensor loss = log_input
+                      ? input.exp().sub(target.mul(input))
+                      : input.sub(target.mul(input.add(Scalar(eps)).log()));
+    if (!loss.device().is_privateuse1()) return host();
+    if (full) {
+        const Tensor positive = target.gt(Scalar(1.0));
+        const Tensor safe = Tensor::where(positive, target, Tensor::ones_like(target));
+        const Tensor stirling =
+            Tensor::xlogy(target, safe)
+                .sub(safe)
+                .add(safe.mul(Scalar(6.28318530717958647692)).log().mul(Scalar(0.5)))
+                .mul(cast_on_device(positive, input.dtype()));
+        loss = loss.add(stirling);
+        if (!loss.device().is_privateuse1()) return host();
+    }
+    const Tensor out = reduce_plane(loss, reduction);
+    return out.device().is_privateuse1() ? out : host();
+}
+
+// The gradient of the same likelihood with respect to the input; the Stirling
+// term does not depend on it.
+Tensor poisson_nll_loss_backward_kernel(const Tensor& grad_output, const Tensor& input,
+                                        const Tensor& target, bool log_input, bool full,
+                                        double eps, int64_t reduction) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"tp_poisson_nll_loss_backward",
+                                    sig::tp_poisson_nll_loss_backward>::call(
+            grad_output, input, target, log_input, full, eps, reduction);
+    };
+    (void)full;
+    if (!loss_pair(input, target) || !loss_reduction(reduction) ||
+        input.sizes().vec() != target.sizes().vec() || input.numel() == 0 ||
+        !grad_output.device().is_privateuse1() || grad_output.dtype() != input.dtype() ||
+        grad_output.dim() > kMaxAclDims || has_negative_stride(grad_output)) {
+        return host();
+    }
+    const Tensor slope = log_input
+                             ? input.exp().sub(target)
+                             : target.div(input.add(Scalar(eps))).neg().add(Scalar(1.0));
+    Tensor g = slope.mul(grad_output);
+    if (reduction == 1) g = g.div(Scalar(static_cast<double>(input.numel())));
+    return g.device().is_privateuse1() ? g : host();
+}
+
+// Every row of classes is scored by its mean cross entropy against the target,
+// and the reduced forms fold the rows.
+Tensor multilabel_soft_margin_loss_kernel(const Tensor& input, const Tensor& target,
+                                          int64_t reduction) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"multilabel_soft_margin_loss",
+                                    sig::multilabel_soft_margin_loss>::call(input, target,
+                                                                            reduction);
+    };
+    if (!loss_pair(input, target) || !loss_reduction(reduction) || input.dim() == 0 ||
+        input.sizes().vec() != target.sizes().vec() || input.numel() == 0) {
+        return host();
+    }
+    const int64_t width = input.size(-1);
+    if (width == 0) return host();
+    const DType out_dtype = soft_loss_dtype(input.dtype());
+    const Tensor x = compute_operand(input, out_dtype);
+    const Tensor t = compute_operand(target, out_dtype);
+    if (!x.device().is_privateuse1() || !t.device().is_privateuse1()) return host();
+    const Tensor plane =
+        x.neg().softplus().mul(t).add(x.softplus().mul(t.neg().add(Scalar(1.0))));
+    if (!plane.device().is_privateuse1()) return host();
+    const Tensor per_row =
+        plane.sum(std::vector<int64_t>{x.dim() - 1}, false).div(Scalar(static_cast<double>(width)));
+    if (!per_row.device().is_privateuse1()) return host();
+    Tensor out = per_row;
+    if (reduction != 0) {
+        const Tensor total = per_row.sum();
+        if (!total.device().is_privateuse1()) return host();
+        out = reduction == 2 ? total
+                             : total.div(Scalar(static_cast<double>(per_row.numel())));
+        if (!out.device().is_privateuse1()) return host();
+    }
+    if (out.dtype() != out_dtype) out = cast_on_device(out, out_dtype);
+    return out.device().is_privateuse1() ? out : host();
+}
+
+// (sigmoid(x) - t) / width, carried by the incoming gradient: the row form
+// broadcasts it over the classes and the folded forms share it out.
+Tensor multilabel_soft_margin_loss_backward_kernel(const Tensor& grad_output,
+                                                   const Tensor& input, const Tensor& target,
+                                                   int64_t reduction) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"multilabel_soft_margin_loss_backward",
+                                    sig::multilabel_soft_margin_loss_backward>::call(
+            grad_output, input, target, reduction);
+    };
+    if (!loss_pair(input, target) || !loss_reduction(reduction) || input.dim() == 0 ||
+        input.sizes().vec() != target.sizes().vec() || input.numel() == 0 ||
+        !grad_output.device().is_privateuse1() || grad_output.dim() > kMaxAclDims ||
+        has_negative_stride(grad_output)) {
+        return host();
+    }
+    const int64_t width = input.size(-1);
+    if (width == 0) return host();
+    const DType carry = soft_loss_dtype(input.dtype());
+    const Tensor x = compute_operand(input, carry);
+    const Tensor t = compute_operand(target, carry);
+    const Tensor grad = compute_operand(grad_output, carry);
+    if (!x.device().is_privateuse1() || !t.device().is_privateuse1() ||
+        !grad.device().is_privateuse1()) {
+        return host();
+    }
+    Tensor g = x.sigmoid().sub(t).div(Scalar(static_cast<double>(width)));
+    if (!g.device().is_privateuse1()) return host();
+    g = reduction == 0 ? g.mul(grad.unsqueeze(-1)) : g.mul(grad);
+    if (!g.device().is_privateuse1()) return host();
+    if (reduction == 1) {
+        const int64_t rows = input.numel() / width;
+        g = g.div(Scalar(static_cast<double>(rows)));
+        if (!g.device().is_privateuse1()) return host();
+    }
+    return g.dtype() == input.dtype() ? g : cast_on_device(g, input.dtype());
+}
+
+// The same carry for how a target lane moves the row answer, through the two
+// log-sigmoid surfaces of the logit.
+Tensor multilabel_soft_margin_loss_target_backward_kernel(const Tensor& grad_output,
+                                                          const Tensor& input,
+                                                          const Tensor& target,
+                                                          int64_t reduction) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"multilabel_soft_margin_loss_target_backward",
+                                    sig::multilabel_soft_margin_loss_target_backward>::call(
+            grad_output, input, target, reduction);
+    };
+    if (!loss_pair(input, target) || !loss_reduction(reduction) || input.dim() == 0 ||
+        input.sizes().vec() != target.sizes().vec() || input.numel() == 0 ||
+        !grad_output.device().is_privateuse1() || grad_output.dim() > kMaxAclDims ||
+        has_negative_stride(grad_output)) {
+        return host();
+    }
+    const int64_t width = input.size(-1);
+    if (width == 0) return host();
+    const DType carry = soft_loss_dtype(target.dtype());
+    const Tensor x = compute_operand(input, carry);
+    const Tensor grad = compute_operand(grad_output, carry);
+    if (!x.device().is_privateuse1() || !grad.device().is_privateuse1()) return host();
+    Tensor g = x.neg().log_sigmoid().sub(x.log_sigmoid()).div(Scalar(static_cast<double>(width)));
+    if (!g.device().is_privateuse1()) return host();
+    g = reduction == 0 ? g.mul(grad.unsqueeze(-1)) : g.mul(grad);
+    if (!g.device().is_privateuse1()) return host();
+    if (reduction == 1) {
+        const int64_t rows = input.numel() / width;
+        g = g.div(Scalar(static_cast<double>(rows)));
+        if (!g.device().is_privateuse1()) return host();
+    }
+    return g.dtype() == target.dtype() ? g : cast_on_device(g, target.dtype());
+}
+
+// -- triplet margin -----------------------------------------------------------
+
+// The distance of two rows over the trailing axis, offset by eps first.
+Tensor row_distance(const Tensor& a, const Tensor& b, double p, double eps) {
+    const Tensor diff = a.sub(b).add(Scalar(eps));
+    if (!diff.device().is_privateuse1()) return Tensor();
+    const std::vector<int64_t> axis{diff.dim() - 1};
+    return diff.norm(axis, p, false);
+}
+
+// max(0, d(anchor, positive) - d(anchor, negative) + margin), where a swapping
+// call also compares the positive against the negative and keeps the closer.
+Tensor triplet_margin_loss_kernel(const Tensor& anchor, const Tensor& positive,
+                                  const Tensor& negative, double margin, double p, double eps,
+                                  bool swap, int64_t reduction) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"triplet_margin_loss", sig::triplet_margin_loss>::call(
+            anchor, positive, negative, margin, p, eps, swap, reduction);
+    };
+    if (!loss_pair(anchor, positive) || !loss_pair(anchor, negative) ||
+        !loss_reduction(reduction) || anchor.dim() == 0 ||
+        anchor.dim() != positive.dim() || positive.dim() != negative.dim() ||
+        anchor.numel() == 0) {
+        return host();
+    }
+    const DType out_dtype = soft_loss_dtype(anchor.dtype());
+    const Tensor a = compute_operand(anchor, out_dtype);
+    const Tensor pos = compute_operand(positive, out_dtype);
+    const Tensor neg = compute_operand(negative, out_dtype);
+    if (!a.device().is_privateuse1() || !pos.device().is_privateuse1() ||
+        !neg.device().is_privateuse1()) {
+        return host();
+    }
+    const Tensor ap = row_distance(a, pos, p, eps);
+    if (!ap.device().is_privateuse1()) return host();
+    Tensor an = row_distance(a, neg, p, eps);
+    if (!an.device().is_privateuse1()) return host();
+    if (swap) {
+        const Tensor pn = row_distance(pos, neg, p, eps);
+        if (!pn.device().is_privateuse1()) return host();
+        an = Tensor::minimum(an, pn);
+        if (!an.device().is_privateuse1()) return host();
+    }
+    const Tensor shifted = ap.sub(an).add(Scalar(margin));
+    if (!shifted.device().is_privateuse1()) return host();
+    const Tensor loss = Tensor::where(shifted.lt(Scalar(0.0)), Scalar(0.0), shifted);
+    if (!loss.device().is_privateuse1()) return host();
+    Tensor out = loss;
+    if (reduction != 0) {
+        const Tensor total = loss.sum();
+        if (!total.device().is_privateuse1()) return host();
+        out = reduction == 2 ? total : total.div(Scalar(static_cast<double>(loss.numel())));
+        if (!out.device().is_privateuse1()) return host();
+    }
+    // The per-row answers carry the widened type; only the folded forms answer
+    // in the operand's own type.
+    const DType result_dtype = reduction == 0 ? out_dtype : anchor.dtype();
+    return out.dtype() == result_dtype ? out : cast_on_device(out, result_dtype);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
@@ -503,6 +738,22 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
     m.impl("huber_loss_backward", static_cast<sig::huber_loss_backward*>(&huber_loss_backward_kernel));
     m.impl("margin_ranking_loss", static_cast<sig::margin_ranking_loss*>(&margin_ranking_loss_kernel));
     m.impl("hinge_embedding_loss", static_cast<sig::hinge_embedding_loss*>(&hinge_embedding_loss_kernel));
+    m.impl("poisson_nll_loss",
+           static_cast<sig::poisson_nll_loss*>(&poisson_nll_loss_kernel));
+    m.impl("tp_poisson_nll_loss",
+           static_cast<sig::tp_poisson_nll_loss*>(&poisson_nll_loss_kernel));
+    m.impl("tp_poisson_nll_loss_backward",
+           static_cast<sig::tp_poisson_nll_loss_backward*>(&poisson_nll_loss_backward_kernel));
+    m.impl("multilabel_soft_margin_loss",
+           static_cast<sig::multilabel_soft_margin_loss*>(&multilabel_soft_margin_loss_kernel));
+    m.impl("multilabel_soft_margin_loss_backward",
+           static_cast<sig::multilabel_soft_margin_loss_backward*>(
+               &multilabel_soft_margin_loss_backward_kernel));
+    m.impl("multilabel_soft_margin_loss_target_backward",
+           static_cast<sig::multilabel_soft_margin_loss_target_backward*>(
+               &multilabel_soft_margin_loss_target_backward_kernel));
+    m.impl("triplet_margin_loss",
+           static_cast<sig::triplet_margin_loss*>(&triplet_margin_loss_kernel));
     m.impl("soft_margin_loss", static_cast<sig::soft_margin_loss*>(&soft_margin_loss_kernel));
     m.impl("kl_div", static_cast<sig::kl_div*>(&kl_div_kernel));
     m.impl("binary_cross_entropy",
