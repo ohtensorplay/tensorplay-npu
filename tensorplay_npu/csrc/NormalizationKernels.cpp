@@ -402,6 +402,35 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_kernel(
     return {want_x ? dx : Tensor(), want_w ? dw : Tensor(), want_b ? db : Tensor()};
 }
 
+// The public gradient entry point carries no statistics, so the forward pass
+// that produced them is rerun for the pair the fused backward reads.  Its
+// normalized output is discarded.
+std::tuple<Tensor, Tensor, Tensor> layer_norm_public_backward_kernel(
+    const Tensor& grad_output, const Tensor& input,
+    const std::vector<int64_t>& normalized_shape, const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias, double eps) {
+    bool native = native_float_on_device(input) && input.is_contiguous() &&
+                  input.numel() > 0 && native_float_on_device(grad_output) &&
+                  grad_output.dtype() == input.dtype() &&
+                  trailing_shape_matches(input, normalized_shape) &&
+                  layer_norm_api().valid() && layer_norm_backward_api().valid();
+    if (native && weight.has_value() && weight->defined()) {
+        native = native_float_on_device(*weight) && weight->dtype() == input.dtype();
+    }
+    if (native && bias.has_value() && bias->defined()) {
+        native = native_float_on_device(*bias) && bias->dtype() == input.dtype();
+    }
+    if (!native) {
+        return cpu_fallback::Kernel<"layer_norm_backward", sig::layer_norm_backward>::call(
+            grad_output, input, normalized_shape, weight, bias, eps);
+    }
+    const auto stats = layer_norm_impl(input, normalized_shape, weight, bias, eps);
+    const std::vector<bool> mask = {true, weight.has_value() && weight->defined(),
+                                    bias.has_value() && bias->defined()};
+    return layer_norm_backward_kernel(grad_output, input, normalized_shape, std::get<1>(stats),
+                                      std::get<2>(stats), weight, bias, mask);
+}
+
 // -- group normalization -----------------------------------------------------
 
 const OpApi& group_norm_api() {
@@ -563,6 +592,41 @@ std::tuple<Tensor, Tensor, Tensor> group_norm_backward_kernel(
     return native_group_norm_backward_kernel(grad_output, input, std::get<1>(stats),
                                              std::get<2>(stats), weight, N, C, HxW, num_groups,
                                              mask);
+}
+
+// -- instance normalization ---------------------------------------------------
+
+// Per-instance statistics are the per-channel statistics of the grouped
+// form: one group per channel makes the two definitions coincide.  Calling
+// with running statistics would have to update them, which the fused
+// operator does not do, so that case stays on the host.
+Tensor instance_norm_kernel(const Tensor& input, const std::optional<Tensor>& weight,
+                            const std::optional<Tensor>& bias,
+                            const std::optional<Tensor>& running_mean,
+                            const std::optional<Tensor>& running_var, bool use_input_stats,
+                            double momentum, double eps) {
+    const bool has_running = (running_mean.has_value() && running_mean->defined()) ||
+                             (running_var.has_value() && running_var->defined());
+    int64_t N = 0;
+    int64_t C = 0;
+    int64_t HxW = 0;
+    if (native_float_on_device(input) && input.dim() >= 3) {
+        N = input.sizes()[0];
+        C = input.sizes()[1];
+        std::vector<int64_t> spatial;
+        for (int64_t i = 2; i < input.dim(); ++i) {
+            spatial.push_back(input.sizes()[static_cast<size_t>(i)]);
+        }
+        HxW = product(spatial);
+    }
+    const bool native = use_input_stats && !has_running && N > 0 && C > 0 && HxW > 0 &&
+                        N * C > 1 && group_norm_operands(input, weight, bias, N, C, HxW, C) &&
+                        group_norm_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"instance_norm", sig::instance_norm>::call(
+            input, weight, bias, running_mean, running_var, use_input_stats, momentum, eps);
+    }
+    return std::get<0>(group_norm_impl(input, weight, bias, N, C, HxW, C, eps));
 }
 
 // -- batch normalization -----------------------------------------------------
@@ -1044,6 +1108,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUNormalizationKernels) {
     m.impl("_fused_rms_norm_backward",
            static_cast<sig::_fused_rms_norm_backward*>(&fused_rms_norm_backward_kernel));
     m.impl("layer_norm", static_cast<sig::layer_norm*>(&layer_norm_plain_kernel));
+    m.impl("layer_norm_backward",
+           static_cast<sig::layer_norm_backward*>(&layer_norm_public_backward_kernel));
+    m.impl("instance_norm", static_cast<sig::instance_norm*>(&instance_norm_kernel));
     m.impl("native_layer_norm", static_cast<sig::native_layer_norm*>(&layer_norm_kernel));
     m.impl("native_group_norm", static_cast<sig::native_group_norm*>(&native_group_norm_kernel));
     m.impl("native_group_norm_backward",

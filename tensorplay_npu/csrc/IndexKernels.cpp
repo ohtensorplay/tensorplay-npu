@@ -216,6 +216,25 @@ Tensor cumprod_kernel(const Tensor& self, int64_t dim, std::optional<DType> dtyp
     return out;
 }
 
+// The writing forms overwrite the operand with its own scan.  A named result
+// type that differs from the operand cannot land in place, and integer or
+// boolean operands widen their accumulation, so both cases stay on the host.
+Tensor& cumsum__kernel(Tensor& self, int64_t dim, std::optional<DType> dtype) {
+    if (!on_device(self) || self.numel() == 0 || scan_dtype(self, dtype) != self.dtype()) {
+        return cpu_fallback::Kernel<"cumsum_", sig::cumsum_>::call(self, dim, dtype);
+    }
+    strided_copy(self, cumsum_kernel(self, dim, dtype));
+    return self;
+}
+
+Tensor& cumprod__kernel(Tensor& self, int64_t dim, std::optional<DType> dtype) {
+    if (!on_device(self) || self.numel() == 0 || scan_dtype(self, dtype) != self.dtype()) {
+        return cpu_fallback::Kernel<"cumprod_", sig::cumprod_>::call(self, dim, dtype);
+    }
+    strided_copy(self, cumprod_kernel(self, dim, dtype));
+    return self;
+}
+
 std::tuple<Tensor, Tensor> cum_extreme(const Tensor& self, int64_t dim, const OpApi& api,
                                         bool want_max) {
     const int64_t axis = dim < 0 ? dim + self.dim() : dim;
@@ -1146,6 +1165,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
     m.impl("argmin", static_cast<sig::argmin*>(&argmin_kernel));
     m.impl("cumsum", static_cast<sig::cumsum*>(&cumsum_kernel));
     m.impl("cumprod", static_cast<sig::cumprod*>(&cumprod_kernel));
+    m.impl("cumsum_", static_cast<sig::cumsum_*>(&cumsum__kernel));
+    m.impl("cumprod_", static_cast<sig::cumprod_*>(&cumprod__kernel));
     m.impl("cummax", static_cast<sig::cummax*>(&cummax_kernel));
     m.impl("cummin", static_cast<sig::cummin*>(&cummin_kernel));
     m.impl("gather", static_cast<sig::gather*>(&gather_kernel));

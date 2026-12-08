@@ -555,6 +555,31 @@ Tensor std_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, int64
     return var_std_kernel(self, dim, correction, keepdim, true);
 }
 
+// The paired entries answer both moments in one shape.  The deviation scan
+// only produces the second moment, so the mean is a reduction of its own;
+// an empty axis list folds every axis.
+std::tuple<Tensor, Tensor> var_mean_kernel(const Tensor& self, const std::vector<int64_t>& dim,
+                                           bool unbiased, bool keepdim) {
+    std::vector<int64_t> axes = dim;
+    if (axes.empty()) {
+        for (int64_t i = 0; i < self.dim(); ++i) axes.push_back(i);
+    }
+    Tensor mean = mean_dim_kernel(self, axes, keepdim, DType::Undefined);
+    Tensor var = var_std_kernel(self, dim, unbiased ? 1 : 0, keepdim, false);
+    return {var, mean};
+}
+
+std::tuple<Tensor, Tensor> std_mean_kernel(const Tensor& self, const std::vector<int64_t>& dim,
+                                           bool unbiased, bool keepdim) {
+    std::vector<int64_t> axes = dim;
+    if (axes.empty()) {
+        for (int64_t i = 0; i < self.dim(); ++i) axes.push_back(i);
+    }
+    Tensor mean = mean_dim_kernel(self, axes, keepdim, DType::Undefined);
+    Tensor std = var_std_kernel(self, dim, unbiased ? 1 : 0, keepdim, true);
+    return {std, mean};
+}
+
 // -- amax / amin / aminmax / logsumexp --------------------------------------
 
 // Which axes a reduction folds: an empty ``dim`` folds every axis (the
@@ -906,6 +931,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUReduceKernels) {
     m.impl("var.dim", static_cast<sig::var__dim*>(&var_dim_kernel));
     m.impl("std", static_cast<sig::std*>(&std_kernel));
     m.impl("std.dim", static_cast<sig::std__dim*>(&std_dim_kernel));
+    m.impl("var_mean", static_cast<sig::var_mean*>(&var_mean_kernel));
+    m.impl("std_mean", static_cast<sig::std_mean*>(&std_mean_kernel));
     m.impl("amax", static_cast<sig::amax*>(&amax_kernel));
     m.impl("amin", static_cast<sig::amin*>(&amin_kernel));
     m.impl("aminmax", static_cast<sig::aminmax*>(&aminmax_kernel));

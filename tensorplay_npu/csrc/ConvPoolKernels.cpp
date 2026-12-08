@@ -71,6 +71,70 @@ Tensor conv2d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
     return out;
 }
 
+// -- depthwise conv2d -------------------------------------------------------
+
+// One filter run per input channel, so the weight keeps a singleton input
+// axis and the kernel extent travels as its own argument.  The descriptor has
+// no empty-bias form, so a missing bias is materialised as zeros.
+Tensor conv_depthwise2d_kernel(const Tensor& self, const Tensor& weight,
+                               const std::vector<int64_t>& kernel_size,
+                               const std::optional<Tensor>& bias,
+                               const std::vector<int64_t>& stride,
+                               const std::vector<int64_t>& padding,
+                               const std::vector<int64_t>& dilation) {
+    static const OpApi api("aclnnConvDepthwise2d");
+    const bool has_bias = bias.has_value() && bias->defined();
+    const bool native = self.device().is_privateuse1() && weight.device().is_privateuse1() &&
+                        is_native_float(self.dtype()) && self.dtype() == weight.dtype() &&
+                        (!has_bias || (bias->device().is_privateuse1() &&
+                                       bias->dtype() == self.dtype())) &&
+                        self.dim() == 4 && weight.dim() == 4 && weight.sizes()[1] == 1 &&
+                        self.sizes()[1] > 0 && self.sizes()[1] == weight.sizes()[0] &&
+                        kernel_size.size() == 2 && !has_negative_stride(self) &&
+                        !has_negative_stride(weight) && api.valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"_conv_depthwise2d", sig::_conv_depthwise2d>::call(
+            self, weight, kernel_size, bias, stride, padding, dilation);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    const int64_t N = self.sizes()[0];
+    const int64_t C = self.sizes()[1];
+    const int64_t H_in = self.sizes()[2];
+    const int64_t W_in = self.sizes()[3];
+    const int64_t kH = weight.sizes()[2];
+    const int64_t kW = weight.sizes()[3];
+    const int64_t sH = stride.empty() ? 1 : stride[0];
+    const int64_t sW = stride.size() > 1 ? stride[1] : sH;
+    const int64_t pH = padding.empty() ? 0 : padding[0];
+    const int64_t pW = padding.size() > 1 ? padding[1] : pH;
+    const int64_t dH = dilation.empty() ? 1 : dilation[0];
+    const int64_t dW = dilation.size() > 1 ? dilation[1] : dH;
+    if (sH <= 0 || sW <= 0 || dH <= 0 || dW <= 0) {
+        return cpu_fallback::Kernel<"_conv_depthwise2d", sig::_conv_depthwise2d>::call(
+            self, weight, kernel_size, bias, stride, padding, dilation);
+    }
+    const int64_t H_out = (H_in + 2 * pH - dH * (kH - 1) - 1) / sH + 1;
+    const int64_t W_out = (W_in + 2 * pW - dW * (kW - 1) - 1) / sW + 1;
+    const std::vector<int64_t> out_shape = {N, C, H_out, W_out};
+    Tensor out = empty_on(out_shape, dtype, index);
+    if (out.numel() == 0) return out;
+    const Tensor filled_bias =
+        has_bias ? bias.value()
+                 : Tensor::zeros({C}, dtype, Device(DeviceType::PrivateUse1, index));
+    AclArgs args;
+    const AclTensorRef xr = args.tensor_format(self, ACL_FORMAT_NCHW);
+    const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCHW);
+    const AclIntArrayRef kr = args.ints(kernel_size);
+    const AclTensorRef br = args.tensor(filled_bias);
+    const AclIntArrayRef strr = args.ints(stride.empty() ? std::vector<int64_t>{1, 1} : stride);
+    const AclIntArrayRef padr = args.ints(padding.empty() ? std::vector<int64_t>{0, 0} : padding);
+    const AclIntArrayRef dilr = args.ints(dilation.empty() ? std::vector<int64_t>{1, 1} : dilation);
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
+    api.run(index, xr, wr, kr, br, strr, padr, dilr, outr, 0);
+    return out;
+}
+
 Tensor conv3d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bias,
                      const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
                      const std::vector<int64_t>& dilation, int64_t groups) {
@@ -2022,6 +2086,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("conv_transpose2d", static_cast<sig::conv_transpose2d*>(&conv_transpose2d_kernel));
     m.impl("conv_transpose3d", static_cast<sig::conv_transpose3d*>(&conv_transpose3d_kernel));
     m.impl("conv2d", static_cast<sig::conv2d*>(&conv2d_kernel));
+    m.impl("_conv_depthwise2d", static_cast<sig::_conv_depthwise2d*>(&conv_depthwise2d_kernel));
     m.impl("conv3d", static_cast<sig::conv3d*>(&conv3d_kernel));
     m.impl("max_pool2d", static_cast<sig::max_pool2d*>(&max_pool2d_kernel));
     m.impl("max_pool2d_with_indices",

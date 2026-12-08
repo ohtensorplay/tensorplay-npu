@@ -320,6 +320,39 @@ Tensor mse_loss_backward_kernel(const Tensor& grad_output, const Tensor& self,
     return out;
 }
 
+// The slope is quadratic inside the width and linear outside it; the fused
+// operator folds the width test, the reduction scale and the broadcast of
+// the incoming gradient into one launch.
+Tensor smooth_l1_loss_backward_kernel(const Tensor& grad_output, const Tensor& self,
+                                      const Tensor& target, int64_t reduction, double beta) {
+    static const OpApi api("aclnnSmoothL1LossBackward");
+    if (!loss_pair(self, target) || !is_native_float(grad_output.dtype()) ||
+        grad_output.dtype() != self.dtype() || !loss_reduction(reduction) || beta < 0 ||
+        !api.valid()) {
+        return cpu_fallback::Kernel<"smooth_l1_loss_backward",
+                                    sig::smooth_l1_loss_backward>::call(
+            grad_output, self, target, reduction, beta);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    std::vector<int64_t> shape = broadcast_shapes(self.sizes().vec(), target.sizes().vec());
+    shape = broadcast_shapes(shape, grad_output.sizes().vec());
+    if (shape.empty() || shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"smooth_l1_loss_backward",
+                                    sig::smooth_l1_loss_backward>::call(
+            grad_output, self, target, reduction, beta);
+    }
+    Tensor out = empty_on(shape, dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef gr = args.tensor(grad_output);
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef tr = args.tensor(target);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, gr, sr, tr, reduction, static_cast<float>(beta), outr);
+    return out;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
@@ -342,6 +375,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
                &binary_cross_entropy_with_logits_target_backward_kernel));
     m.impl("mse_loss_backward",
            static_cast<sig::mse_loss_backward*>(&mse_loss_backward_kernel));
+    m.impl("smooth_l1_loss_backward",
+           static_cast<sig::smooth_l1_loss_backward*>(&smooth_l1_loss_backward_kernel));
 }
 
 } // namespace npu

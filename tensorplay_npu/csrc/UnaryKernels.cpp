@@ -308,6 +308,10 @@ Tensor silu_backward_kernel(const Tensor& grad_output, const Tensor& self) {
     return backward1(grad_output, self, api);
 }
 
+// Without a scale factor the gate is the logistic-weighted identity, which is
+// the same value the logistic unit answers.
+Tensor swish_kernel(const Tensor& self) { return silu_kernel(self); }
+
 // -- logit -------------------------------------------------------------------
 
 // ``log(p / (1 - p))`` clamped by ``eps``; a negative eps clamps the closed
@@ -527,6 +531,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUUnaryKernels) {
     m.impl("sigmoid", static_cast<sig::sigmoid*>(&sigmoid_kernel));
     m.impl("tanh", static_cast<sig::tanh*>(&tanh_kernel));
     m.impl("silu", static_cast<sig::silu*>(&silu_kernel));
+    m.impl("swish", static_cast<sig::swish*>(&swish_kernel));
     m.impl("gelu", static_cast<sig::gelu*>(&gelu_kernel));
     m.impl("gelu_", static_cast<sig::gelu_*>(&gelu__kernel));
     // Trigonometric and hyperbolic.
