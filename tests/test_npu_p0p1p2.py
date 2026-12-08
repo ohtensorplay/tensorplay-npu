@@ -3445,3 +3445,45 @@ def test_multilabel_margin_loss_forward_vector(dtype, tol):
     want = tp._C.multilabel_margin_loss_forward(scores, target, 0)
     close(got[0], want[0], tol, "multilabel_margin_loss_forward vector output")
     close(got[1], want[1], tol, "multilabel_margin_loss_forward vector is_target")
+
+
+# -- P54: the chunk join and the writing scan forms --------------------------
+
+def _chunk_cat_host(tensors, num_chunks):
+    """Split every tensor along the leading axis and join the pieces."""
+    pieces = []
+    for t in tensors:
+        rows = t.size(0)
+        padded = (rows + num_chunks - 1) // num_chunks * num_chunks
+        if padded != rows:
+            filler = tp.zeros([padded - rows] + list(t.shape[1:]), dtype=t.dtype)
+            t = tp.cat([t, filler], dim=0)
+        pieces.append(t.reshape([num_chunks, -1]))
+    return tp.cat(pieces, dim=1)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_chunk_cat(dtype, tol):
+    parts = [rand(7, 4, seed=1, dtype=dtype), rand(5, 4, seed=2, dtype=dtype),
+             rand(3, 4, seed=3, dtype=dtype)]
+    got = tp._C._chunk_cat([p.to("npu") for p in parts], 0, 3)
+    close(got, _chunk_cat_host(parts, 3), tol, "_chunk_cat")
+    # A split count larger than the axis still pads each piece out to one row.
+    flat = [rand(4, seed=4, dtype=dtype), rand(2, seed=5, dtype=dtype)]
+    got = tp._C._chunk_cat([p.to("npu") for p in flat], 0, 5)
+    close(got, _chunk_cat_host(flat, 5), tol, "_chunk_cat padded pieces")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("dim", [0, 1])
+def test_cummaxmin_helper(dtype, tol, dim):
+    x = rand(4, 6, seed=1, dtype=dtype)
+    for helper, op in (("_cummax_helper", "cummax"), ("_cummin_helper", "cummin")):
+        values = tp.zeros(list(x.shape), dtype=dtype)
+        indices = tp.zeros(list(x.shape), dtype=tp.int64)
+        dv = values.to("npu")
+        di = indices.to("npu")
+        getattr(tp._C, helper)(x.to("npu"), dv, di, dim)
+        want_values, want_indices = getattr(tp, op)(x, dim)
+        close(dv, want_values, tol, f"{helper} values dim={dim}")
+        close(di, want_indices, 0, f"{helper} indices dim={dim}")

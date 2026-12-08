@@ -62,6 +62,28 @@ def _bn_reduce_host(dy, x, mean, invstd):
     return sum_dy, sum_dy_xmu, sum_dy * invstd, sum_dy
 
 
+def _chunk_cat_host(tensors, num_chunks):
+    # Split each tensor along the leading axis, pad that axis out to a multiple
+    # of the piece count, then join the pieces side by side.
+    pieces = []
+    for t in tensors:
+        rows = t.size(0)
+        padded = (rows + num_chunks - 1) // num_chunks * num_chunks
+        if padded != rows:
+            filler = tp.zeros([padded - rows] + list(t.shape[1:]), dtype=t.dtype)
+            t = tp.cat([t, filler], dim=0)
+        pieces.append(t.reshape([num_chunks, -1]))
+    return tp.cat(pieces, dim=1)
+
+
+def _cum_extreme_helper_host(x, values, indices, dim, want_max):
+    # The writing scan spelled as the functional scan plus two copies.
+    scanned_values, scanned_indices = (tp.cummax(x, dim) if want_max
+                                       else tp.cummin(x, dim))
+    values.copy_(scanned_values)
+    indices.copy_(scanned_indices)
+
+
 def _bn_elemt_backward_host(dy, x, mean, invstd, weight, sum_dy, sum_dy_xmu, count):
     # The elementwise stage that turns the reductions into the input gradient.
     shape = [1, x.size(1)] + [1] * (x.dim() - 2)
@@ -752,6 +774,22 @@ def main():
     cpu_ms, _ = bench(tp._C.multilabel_margin_loss_forward, ml_scores.cpu(),
                       ml_target.cpu(), 1)
     report("multilabel_margin_loss_forward(1024,20)", npu_ms, cpu_ms)
+
+    cc_parts = [tp.randn(1021, 256, device="npu"), tp.randn(977, 256, device="npu")]
+    cc_parts_cpu = [p.cpu() for p in cc_parts]
+    npu_ms, _ = bench(tp._C._chunk_cat, cc_parts, 0, 8)
+    cpu_ms, _ = bench(_chunk_cat_host, cc_parts_cpu, 8)
+    report("_chunk_cat(2x(1021,256))", npu_ms, cpu_ms)
+
+    cm_x = tp.randn(4096, 128, device="npu")
+    cm_x_cpu = cm_x.cpu()
+    cm_v = tp.zeros([4096, 128], device="npu")
+    cm_i = tp.zeros([4096, 128], dtype=tp.int64, device="npu")
+    cm_v_cpu = tp.zeros([4096, 128])
+    cm_i_cpu = tp.zeros([4096, 128], dtype=tp.int64)
+    npu_ms, _ = bench(tp._C._cummax_helper, cm_x, cm_v, cm_i, 1)
+    cpu_ms, _ = bench(_cum_extreme_helper_host, cm_x_cpu, cm_v_cpu, cm_i_cpu, 1, True)
+    report("_cummax_helper(4096,128)", npu_ms, cpu_ms)
 
     vm = tp.randn(2048, 2048, device="npu")
     vm_cpu = vm.cpu()
