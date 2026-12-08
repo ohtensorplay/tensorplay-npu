@@ -3315,3 +3315,93 @@ def test_native_batch_norm_backward_evaluation(dtype, tol):
                                            rm.to("npu"), rv.to("npu"), None, None, *args)
     want = tp._C.native_batch_norm_backward(dy, x, w, rm, rv, None, None, *args)
     close(got[0], want[0], tol, "batch_norm backward evaluation input")
+
+
+# -- P52: the distributed batch-normalization backward ------------------------
+
+def _channel_shape(x):
+    """The broadcast shape of a per-channel vector against ``x``."""
+    return [1, x.size(1)] + [1] * (x.dim() - 2)
+
+
+def _bn_backward_sums(dy, x, mean, invstd):
+    """Channel sums of the gradient and of the gradient times the centred
+    input, accumulated in float64."""
+    dims = [0] + list(range(2, x.dim()))
+    centred = x.to(tp.float64) - mean.to(tp.float64).view(_channel_shape(x))
+    g = dy.to(tp.float64)
+    return g.sum(dim=dims), (g * centred).sum(dim=dims)
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_batch_norm_backward_reduce(dtype, tol):
+    x = rand(2, 3, 4, 5, dtype=dtype)
+    dy = rand(2, 3, 4, 5, seed=1, dtype=dtype)
+    w = rand(3, seed=2, dtype=dtype)
+    mean, invstd = _channel_stats(x, 1e-5)
+    got = tp._C.batch_norm_backward_reduce(dy.to("npu"), x.to("npu"), mean.to("npu"),
+                                           invstd.to("npu"), w.to("npu"), True, True, True)
+    want_sum, want_sum_xmu = _bn_backward_sums(dy, x, mean, invstd)
+    close(got[0], want_sum, tol, "batch_norm_backward_reduce sum_dy")
+    close(got[1], want_sum_xmu, tol, "batch_norm_backward_reduce sum_dy_xmu")
+    close(got[2], (want_sum * invstd.to(tp.float64)), tol,
+          "batch_norm_backward_reduce grad_weight")
+    close(got[3], want_sum, tol, "batch_norm_backward_reduce grad_bias")
+
+    # A cleared mask leaves that result undefined.
+    partial = tp._C.batch_norm_backward_reduce(dy.to("npu"), x.to("npu"), mean.to("npu"),
+                                               invstd.to("npu"), w.to("npu"), False, False,
+                                               True)
+    assert not partial[0].defined() and not partial[1].defined()
+    assert not partial[2].defined()
+    close(partial[3], want_sum, tol, "batch_norm_backward_reduce grad_bias alone")
+
+    # The parameter gradients do not read an affine weight, so it may be left
+    # out.
+    got = tp._C.batch_norm_backward_reduce(dy.to("npu"), x.to("npu"), mean.to("npu"),
+                                           invstd.to("npu"), None, True, True, True)
+    close(got[2], (want_sum * invstd.to(tp.float64)), tol,
+          "batch_norm_backward_reduce grad_weight without a weight")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_batch_norm_backward_elemt(dtype, tol):
+    x = rand(2, 3, 4, 5, dtype=dtype)
+    dy = rand(2, 3, 4, 5, seed=1, dtype=dtype)
+    w = rand(3, seed=2, dtype=dtype)
+    mean, invstd = _channel_stats(x, 1e-5)
+    want_sum, want_sum_xmu = _bn_backward_sums(dy, x, mean, invstd)
+    total = x.numel() // x.size(1)
+    count = tp.tensor([total], dtype=tp.int64)
+    shape = _channel_shape(x)
+    m = mean.to(tp.float64).view(shape)
+    v = invstd.to(tp.float64).view(shape)
+    base = (dy.to(tp.float64) - want_sum.view(shape) / total
+            - (x.to(tp.float64) - m) * v * v * want_sum_xmu.view(shape) / total)
+    sums = (want_sum.to(tp.float32), want_sum_xmu.to(tp.float32))
+    got = tp._C.batch_norm_backward_elemt(dy.to("npu"), x.to("npu"), mean.to("npu"),
+                                          invstd.to("npu"), w.to("npu"),
+                                          sums[0].to("npu"), sums[1].to("npu"),
+                                          count.to("npu"))
+    close(got, (base * (w.to(tp.float64).view(shape) * v)).to(dtype), tol,
+          "batch_norm_backward_elemt")
+
+    # Without an affine weight the gradient is scaled by invstd alone.
+    got = tp._C.batch_norm_backward_elemt(dy.to("npu"), x.to("npu"), mean.to("npu"),
+                                          invstd.to("npu"), None, sums[0].to("npu"),
+                                          sums[1].to("npu"), count.to("npu"))
+    close(got, (base * v).to(dtype), tol, "batch_norm_backward_elemt without a weight")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_embedding_backward(dtype, tol):
+    grad = rand(5, 4, 3, seed=1, dtype=dtype)
+    indices = tp.tensor([[0, 2], [4, 1], [3, 3]], dtype=tp.int64)
+    got = tp._C.embedding_backward(grad.to("npu"), indices.to("npu"), 6, -1, False, False)
+    want = tp._C.embedding_backward(grad, indices, 6, -1, False, False)
+    close(got, want, tol, "embedding_backward")
+    # Entries named by identical indices accumulate.
+    indices = tp.tensor([1, 1, 4], dtype=tp.int64)
+    got = tp._C.embedding_backward(grad.to("npu"), indices.to("npu"), 6, -1, False, False)
+    want = tp._C.embedding_backward(grad, indices, 6, -1, False, False)
+    close(got, want, tol, "embedding_backward duplicate indices")

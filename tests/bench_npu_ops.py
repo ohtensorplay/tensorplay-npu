@@ -53,6 +53,27 @@ def _bn_elemt(x, weight, bias, mean, invstd, eps):
     return out
 
 
+def _bn_reduce_host(dy, x, mean, invstd):
+    # The channel reductions behind the distributed backward pass.
+    dims = [0] + list(range(2, x.dim()))
+    shape = [1, x.size(1)] + [1] * (x.dim() - 2)
+    sum_dy = dy.sum(dim=dims)
+    sum_dy_xmu = (dy * (x - mean.view(shape))).sum(dim=dims)
+    return sum_dy, sum_dy_xmu, sum_dy * invstd, sum_dy
+
+
+def _bn_elemt_backward_host(dy, x, mean, invstd, weight, sum_dy, sum_dy_xmu, count):
+    # The elementwise stage that turns the reductions into the input gradient.
+    shape = [1, x.size(1)] + [1] * (x.dim() - 2)
+    total = float(count.sum())
+    out = (dy - sum_dy.view(shape) / total
+           - (x - mean.view(shape)) * invstd.view(shape) * invstd.view(shape)
+           * sum_dy_xmu.view(shape) / total)
+    if weight is not None:
+        out = out * weight.view(shape)
+    return out * invstd.view(shape)
+
+
 def main():
     from tensorplay.nn import functional as F
 
@@ -702,6 +723,20 @@ def main():
     cpu_ms, _ = bench(tp._C.native_batch_norm_backward, cb_dy.cpu(), bn_x_cpu, bn_w_cpu,
                       None, None, bn_mean, bn_invstd, True, 1e-5, [True, True, True])
     report("native_batch_norm_backward(8,64,128,128)", npu_ms, cpu_ms)
+
+    bn_sum, bn_sum_xmu, _, _ = _bn_reduce_host(cb_dy_cpu, bn_x_cpu, bn_mean, bn_invstd)
+    bn_sum_npu, bn_sumx_npu = bn_sum.to("npu"), bn_sum_xmu.to("npu")
+    bn_count = tp.tensor([float(bn_x_cpu.numel() // bn_x_cpu.size(1))])
+    npu_ms, _ = bench(tp._C.batch_norm_backward_reduce, cb_dy, bn_x, bn_mean_npu, bn_invstd_npu,
+                      bn_w, True, True, True)
+    cpu_ms, _ = bench(_bn_reduce_host, cb_dy_cpu, bn_x_cpu, bn_mean, bn_invstd)
+    report("batch_norm_backward_reduce(8,64,128,128)", npu_ms, cpu_ms)
+
+    npu_ms, _ = bench(tp._C.batch_norm_backward_elemt, cb_dy, bn_x, bn_mean_npu, bn_invstd_npu,
+                      bn_w, bn_sum_npu, bn_sumx_npu, bn_count.to("npu"))
+    cpu_ms, _ = bench(_bn_elemt_backward_host, cb_dy_cpu, bn_x_cpu, bn_mean, bn_invstd,
+                      bn_w_cpu, bn_sum, bn_sum_xmu, bn_count)
+    report("batch_norm_backward_elemt(8,64,128,128)", npu_ms, cpu_ms)
 
     vm = tp.randn(2048, 2048, device="npu")
     vm_cpu = vm.cpu()
