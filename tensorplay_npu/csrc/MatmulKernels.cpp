@@ -796,6 +796,91 @@ Tensor matrix_power_kernel(const Tensor& self, int64_t n) {
     return result;
 }
 
+// -- contractions and products of two operands -------------------------------
+
+// The outer product of two vectors is the rank-one product the operator
+// library already runs; a mixed-type or non-vector pair stays with the host,
+// whose rules for those cases are its own.
+Tensor outer_kernel(const Tensor& self, const Tensor& vec2) {
+    const bool native = self.device().is_privateuse1() && vec2.device().is_privateuse1() &&
+                        self.dim() == 1 && vec2.dim() == 1 &&
+                        self.dtype() == vec2.dtype() && is_native_float(self.dtype()) &&
+                        !has_negative_stride(self) && !has_negative_stride(vec2);
+    if (native) {
+        Tensor out = ger_kernel(self, vec2);
+        if (out.device().is_privateuse1()) return out;
+    }
+    return cpu_fallback::Kernel<"outer", sig::outer>::call(self, vec2);
+}
+
+// The contraction of the trailing axis: vectors take the dot product, and
+// higher ranks flatten their leading axes into one product against the
+// transposed partner before the result shape is restored.
+Tensor inner_kernel(const Tensor& self, const Tensor& other) {
+    const bool native = self.device().is_privateuse1() && other.device().is_privateuse1() &&
+                        self.dtype() == other.dtype() && is_native_float(self.dtype()) &&
+                        !has_negative_stride(self) && !has_negative_stride(other) &&
+                        self.dim() >= 1 && other.dim() >= 1 && self.dim() <= kMaxAclDims &&
+                        other.dim() <= kMaxAclDims &&
+                        self.sizes()[self.dim() - 1] == other.sizes()[other.dim() - 1];
+    if (!native) {
+        return cpu_fallback::Kernel<"inner", sig::inner>::call(self, other);
+    }
+    const int64_t n = self.sizes()[self.dim() - 1];
+    if (self.dim() == 1 && other.dim() == 1) {
+        Tensor out = dot_kernel(self, other);
+        if (out.device().is_privateuse1()) return out;
+        return cpu_fallback::Kernel<"inner", sig::inner>::call(self, other);
+    }
+    std::vector<int64_t> out_shape(self.sizes().begin(), self.sizes().end() - 1);
+    out_shape.insert(out_shape.end(), other.sizes().begin(), other.sizes().end() - 1);
+    if (n == 0 || out_shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"inner", sig::inner>::call(self, other);
+    }
+    int64_t rows_self = 1;
+    for (int64_t i = 0; i + 1 < self.dim(); ++i) rows_self *= self.sizes()[i];
+    int64_t rows_other = 1;
+    for (int64_t i = 0; i + 1 < other.dim(); ++i) rows_other *= other.sizes()[i];
+    Tensor a = self.reshape({rows_self, n});
+    Tensor b = other.reshape({rows_other, n}).transpose(0, 1);
+    Tensor product = matmul_kernel(a, b);
+    if (!product.device().is_privateuse1()) {
+        return cpu_fallback::Kernel<"inner", sig::inner>::call(self, other);
+    }
+    return product.reshape(out_shape);
+}
+
+// The Kronecker product interleaves one factor into every position of the
+// other, which is a broadcast product over interleaved extents followed by a
+// view back to the combined shape.
+Tensor kron_kernel(const Tensor& self, const Tensor& other) {
+    const int64_t maxdim = std::max(self.dim(), other.dim());
+    const bool native = self.device().is_privateuse1() && other.device().is_privateuse1() &&
+                        self.dtype() == other.dtype() && is_native_float(self.dtype()) &&
+                        !has_negative_stride(self) && !has_negative_stride(other) &&
+                        2 * maxdim <= kMaxAclDims;
+    if (!native) {
+        return cpu_fallback::Kernel<"kron", sig::kron>::call(self, other);
+    }
+    const int64_t pad_self = maxdim - self.dim();
+    const int64_t pad_other = maxdim - other.dim();
+    std::vector<int64_t> a_shape(2 * maxdim);
+    std::vector<int64_t> b_shape(2 * maxdim);
+    std::vector<int64_t> result_shape(maxdim);
+    for (int64_t i = 0; i < maxdim; ++i) {
+        a_shape[2 * i] = i >= pad_self ? self.sizes()[i - pad_self] : 1;
+        a_shape[2 * i + 1] = 1;
+        b_shape[2 * i] = 1;
+        b_shape[2 * i + 1] = i >= pad_other ? other.sizes()[i - pad_other] : 1;
+        result_shape[i] = a_shape[2 * i] * b_shape[2 * i + 1];
+    }
+    Tensor product = self.reshape(a_shape).mul(other.reshape(b_shape));
+    if (!product.device().is_privateuse1()) {
+        return cpu_fallback::Kernel<"kron", sig::kron>::call(self, other);
+    }
+    return product.reshape(result_shape);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
@@ -820,6 +905,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("matrix_power", static_cast<sig::matrix_power*>(&matrix_power_kernel));
     m.impl("linalg_matrix_power",
            static_cast<sig::linalg_matrix_power*>(&matrix_power_kernel));
+    m.impl("outer", static_cast<sig::outer*>(&outer_kernel));
+    m.impl("inner", static_cast<sig::inner*>(&inner_kernel));
+    m.impl("kron", static_cast<sig::kron*>(&kron_kernel));
     m.impl("cross", static_cast<sig::cross*>(&cross_kernel));
     m.impl("linalg_qr", static_cast<sig::linalg_qr*>(&linalg_qr_kernel));
     m.impl("svd", static_cast<sig::svd*>(&svd_kernel));
