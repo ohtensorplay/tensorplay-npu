@@ -4780,3 +4780,46 @@ def test_float_power_inplace():
     got.float_power_(exponent.to("npu"))
     assert got.dtype == tp.float32
     close(got, whole, 1e-5, "float_power_ tensor")
+
+
+# -- P80: forward-mode directional-derivative rules ---------------------------
+
+FORWARD_UNARY = ["neg", "exp", "log", "sin", "cos", "sqrt", "tanh", "sigmoid", "relu"]
+
+
+@pytest.mark.parametrize("name", FORWARD_UNARY)
+def test_forward_unary(name):
+    # The logarithm and the square root carry a tangent only above zero.
+    primal = tp.rand(4, 5, seed=141).add(0.5) if name in ("log", "sqrt") else rand(4, 5, seed=141)
+    tangent = rand(4, 5, seed=142)
+    got = getattr(tp._C, f"forward_{name}")(primal.to("npu"), tangent.to("npu"))
+    want = getattr(tp._C, f"forward_{name}")(primal, tangent)
+    close(got[0], want[0], 1e-4, f"forward_{name} primal")
+    close(got[1], want[1], 1e-4, f"forward_{name} tangent")
+
+
+FORWARD_BINARY = ["add", "sub", "mul", "div", "pow"]
+
+
+@pytest.mark.parametrize("name", FORWARD_BINARY)
+def test_forward_binary(name):
+    a = tp.rand(4, 5, seed=143).add(0.5)
+    b = tp.rand(4, 5, seed=144).add(0.5)
+    da = rand(4, 5, seed=145)
+    db = rand(4, 5, seed=146)
+    got = getattr(tp._C, f"forward_{name}")(a.to("npu"), da.to("npu"), b.to("npu"),
+                                            db.to("npu"))
+    want = getattr(tp._C, f"forward_{name}")(a, da, b, db)
+    close(got[0], want[0], 1e-4, f"forward_{name} primal")
+    close(got[1], want[1], 1e-4, f"forward_{name} tangent")
+
+
+def test_forward_mm():
+    a = rand(6, 5, seed=147)
+    da = rand(6, 5, seed=148)
+    b = rand(5, 7, seed=149)
+    db = rand(5, 7, seed=150)
+    got = tp._C.forward_mm(a.to("npu"), da.to("npu"), b.to("npu"), db.to("npu"))
+    want = tp._C.forward_mm(a, da, b, db)
+    close(got[0], want[0], 1e-4, "forward_mm primal")
+    close(got[1], want[1], 1e-4, "forward_mm tangent")
