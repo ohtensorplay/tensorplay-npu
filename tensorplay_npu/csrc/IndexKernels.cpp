@@ -758,6 +758,102 @@ Tensor& gcd__kernel(Tensor& self, const Tensor& other) {
     return self;
 }
 
+
+// -- lcm --------------------------------------------------------------------
+
+// The least common multiple is defined so that the product agrees with the gcd:
+//   lcm(a, b) = |a / gcd(a, b) * b|
+// over the integers only.  A common factor of zero folds to one before the
+// division, which answers zero for a pair of zeros.
+Tensor lcm_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi gcd_api("aclnnGcd");
+    static const OpApi clamp_api("aclnnClampMin");
+    static const OpApi div_api("aclnnDiv");
+    static const OpApi mul_api("aclnnMul");
+    static const OpApi abs_api("aclnnAbs");
+    const bool native = on_device(self) && on_device(other) &&
+                        gcd_api.valid() && clamp_api.valid() && div_api.valid() &&
+                        mul_api.valid() && abs_api.valid() &&
+                        self.dtype() == other.dtype() &&
+                        (self.dtype() == DType::Int32 || self.dtype() == DType::Int16);
+    if (!native) {
+        return cpu_fallback::Kernel<"lcm", sig::lcm>::call(self, other);
+    }
+    // Broadcast to the result shape the front end expects.
+    std::vector<int64_t> shape = self.sizes().vec();
+    const auto& os = other.sizes();
+    if (os.size() > shape.size()) shape.insert(shape.begin(), os.size() - shape.size(), 1);
+    const size_t offset = shape.size() - os.size();
+    for (size_t i = 0; i < os.size(); ++i) {
+        const size_t j = offset + i;
+        if (shape[j] != os[i]) {
+            if (shape[j] == 1) {
+                shape[j] = os[i];
+            } else if (os[i] != 1) {
+                return cpu_fallback::Kernel<"lcm", sig::lcm>::call(self, other);
+            }
+        }
+    }
+    const int i = index_of(self.device());
+    const DType dtype = self.dtype();
+    const Tensor a = dense(self);
+    const Tensor b = dense(other);
+    Tensor g = empty_on(shape, dtype, i);
+    {
+        AclArgs args;
+        const AclTensorRef ar = args.tensor(a);
+        const AclTensorRef br = args.tensor(b);
+        const AclTensorRef gr = args.tensor(g);
+        gcd_api.run(i, ar, br, gr);
+    }
+    Tensor gs = empty_on(shape, dtype, i);
+    {
+        AclArgs args;
+        const AclTensorRef gr = args.tensor(g);
+        const AclScalarRef one = args.scalar(Scalar(1), dtype);
+        const AclTensorRef gsr = args.tensor(gs);
+        clamp_api.run(i, gr, one, gsr);
+    }
+    Tensor q = empty_on(shape, dtype, i);
+    {
+        AclArgs args;
+        const AclTensorRef ar = args.tensor(a);
+        const AclTensorRef gsr = args.tensor(gs);
+        const AclTensorRef qr = args.tensor(q);
+        div_api.run(i, ar, gsr, qr);
+    }
+    Tensor m = empty_on(shape, dtype, i);
+    {
+        AclArgs args;
+        const AclTensorRef qr = args.tensor(q);
+        const AclTensorRef br = args.tensor(b);
+        const AclTensorRef mr = args.tensor(m);
+        mul_api.run(i, qr, br, mr);
+    }
+    Tensor out = empty_on(shape, dtype, i);
+    {
+        AclArgs args;
+        const AclTensorRef mr = args.tensor(m);
+        const AclTensorRef outr = args.tensor(out);
+        abs_api.run(i, mr, outr);
+    }
+    return out;
+}
+
+Tensor& lcm__kernel(Tensor& self, const Tensor& other) {
+    const bool native = on_device(self) && on_device(other) &&
+                        self.dtype() == other.dtype() &&
+                        (self.dtype() == DType::Int32 || self.dtype() == DType::Int16) &&
+                        broadcast_shapes(self.sizes().vec(), other.sizes().vec()) ==
+                            self.sizes().vec();
+    if (!native) {
+        return cpu_fallback::Kernel<"lcm_", sig::lcm_>::call(self, other);
+    }
+    if (self.numel() == 0) return self;
+    strided_copy(self, lcm_kernel(self, other));
+    return self;
+}
+
 // -- argsort ----------------------------------------------------------------
 
 // The positions that would sort each row, without producing the sorted values
@@ -1331,6 +1427,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
            static_cast<sig::scatter_reduce___two*>(&scatter_reduce_two__kernel));
     m.impl("gcd", static_cast<sig::gcd*>(&gcd_kernel));
     m.impl("gcd_", static_cast<sig::gcd_*>(&gcd__kernel));
+    m.impl("lcm", static_cast<sig::lcm*>(&lcm_kernel));
+    m.impl("lcm_", static_cast<sig::lcm_*>(&lcm__kernel));
     m.impl("argsort", static_cast<sig::argsort*>(&argsort_kernel));
     m.impl("concat", static_cast<sig::concat*>(&concat_kernel));
     m.impl("concatenate", static_cast<sig::concatenate*>(&concatenate_kernel));
