@@ -57,3 +57,11 @@ def test_linalg_powsum_dims(shape, dims, ord, keepdim):
     got = tp._C.linalg__powsum(x.to("npu"), ord, dim=dims, keepdim=keepdim)
     want = tp._C.linalg__powsum(x, ord, dim=dims, keepdim=keepdim)
     close(got, want, 1e-5, "linalg__powsum")
+
+def test_linalg_slogdet():
+    a = rand(3, 4, 4, seed=3)
+    a = a.matmul(a.transpose(-2, -1)).add(tp.eye(4))
+    got_sign, got_log = tp._C.linalg_slogdet(a.to("npu"))
+    want_sign, want_log = tp._C.linalg_slogdet(a)
+    close(got_sign, want_sign, 1e-4, "linalg_slogdet sign")
+    close(got_log, want_log, 1e-4, "linalg_slogdet log")
