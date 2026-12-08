@@ -119,3 +119,23 @@ def test_affine_round_half_even(scale):
     want = tp.quantize_affine(x, [2, 3], tp.tensor(float(scale)), None,
                               tp.qint8, -128, 127)
     close(got.to(tp.int32), want.to(tp.int32), 0.5, "tie codes")
+
+@pytest.mark.parametrize("shape,block_size", CASES)
+@pytest.mark.parametrize("float8_dtype", [tp.float8_e4m3fn, tp.float8_e5m2])
+@pytest.mark.parametrize("bounds", [(None, None), (0.1, 2.0), (2.0, 0.1)])
+def test_choose_scale_float8(shape, block_size, float8_dtype, bounds):
+    tp.manual_seed(sum(shape) + sum(block_size))
+    x = (tp.randn(*shape) * 3).to(tp.float32)
+    lb, ub = bounds
+    got = tp.choose_scale_float8(
+        x.to("npu"), block_size, float8_dtype, lb, ub)
+    want = tp.choose_scale_float8(x, block_size, float8_dtype, lb, ub)
+    assert got.dtype == tp.float32
+    close(got, want, 1e-6, "choose_scale_float8")
+
+
+def test_choose_scale_float8_half_input():
+    x = (tp.randn(8, 12) * 2).to(tp.float16)
+    got = tp.choose_scale_float8(x.to("npu"), [2, 4], tp.float8_e4m3fn, 0.2, 1.5)
+    want = tp.choose_scale_float8(x, [2, 4], tp.float8_e4m3fn, 0.2, 1.5)
+    close(got, want, 1e-6, "choose_scale_float8 half")

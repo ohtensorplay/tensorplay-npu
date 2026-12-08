@@ -54,6 +54,12 @@ def main():
     cpu_ms, _ = bench(tp.dequantize_affine, q, block_size, scales, zero_points)
     report("dequantize_affine(1024,4096,128)", npu_ms, cpu_ms)
 
+    npu_ms, _ = bench(tp.choose_scale_float8, x_npu, block_size,
+                      tp.float8_e4m3fn, 0.1, 448.0)
+    cpu_ms, _ = bench(tp.choose_scale_float8, x, block_size,
+                      tp.float8_e4m3fn, 0.1, 448.0)
+    report("choose_scale_float8(1024,4096,128)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
