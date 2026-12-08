@@ -357,6 +357,22 @@ Tensor conv3d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
     return out;
 }
 
+// -- depthwise conv3d -------------------------------------------------------
+
+// One filter per input channel is a grouped convolution with as many groups
+// as channels; the volume operator already covers that split, so the depth
+// extent needs no separate kernel.
+Tensor conv_depthwise3d_kernel(const Tensor& self, const Tensor& weight,
+                               const std::vector<int64_t>& kernel_size,
+                               const std::optional<Tensor>& bias,
+                               const std::vector<int64_t>& stride,
+                               const std::vector<int64_t>& padding,
+                               const std::vector<int64_t>& dilation) {
+    (void)kernel_size;
+    const Tensor b = bias.has_value() && bias->defined() ? *bias : Tensor();
+    return conv3d_kernel(self, weight, b, stride, padding, dilation, self.size(-4));
+}
+
 // A one-dimensional convolution is the same operator on the axis a
 // two-dimensional one calls the width: the operands are already three
 // dimensional and their layout is the one the operator library names for that
@@ -2545,6 +2561,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUConvPoolKernels) {
     m.impl("deform_conv2d_backward",
            static_cast<sig::deform_conv2d_backward*>(&deform_conv2d_backward_kernel));
     m.impl("_conv_depthwise2d", static_cast<sig::_conv_depthwise2d*>(&conv_depthwise2d_kernel));
+    m.impl("conv_depthwise3d", static_cast<sig::conv_depthwise3d*>(&conv_depthwise3d_kernel));
     m.impl("convolution_backward",
            static_cast<sig::convolution_backward*>(&convolution_backward_kernel));
     m.impl("convolution_backward_overrideable",
