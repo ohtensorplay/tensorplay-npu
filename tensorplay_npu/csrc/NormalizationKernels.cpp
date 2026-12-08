@@ -969,6 +969,40 @@ std::tuple<Tensor, Tensor, Tensor> native_batch_norm_backward_kernel(
             output_mask[2] ? grad_bias : Tensor()};
 }
 
+// -- batch normalization, the stateless gradient ------------------------------
+
+// The gradient surface that does not receive the saved statistics: in training
+// the batch statistics are recomputed, in evaluation the running values are the
+// normalization state.  Both go through the same device entry point the
+// distributed surface uses.
+std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_kernel(
+    const Tensor& grad_output, const Tensor& input, const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& running_mean, const std::optional<Tensor>& running_var,
+    bool training, double eps) {
+    const bool has_weight = weight.has_value() && weight->defined();
+    const bool native =
+        batch_norm_operands(input, weight, std::nullopt, running_mean, running_var, training) &&
+        native_float_on_device(grad_output) && grad_output.dtype() == input.dtype() &&
+        grad_output.is_contiguous() && grad_output.sizes() == input.sizes();
+    if (!native) {
+        return cpu_fallback::Kernel<"batch_norm_backward", sig::batch_norm_backward>::call(
+            grad_output, input, weight, running_mean, running_var, training, eps);
+    }
+    const std::vector<bool> mask = {true, has_weight, has_weight};
+    if (!training) {
+        return native_batch_norm_backward_kernel(grad_output, input, weight, running_mean,
+                                                 running_var, std::nullopt, std::nullopt, false,
+                                                 eps, mask);
+    }
+    // The batch statistics come from the forward operator itself, so their
+    // convention is exactly the one the backward operator expects.
+    auto stats = batch_norm_launch(input, weight, std::nullopt, std::nullopt, std::nullopt, true,
+                                   /*momentum=*/0.0, eps);
+    return native_batch_norm_backward_kernel(grad_output, input, weight, std::nullopt,
+                                             std::nullopt, std::get<1>(stats),
+                                             std::get<2>(stats), true, eps, mask);
+}
+
 // -- batch normalization, distributed backward -------------------------------
 
 const OpApi& batch_norm_reduce_backward_api() {
@@ -1469,6 +1503,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUNormalizationKernels) {
     m.impl("native_group_norm_backward",
            static_cast<sig::native_group_norm_backward*>(&native_group_norm_backward_kernel));
     m.impl("batch_norm", static_cast<sig::batch_norm*>(&batch_norm_kernel));
+    m.impl("batch_norm_backward",
+           static_cast<sig::batch_norm_backward*>(&batch_norm_backward_kernel));
     m.impl("native_batch_norm", static_cast<sig::native_batch_norm*>(&batch_norm_native_kernel));
     m.impl("batch_norm_stats", static_cast<sig::batch_norm_stats*>(&batch_norm_stats_kernel));
     m.impl("batch_norm_elemt", static_cast<sig::batch_norm_elemt*>(&batch_norm_elemt_kernel));
