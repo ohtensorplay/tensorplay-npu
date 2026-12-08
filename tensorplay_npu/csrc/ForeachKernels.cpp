@@ -654,6 +654,24 @@ TensorList foreach_max(const TensorList& self) {
     return out;
 }
 
+// -- copies between the entries of two lists ----------------------------------
+
+// Each destination keeps its own shape and element type, so the copy casts
+// the source value into the destination descriptor rather than replacing it.
+void foreach_copy_(TensorList self, const TensorList& src, bool non_blocking) {
+    zip_inplace(std::move(self), src, [&](Tensor& dst, const Tensor& s) {
+        dst.copy_(s, non_blocking);
+    });
+}
+
+// The owning form reports the sources themselves; the destination list only
+// fixes how many results there are.
+TensorList foreach_copy(const TensorList& self, const TensorList& src, bool non_blocking) {
+    (void)non_blocking;
+    check_pair(self, src);
+    return map_list(src, [](const Tensor& s) { return s.clone(); });
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUForeachKernels) {
@@ -735,6 +753,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUForeachKernels) {
     m.impl("_foreach_neg", static_cast<sig::_foreach_neg*>(&foreach_neg));
     m.impl("_foreach_neg_", static_cast<sig::_foreach_neg_*>(&foreach_neg_));
     m.impl("_foreach_zero_", static_cast<sig::_foreach_zero_*>(&foreach_zero_));
+    m.impl("_foreach_copy", static_cast<sig::_foreach_copy*>(&foreach_copy));
+    m.impl("_foreach_copy_", static_cast<sig::_foreach_copy_*>(&foreach_copy_));
 #define TP_FOREACH_UNARY_IMPL(name)                                                 \
     m.impl("_foreach_" #name, static_cast<sig::_foreach_##name*>(&foreach_##name));   \
     m.impl("_foreach_" #name "_",                                                    \
