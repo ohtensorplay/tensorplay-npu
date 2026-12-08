@@ -779,6 +779,14 @@ Tensor diag_embed_kernel(const Tensor& self, int64_t offset, int64_t dim1, int64
     return out;
 }
 
+// A dense copy of the operand in fresh storage: same sizes, contiguous
+// strides, no aliasing with the source.
+Tensor copy_of(const Tensor& t) {
+    Tensor out = empty_on(t.sizes().vec(), t.dtype(), index_of(t.device()));
+    if (out.numel() != 0) strided_copy(out, dense(t));
+    return out;
+}
+
 // -- flip -------------------------------------------------------------------
 
 // Reversing an axis has no arithmetic; an empty axis set answers a copy of the
@@ -792,10 +800,7 @@ Tensor flip_kernel(const Tensor& self, const std::vector<int64_t>& dims) {
         return cpu_fallback::Kernel<"flip", sig::flip>::call(self, dims);
     }
     if (dims.empty()) {
-        const int index = index_of(self.device());
-        Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
-        if (out.numel() != 0) strided_copy(out, dense(self));
-        return out;
+        return copy_of(self);
     }
     std::vector<int64_t> axes;
     axes.reserve(dims.size());
@@ -819,6 +824,72 @@ Tensor flip_kernel(const Tensor& self, const std::vector<int64_t>& dims) {
     const AclTensorRef outr = args.tensor(out);
     api.run(index, xr, dimsr, outr);
     return out;
+}
+
+// -- diff -------------------------------------------------------------------
+
+// Forward differences along one axis: each round subtracts the axis shifted by
+// one from the axis itself, so the extent shrinks by one per round.  A sample
+// prepended or appended to the axis joins the operand before differencing, and
+// the request is clamped to the number of elements along that axis.
+Tensor diff_kernel(const Tensor& self, int64_t n, int64_t dim,
+                   const std::optional<Tensor>& prepend,
+                   const std::optional<Tensor>& append) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"diff", sig::diff>::call(self, n, dim, prepend, append);
+    };
+    auto extra_ok = [&self](const std::optional<Tensor>& extra) {
+        return !extra || (on_device(*extra) && extra->dtype() == self.dtype() &&
+                          extra->dim() == self.dim() && !has_negative_stride(*extra));
+    };
+    const bool native = on_device(self) && is_native_float(self.dtype()) && n >= 0 &&
+                        self.dim() >= 1 && self.dim() <= kMaxAclDims &&
+                        !has_negative_stride(self) && extra_ok(prepend) && extra_ok(append);
+    if (!native) return host();
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) return host();
+    if (n == 0) return copy_of(self);
+
+    Tensor operand = self;
+    if (prepend || append) {
+        std::vector<Tensor> pieces;
+        if (prepend) pieces.push_back(*prepend);
+        pieces.push_back(self);
+        if (append) pieces.push_back(*append);
+        operand = Tensor::cat(pieces, axis);
+        if (!on_device(operand)) return host();
+    }
+    const int64_t rounds = n < operand.size(axis) ? n : operand.size(axis);
+    Tensor result = operand;
+    for (int64_t i = 0; i < rounds; ++i) {
+        const int64_t len = result.size(axis) - 1;
+        result = result.slice(axis, 1, len + 1) - result.slice(axis, 0, len);
+        if (!on_device(result)) return host();
+    }
+    return result;
+}
+
+// -- rot90 ------------------------------------------------------------------
+
+// Quarter turns inside the plane spanned by two axes: an odd count reverses
+// one of the axes before the two are exchanged, so the result is a view whose
+// strides simply swap.  Four turns (and none) answer a dense copy.
+Tensor rot90_kernel(const Tensor& self, int64_t k, const std::vector<int64_t>& dims) {
+    const bool native = on_device(self) && is_native_float(self.dtype()) &&
+                        self.dim() >= 2 && self.dim() <= kMaxAclDims &&
+                        !has_negative_stride(self) && dims.size() == 2;
+    if (!native) return cpu_fallback::Kernel<"rot90", sig::rot90>::call(self, k, dims);
+    int64_t dim0 = dims[0] < 0 ? dims[0] + self.dim() : dims[0];
+    int64_t dim1 = dims[1] < 0 ? dims[1] + self.dim() : dims[1];
+    if (dim0 < 0 || dim1 < 0 || dim0 >= self.dim() || dim1 >= self.dim() || dim0 == dim1) {
+        return cpu_fallback::Kernel<"rot90", sig::rot90>::call(self, k, dims);
+    }
+    switch ((4 + (k % 4)) % 4) {
+        case 1: return flip_kernel(self, {dim1}).transpose(dim0, dim1);
+        case 2: return flip_kernel(self, {dim0, dim1});
+        case 3: return flip_kernel(self, {dim0}).transpose(dim0, dim1);
+        default: return copy_of(self);
+    }
 }
 
 // -- channel_shuffle --------------------------------------------------------
@@ -1104,6 +1175,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("trace_backward", static_cast<sig::trace_backward*>(&trace_backward_kernel));
     m.impl("diag_embed", static_cast<sig::diag_embed*>(&diag_embed_kernel));
     m.impl("flip", static_cast<sig::flip*>(&flip_kernel));
+    m.impl("diff", static_cast<sig::diff*>(&diff_kernel));
+    m.impl("rot90", static_cast<sig::rot90*>(&rot90_kernel));
     m.impl("channel_shuffle", static_cast<sig::channel_shuffle*>(&channel_shuffle_kernel));
     m.impl("pixel_shuffle", static_cast<sig::pixel_shuffle*>(&pixel_shuffle_kernel));
     m.impl("pixel_unshuffle", static_cast<sig::pixel_unshuffle*>(&pixel_unshuffle_kernel));
