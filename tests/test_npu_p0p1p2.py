@@ -4084,3 +4084,55 @@ def test_vander(dtype, tol):
             close(got, want, tol, f"vander n={n} increasing={increasing}")
     close(tp.linalg_vander(x.to("npu"), N=3), tp.linalg_vander(x, N=3), tol,
           "linalg_vander")
+
+
+# -- P69: scattering into a slice and block diagonals ------------------------
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_select_scatter(dtype, tol):
+    shape = (4, 5, 6)
+    x = rand(*shape, seed=39, dtype=dtype)
+    for dim, index in ((0, 1), (1, -1), (2, 0), (-1, 2)):
+        axis = dim if dim >= 0 else dim + len(shape)
+        src = rand(*[s for i, s in enumerate(shape) if i != axis], seed=40, dtype=dtype)
+        want = tp.select_scatter(x, src, dim, index)
+        got = tp.select_scatter(x.to("npu"), src.to("npu"), dim, index)
+        close(got, want, tol, f"select_scatter dim={dim} index={index}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_slice_scatter(dtype, tol):
+    x = rand(4, 6, seed=41, dtype=dtype)
+    for dim, start, end, step in ((0, 1, 3, 1), (1, None, None, 2), (1, -4, -1, 1),
+                                  (0, 2, 2, 1)):
+        length = x.size(dim)
+        begin = 0 if start is None else (start + length if start < 0 else start)
+        finish = length if end is None else (end + length if end < 0 else end)
+        begin = max(0, min(begin, length))
+        finish = max(0, min(finish, length))
+        finish = max(finish, begin)
+        shape = list(x.shape)
+        shape[dim] = len(range(begin, finish, step))
+        src = rand(*shape, seed=42, dtype=dtype)
+        want = tp.slice_scatter(x, src, dim, start, end, step)
+        got = tp.slice_scatter(x.to("npu"), src.to("npu"), dim, start, end, step)
+        close(got, want, tol, f"slice_scatter dim={dim} range=({start},{end},{step})")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_diagonal_scatter(dtype, tol):
+    x = rand(4, 5, seed=43, dtype=dtype)
+    for offset in (0, 1, -2):
+        src = rand(int(tp.diagonal(x, offset, 0, 1).numel()), seed=44, dtype=dtype)
+        want = tp.diagonal_scatter(x, src, offset, 0, 1)
+        got = tp.diagonal_scatter(x.to("npu"), src.to("npu"), offset, 0, 1)
+        close(got, want, tol, f"diagonal_scatter offset={offset}")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+def test_block_diag(dtype, tol):
+    blocks = [rand(2, 3, seed=45, dtype=dtype), rand(1, seed=46, dtype=dtype),
+              rand(3, 2, seed=47, dtype=dtype), rand(2, 2, seed=48, dtype=dtype)]
+    want = tp.block_diag(*blocks)
+    got = tp.block_diag(*[b.to("npu") for b in blocks])
+    close(got, want, tol, "block_diag")

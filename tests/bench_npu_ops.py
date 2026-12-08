@@ -958,6 +958,19 @@ def main():
     cpu_ms, _ = bench(tp.vander, vd_cpu, 64)
     report("vander(1024) N=64", npu_ms, cpu_ms)
 
+    ss = tp.randn(256, 256, device="npu")
+    ss_row = tp.randn(256, device="npu")
+    ss_cpu, ss_row_cpu = ss.cpu(), ss_row.cpu()
+    npu_ms, _ = bench(tp.select_scatter, ss, ss_row, 0, 0)
+    cpu_ms, _ = bench(tp.select_scatter, ss_cpu, ss_row_cpu, 0, 0)
+    report("select_scatter(256,256)", npu_ms, cpu_ms)
+
+    bd_blocks = [tp.randn(128, 128, device="npu") for _ in range(4)]
+    bd_cpu = [b.cpu() for b in bd_blocks]
+    npu_ms, _ = bench(tp.block_diag, *bd_blocks)
+    cpu_ms, _ = bench(tp.block_diag, *bd_cpu)
+    report("block_diag(4x128x128)", npu_ms, cpu_ms)
+
     print("\n" + "=" * 80)
     print("Benchmark complete.")
     print("=" * 80)
