@@ -1853,6 +1853,72 @@ Tensor xlog1py_kernel(const Tensor& self, const Tensor& other) {
     return cpu_fallback::Kernel<"xlog1py", sig::xlog1py>::call(self, other);
 }
 
+// ``x * log(y)``, with the product that keeps a zero multiplier at zero even
+// where the logarithm leaves the finite range.
+Tensor xlogy_tensor_kernel(const Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnXLogYTensor");
+    if (auto result = pair_op(self, other, api, std::nullopt)) return *result;
+    return cpu_fallback::Kernel<"xlogy", sig::xlogy>::call(self, other);
+}
+
+Tensor xlogy_scalar_self_kernel(const Scalar& self, const Tensor& other) {
+    static const OpApi api("aclnnXLogYScalarSelf");
+    if (!other.device().is_privateuse1() || !is_native_float(other.dtype()) ||
+        other.dim() > kMaxAclDims || !api.valid()) {
+        return cpu_fallback::Kernel<"xlogy.Scalar_Self", sig::xlogy__Scalar_Self>::call(self,
+                                                                                         other);
+    }
+    const int index = index_of(other.device());
+    const DType dtype = other.dtype();
+    const Tensor y = compute_operand(other, dtype);
+    Tensor out = empty_on(other.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef yr = args.tensor(y);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, args.scalar(self, dtype), yr, outr);
+    return out;
+}
+
+Tensor xlogy_scalar_other_kernel(const Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnXLogYScalarOther");
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        self.dim() > kMaxAclDims || !api.valid()) {
+        return cpu_fallback::Kernel<"xlogy.Scalar_Other", sig::xlogy__Scalar_Other>::call(
+            self, other);
+    }
+    const int index = index_of(self.device());
+    const DType dtype = self.dtype();
+    const Tensor x = compute_operand(self, dtype);
+    Tensor out = empty_on(self.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, args.scalar(other, dtype), outr);
+    return out;
+}
+
+Tensor& xlogy__tensor_kernel(Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnInplaceXLogYTensor");
+    if (auto result = pair_op(self, other, api, self)) return self;
+    return cpu_fallback::Kernel<"xlogy_.Tensor", sig::xlogy___Tensor>::call(self, other);
+}
+
+Tensor& xlogy__scalar_other_kernel(Tensor& self, const Scalar& other) {
+    static const OpApi api("aclnnInplaceXLogYScalarOther");
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        self.dim() > kMaxAclDims || !self.is_contiguous() || !api.valid()) {
+        return cpu_fallback::Kernel<"xlogy_.Scalar_Other", sig::xlogy___Scalar_Other>::call(
+            self, other);
+    }
+    if (self.numel() == 0) return self;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    api.run(index_of(self.device()), sr, args.scalar(other, self.dtype()));
+    return self;
+}
+
 // -- reversed subtraction and the division rounding modes ---------------------
 
 // ``rsub`` is the subtraction whose left operand is the second argument;
@@ -2133,6 +2199,16 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUBinaryKernels) {
     m.impl("atan2_", static_cast<sig::atan2_*>(&atan2__kernel));
     m.impl("arctan2_", static_cast<sig::arctan2_*>(&arctan2__kernel));
     m.impl("xlog1py", static_cast<sig::xlog1py*>(&xlog1py_kernel));
+    m.impl("xlogy", static_cast<sig::xlogy*>(&xlogy_tensor_kernel));
+    m.impl("xlogy.Tensor", static_cast<sig::xlogy__Tensor*>(&xlogy_tensor_kernel));
+    m.impl("xlogy.Scalar_Self",
+           static_cast<sig::xlogy__Scalar_Self*>(&xlogy_scalar_self_kernel));
+    m.impl("xlogy.Scalar_Other",
+           static_cast<sig::xlogy__Scalar_Other*>(&xlogy_scalar_other_kernel));
+    m.impl("xlogy_", static_cast<sig::xlogy_*>(&xlogy__tensor_kernel));
+    m.impl("xlogy_.Tensor", static_cast<sig::xlogy___Tensor*>(&xlogy__tensor_kernel));
+    m.impl("xlogy_.Scalar_Other",
+           static_cast<sig::xlogy___Scalar_Other*>(&xlogy__scalar_other_kernel));
     m.impl("hypot", static_cast<sig::hypot*>(&hypot_kernel));
     m.impl("hypot_", static_cast<sig::hypot_*>(&hypot__kernel));
     m.impl("lerp", static_cast<sig::lerp*>(&lerp_scalar_kernel));

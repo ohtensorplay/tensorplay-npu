@@ -619,6 +619,28 @@ Tensor unfold_backward_kernel(const Tensor& grad_output,
     return out;
 }
 
+// -- diagflat ---------------------------------------------------------------
+
+// Flattening the input first makes the result the diagonal of a square matrix
+// whose side grows with the distance of the diagonal from the corner.
+Tensor diagflat_kernel(const Tensor& self, int64_t offset) {
+    static const OpApi api("aclnnDiagFlat");
+    if (!on_device(self) || !is_native_float(self.dtype()) || self.dim() > kMaxAclDims ||
+        !api.valid()) {
+        return cpu_fallback::Kernel<"diagflat", sig::diagflat>::call(self, offset);
+    }
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const int64_t side = x.numel() + std::abs(offset);
+    Tensor out = empty_on({side, side}, x.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, offset, outr);
+    return out;
+}
+
 // -- diag / trace -----------------------------------------------------------
 
 Tensor diag_kernel(const Tensor& self, int64_t diagonal) {
@@ -1075,6 +1097,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
            static_cast<sig::circular_pad_nd_backward*>(&circular_pad_nd_backward_kernel));
     m.impl("im2col", static_cast<sig::im2col*>(&im2col_kernel));
     m.impl("diag", static_cast<sig::diag*>(&diag_kernel));
+    m.impl("diagflat", static_cast<sig::diagflat*>(&diagflat_kernel));
     m.impl("trace", static_cast<sig::trace*>(&trace_kernel));
     m.impl("diagonal_backward",
            static_cast<sig::diagonal_backward*>(&diagonal_backward_kernel));
