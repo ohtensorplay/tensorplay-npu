@@ -14,6 +14,7 @@
 #include <ctime>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "AscendRuntime.h"
@@ -298,12 +299,64 @@ inline void hash_arg(uint64_t& h, const char* v) {
     for (; v != nullptr && *v != '\0'; ++v) hash_mix(h, static_cast<unsigned char>(*v));
 }
 
-// The operator library's per-thread executor cache.
+// The executor cache keys on the serialized call signature: the same fields
+// the hash covers, written as raw bytes for the operator library's matcher.
+inline void append_arg(std::string& buf, const AclTensorRef& t) {
+    buf.append(reinterpret_cast<const char*>(&t.dtype), sizeof(t.dtype));
+    buf.append(reinterpret_cast<const char*>(&t.ndim), sizeof(t.ndim));
+    buf.append(reinterpret_cast<const char*>(t.sizes), sizeof(int64_t) * t.ndim);
+    buf.append(reinterpret_cast<const char*>(t.strides), sizeof(int64_t) * t.ndim);
+    buf.append(reinterpret_cast<const char*>(&t.storage_offset), sizeof(t.storage_offset));
+    buf.append(reinterpret_cast<const char*>(&t.storage_elems), sizeof(t.storage_elems));
+}
+inline void append_arg(std::string& buf, const AclScalarRef& s) {
+    buf.append(reinterpret_cast<const char*>(&s.bits), sizeof(s.bits));
+    buf.append(reinterpret_cast<const char*>(&s.dtype), sizeof(s.dtype));
+}
+inline void append_arg(std::string& buf, const AclIntArrayRef& a) {
+    buf.append(reinterpret_cast<const char*>(a.values), sizeof(int64_t) * a.size);
+}
+inline void append_arg(std::string& buf, const AclBoolArrayRef& a) {
+    buf.append(reinterpret_cast<const char*>(a.values), a.size);
+}
+inline void append_arg(std::string& buf, const AclMaybeTensorRef& t) {
+    const uint8_t defined = t.defined ? 1 : 0;
+    buf.append(reinterpret_cast<const char*>(&defined), 1);
+    if (t.defined) append_arg(buf, t.tensor);
+}
+inline void append_arg(std::string& buf, const AclMaybeScalarRef& s) {
+    const uint8_t defined = s.defined ? 1 : 0;
+    buf.append(reinterpret_cast<const char*>(&defined), 1);
+    if (s.defined) append_arg(buf, s.scalar);
+}
+inline void append_arg(std::string& buf, int64_t v) {
+    buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
+}
+inline void append_arg(std::string& buf, uint64_t v) {
+    buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
+}
+inline void append_arg(std::string& buf, bool v) {
+    const uint8_t raw = v ? 1 : 0;
+    buf.append(reinterpret_cast<const char*>(&raw), 1);
+}
+inline void append_arg(std::string& buf, double v) {
+    buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
+}
+inline void append_arg(std::string& buf, int8_t v) {
+    buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
+}
+template <typename... A>
+inline void append_args(std::string& buf, const A&... args) {
+    (append_arg(buf, args), ...);
+}
+
+// The operator library's per-thread executor cache.  The lookup key is the
+// serialized call signature: operator name, argument values, stream.
 struct ExecCacheApi {
     void (*init)() = nullptr;
     void (*uninit)() = nullptr;
-    void (*set_key)(uint64_t) = nullptr;
-    aclOpExecutor* (*get)(uint64_t, uint64_t*) = nullptr;
+    void (*set_key)(const uint8_t*, size_t) = nullptr;
+    aclOpExecutor* (*find)(const uint8_t*, size_t, uint64_t*) = nullptr;
     bool (*usable)(const char*) = nullptr;
     void (*add_tensor_addr)(void*) = nullptr;
 };
@@ -382,17 +435,25 @@ public:
         if (trace) detail::trace_now(&t_hash);
 
         const detail::ExecCacheApi& cache = detail::exec_cache_api();
-        const bool cacheable = cacheable_ && cache.get != nullptr && cache.init != nullptr &&
-                               cache.set_key != nullptr && cache.add_tensor_addr != nullptr;
+        const bool cacheable =
+            cacheable_ && cache.find != nullptr && cache.init != nullptr &&
+            cache.set_key != nullptr && cache.add_tensor_addr != nullptr;
         uint64_t workspace_size = 0;
         aclOpExecutor* executor = nullptr;
         bool cache_live = false;
+        std::string cache_buf;
         if (cacheable) {
             cache.init();
             cache_live = true;
+            cache_buf.append(name_);
+            detail::append_args(cache_buf, args...);
+            detail::append_arg(cache_buf, static_cast<uint64_t>(index));
+            detail::append_arg(cache_buf,
+                               static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stream)));
             detail::note_tensor_addrs(cache, args...);
-            cache.set_key(key);
-            executor = cache.get(key, &workspace_size);
+            cache.set_key(reinterpret_cast<const uint8_t*>(cache_buf.data()), cache_buf.size());
+            executor = cache.find(reinterpret_cast<const uint8_t*>(cache_buf.data()),
+                                  cache_buf.size(), &workspace_size);
         }
         if (trace) detail::trace_now(&t_cache);
         const bool cache_hit = executor != nullptr;
@@ -428,7 +489,9 @@ public:
             detail::trace_now(&t_phase1);
             if (!cache_hit && cacheable) {
                 uint64_t probe_ws = 0;
-                aclOpExecutor* probe = cache.get(key, &probe_ws);
+                aclOpExecutor* probe = cache.find(
+                    reinterpret_cast<const uint8_t*>(cache_buf.data()), cache_buf.size(),
+                    &probe_ws);
                 std::fprintf(stderr,
                              "[TPTRACE]   store-check %-18s key=%016llx stored=%d probe_ws=%llu\n",
                              name_, static_cast<unsigned long long>(key), probe != nullptr ? 1 : 0,
@@ -482,7 +545,7 @@ public:
         const bool session = cache.init != nullptr && cache.uninit != nullptr;
         if (session) {
             cache.init();
-            if (cache.set_key != nullptr) cache.set_key(0);
+            if (cache.set_key != nullptr) cache.set_key(nullptr, 0);
         }
         struct EndSession {
             const detail::ExecCacheApi* cache;

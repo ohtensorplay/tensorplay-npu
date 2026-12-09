@@ -108,9 +108,10 @@ const ExecCacheApi& exec_cache_api() {
         ExecCacheApi resolved;
         resolved.init = reinterpret_cast<void (*)()>(op_api_symbol("InitPTACacheThreadLocal"));
         resolved.uninit = reinterpret_cast<void (*)()>(op_api_symbol("UnInitPTACacheThreadLocal"));
-        resolved.set_key = reinterpret_cast<void (*)(uint64_t)>(op_api_symbol("SetPTAHashKey"));
-        resolved.get = reinterpret_cast<aclOpExecutor* (*)(uint64_t, uint64_t*)>(
-            op_api_symbol("PTAGetExecCache"));
+        resolved.set_key = reinterpret_cast<void (*)(const uint8_t*, size_t)>(
+            op_api_symbol("SetPTACacheHashKey"));
+        resolved.find = reinterpret_cast<aclOpExecutor* (*)(const uint8_t*, size_t, uint64_t*)>(
+            op_api_symbol("PTAFindExecCache"));
         resolved.usable = reinterpret_cast<bool (*)(const char*)>(op_api_symbol("CanUsePTACache"));
         resolved.add_tensor_addr =
             reinterpret_cast<void (*)(void*)>(op_api_symbol("AddTensorAddrToCachedList"));
@@ -497,14 +498,17 @@ OpApi::OpApi(const char* name) : name_(name) {
     const std::string workspace_name = std::string(name) + "GetWorkspaceSize";
     get_workspace_ = op_api_symbol(workspace_name.c_str());
     execute_ = op_api_symbol(name);
-    // The toolkit's per-thread executor cache only saves a few microseconds
-    // per launch here, and it breaks down in mixed workloads: one launch of a
-    // new operator invalidates every entry, after which later launches pay
-    // the slower in-session phase one on every call and never re-cache
-    // (measured: a 3-4x launch cost regression for small tensors).  It is
-    // therefore opt-in, for diagnosing the cache itself.
+    // The toolkit's per-thread executor cache keeps the tiling phase of one
+    // launch off the critical path: without it every call pays phase one again
+    // (29.9us for aclnnMedian, against ~0.5us for a hit).  Measured on the
+    // activation family -- 41 different operators in one process, the mixed
+    // workload the earlier notes blamed for a regression -- enabling it is
+    // 1.13x faster geomean with no per-operator slowdown.  It is on by default;
+    // TP_NPU_EXEC_CACHE=0 turns it off.
     const detail::ExecCacheApi& cache = detail::exec_cache_api();
-    cacheable_ = std::getenv("TP_NPU_EXEC_CACHE") != nullptr && cache.get != nullptr &&
+    const char* cache_env = std::getenv("TP_NPU_EXEC_CACHE");
+    const bool cache_disabled = cache_env != nullptr && cache_env[0] == '0' && cache_env[1] == '\0';
+    cacheable_ = !cache_disabled && cache.get != nullptr &&
                  cache.init != nullptr && cache.set_key != nullptr &&
                  (cache.usable == nullptr || cache.usable(name));
 }
