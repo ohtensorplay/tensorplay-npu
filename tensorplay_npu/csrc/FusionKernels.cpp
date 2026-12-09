@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -193,9 +194,150 @@ Tensor sdpa_safe_softmax(const Tensor& scores) {
     return Tensor::where(total.eq(Scalar(0.0)), Scalar(0.0), shifted.div(total));
 }
 
+// The fused forward computes the two products, the mask and the row-wise
+// softmax in one kernel.  Its mask is a flag that marks the excluded
+// positions, so a causal order is described by one shared compressed pattern
+// and an explicit flag travels complemented (the operator's reading is the
+// opposite of the reference one, where a set flag keeps the position).
+const OpApi& flash_attention_api() {
+    static const OpApi api("aclnnPromptFlashAttentionV3");
+    return api;
+}
+
+// The single-precision spelling of the same fused forward; it carries the
+// row-wise softmax statistics as companions rather than keeping them inside.
+const OpApi& flash_score_api() {
+    static const OpApi api("aclnnFlashAttentionScore");
+    return api;
+}
+
+// The compressed description of the causal pattern: one flag per position of
+// the upper triangle.  It is the same for every call, so it is built once per
+// device and kept for the process lifetime.
+Tensor& causal_flag_mask(int index) {
+    static std::mutex lock;
+    // Deliberately never freed: a device buffer released at process exit
+    // would run after the runtime has been torn down.
+    static std::vector<Tensor>* masks = new std::vector<Tensor>();
+    std::lock_guard<std::mutex> guard(lock);
+    if (static_cast<int>(masks->size()) <= index) masks->resize(index + 1);
+    Tensor& mask = (*masks)[index];
+    if (!mask.defined()) {
+        Tensor ones = empty_on({2048, 2048}, DType::Float32, index);
+        ones.fill_(Scalar(1.0));
+        // Ones below the diagonal come off, leaving the upper triangle.
+        mask = cast_on_device(ones.sub(ones.tril(0)), DType::Bool);
+    }
+    return mask;
+}
+
+// The flag mask in one of the layouts the fused kernel reads, complemented.
+std::optional<Tensor> flash_flag_mask(const Tensor& mask, int64_t batch, int64_t rows,
+                                      int64_t cols, int index) {
+    if (mask.dtype() != DType::Bool || has_negative_stride(mask) || !mask.is_contiguous()) {
+        return std::nullopt;
+    }
+    const std::vector<int64_t> sizes = mask.sizes().vec();
+    std::vector<int64_t> shape;
+    if (sizes.size() == 2 && sizes[0] == rows && sizes[1] == cols) {
+        shape = {1, 1, rows, cols};
+    } else if (sizes.size() == 3 && sizes[1] == rows && sizes[2] == cols &&
+               (sizes[0] == batch || sizes[0] == 1)) {
+        shape = {sizes[0], 1, rows, cols};
+    } else if (sizes.size() == 4 && sizes[2] == rows && sizes[3] == cols &&
+               sizes[1] == 1 && (sizes[0] == batch || sizes[0] == 1)) {
+        shape = sizes;
+    } else {
+        return std::nullopt;
+    }
+    const Tensor reshaped = mask.reshape(shape);
+    return reshaped.logical_not();
+}
+
+std::optional<Tensor> sdpa_flash(const Tensor& query, const Tensor& key, const Tensor& value,
+                                 const std::optional<Tensor>& attn_mask, double dropout_p,
+                                 bool is_causal, std::optional<double> scale, bool enable_gqa) {
+    const OpApi& api = flash_attention_api();
+    auto on = [](const Tensor& t) {
+        return t.device().is_privateuse1() && t.dim() == 4 && t.is_contiguous() &&
+               !has_negative_stride(t) && t.numel() > 0;
+    };
+    if (!on(query) || !on(key) || !on(value)) return std::nullopt;
+
+    const DType dtype = query.dtype();
+    const bool single = dtype == DType::Float32;
+    if (!single && dtype != DType::Float16 && dtype != DType::BFloat16) return std::nullopt;
+    if (key.dtype() != dtype || value.dtype() != dtype) return std::nullopt;
+    if (dropout_p != 0.0) return std::nullopt;
+    if (key.sizes().vec() != value.sizes().vec()) return std::nullopt;
+    const int64_t batch = query.sizes()[0];
+    const int64_t heads = query.sizes()[1];
+    const int64_t rows = query.sizes()[2];
+    const int64_t head_dim = query.sizes()[3];
+    const int64_t kv_heads = key.sizes()[1];
+    const int64_t cols = key.sizes()[2];
+    if (batch <= 0 || heads <= 0 || rows <= 0 || cols <= 0) return std::nullopt;
+    if (head_dim <= 0 || head_dim > 768) return std::nullopt;
+    if (key.sizes()[0] != batch || key.sizes()[3] != head_dim) return std::nullopt;
+    if (kv_heads <= 0 || heads % kv_heads != 0) return std::nullopt;
+    if (!enable_gqa && kv_heads != heads) return std::nullopt;
+    // An explicit mask together with a causal order is a refusal in the
+    // reference; that pair stays with the path that raises it.
+    const bool has_mask = attn_mask.has_value() && attn_mask->defined();
+    if (is_causal && has_mask) return std::nullopt;
+    const double weight =
+        scale.has_value() ? *scale : 1.0 / std::sqrt(static_cast<double>(head_dim));
+    const int index = index_of(query.device());
+    int64_t sparse_mode = 0;
+    int64_t pre_tokens = 2147483647;
+    int64_t next_tokens = 2147483647;
+    Tensor flag;
+    if (is_causal) {
+        sparse_mode = 2;
+        next_tokens = 0;
+        flag = causal_flag_mask(index);
+    } else if (has_mask) {
+        auto complemented = flash_flag_mask(*attn_mask, batch, rows, cols, index);
+        if (!complemented) return std::nullopt;
+        sparse_mode = 1;
+        flag = *complemented;
+    }
+    Tensor out = empty_on(query.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    static char layout[] = "BNSD";
+    // Without a grouping of the key heads the row-wise softmax is the only
+    // thing the two spellings differ in, and the one that keeps its
+    // statistics as companions is the one to use.
+    if (kv_heads == heads && flash_score_api().valid()) {
+        const OpApi& score = flash_score_api();
+        Tensor softmax_max = empty_on({batch, heads, rows, 8}, DType::Float32, index);
+        Tensor softmax_sum = empty_on({batch, heads, rows, 8}, DType::Float32, index);
+        score.run(index, args.tensor(query), args.tensor(key), args.tensor(value),
+                  AclTensorRef(), AclTensorRef(), AclTensorRef(),
+                  flag.defined() ? args.tensor(flag) : AclTensorRef(), AclTensorRef(),
+                  weight, 1.0, pre_tokens, next_tokens, heads, layout,
+                  static_cast<int64_t>(0), sparse_mode, args.tensor(softmax_max),
+                  args.tensor(softmax_sum), AclTensorRef(), args.tensor(out));
+        return out;
+    }
+    // The grouped form has its own entry, which only the reduced types read.
+    if (single || !api.valid()) return std::nullopt;
+    api.run(index, args.tensor(query), args.tensor(key), args.tensor(value), AclTensorRef(),
+            flag.defined() ? args.tensor(flag) : AclTensorRef(), AclTensorRef(),
+            AclTensorRef(), AclTensorRef(), AclTensorRef(), AclTensorRef(), AclTensorRef(),
+            AclTensorRef(), heads, weight, pre_tokens, next_tokens, layout, kv_heads,
+            sparse_mode, static_cast<int64_t>(0), args.tensor(out));
+    return out;
+}
+
 Tensor sdpa_kernel(const Tensor& query, const Tensor& key, const Tensor& value,
                    const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
                    std::optional<double> scale, bool enable_gqa) {
+    if (auto fused = sdpa_flash(query, key, value, attn_mask, dropout_p, is_causal, scale,
+                                enable_gqa)) {
+        return *fused;
+    }
     if (!sdpa_native(query, key, value, attn_mask, dropout_p, is_causal, enable_gqa)) {
         return cpu_fallback::Kernel<"scaled_dot_product_attention",
                                     sig::scaled_dot_product_attention>::call(
