@@ -112,12 +112,11 @@ Tensor where_scalar_other_kernel(const Tensor& condition, const Tensor& self,
     return where_self_kernel(condition, self, scalar_on_device(other, self.dtype(), index));
 }
 
-// The two constants share one element type: a floating-point side widens to
-// float64 when either is float64, and otherwise the pair counts in int64.
+// The two constants share one element type: a floating-point side selects the
+// default single-precision type, and a pair of integer constants counts in
+// int64.  A bare constant carries no width of its own, so widening it to
+// double would only force the computation off the device.
 DType where_scalar_common_dtype(const Scalar& self, const Scalar& other) {
-    if (self.dtype() == DType::Float64 || other.dtype() == DType::Float64) {
-        return DType::Float64;
-    }
     if (self.isFloatingPoint() || other.isFloatingPoint()) {
         return DType::Float32;
     }
