@@ -725,12 +725,14 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_launch(const Tensor& input,
     Tensor save_mean = empty_on({channels}, stats, index);
     Tensor save_invstd = empty_on({channels}, stats, index);
     AclArgs args;
-    const AclTensorRef xr = args.tensor(input);
+    // The fused normalization kernel serves the channel-first layout; the
+    // statistics are plain rank-1 vectors and keep the default layout.
+    const AclTensorRef xr = args.tensor_format(input, ACL_FORMAT_NCHW);
     const AclMaybeTensorRef wr = args.maybe_tensor(weight);
     const AclMaybeTensorRef br = args.maybe_tensor(bias);
     const AclMaybeTensorRef mr = args.maybe_tensor(running_mean);
     const AclMaybeTensorRef vr = args.maybe_tensor(running_var);
-    const AclTensorRef orr = args.tensor(out);
+    const AclTensorRef orr = args.tensor_format(out, ACL_FORMAT_NCHW);
     const AclTensorRef smr = args.tensor(save_mean);
     const AclTensorRef sir = args.tensor(save_invstd);
     batch_norm_api().run(index, xr, wr, br, mr, vr, training, momentum, eps, orr, smr, sir);
