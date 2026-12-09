@@ -47,9 +47,10 @@ CHANNEL_ARGS = {"weight", "bias", "scale", "zero_point", "mean", "rstd", "invstd
                 "running_mean", "running_var", "save_mean", "save_invstd",
                 "gamma", "beta", "channel_max", "channel_min"}
 
-STR_DEFAULTS = {"equation": "ij,jk,kl->il", "mode": "constant",
+STR_DEFAULTS = {"equation": "ij,jk,kl->il",
                 "padding_mode": "zeros", "approximate": "none", "reduction": "sum",
-                "diagonal": 0, "kind": "linear", "rounding_mode": "trunc"}
+                "diagonal": 0, "kind": "linear", "rounding_mode": "trunc",
+                "norm": "backward"}
 INT_DEFAULTS = {"dim": 1, "dims": [1], "dim0": 0, "dim1": 1, "dim2": 2, "dim3": 3, "k": 3,
                 "split_size": 2, "num_splits": 2, "sections": [3, 3],
                 "repeats": [2, 1], "start": 0, "end": 10, "step": 1, "groups": 1,
@@ -60,7 +61,7 @@ FLOAT_DEFAULTS = {"p": 0.5, "eps": 1e-5, "alpha": 1.0, "beta": 1.0, "value": 1.0
                   "growth_factor": 2.0, "backoff_factor": 0.5,
                   "negative_slope": 0.01, "lambd": 1.0, "divisor": 1.0,
                   "other": 2.0, "self": 1.0, "exponent": 2.0, "fill_value": 0.0,
-                  "momentum": 0.1, "threshold": 0.5, "min": -1.0, "max": 1.0,
+                  "momentum": 0.1, "threshold": 0.5, "min": -1.0, "max": 1.0, "p": 1.0,
                   "min_val": -1.0, "max_val": 1.0, "posinf": 1.0, "neginf": -1.0,
                   "start": 0.0, "end": 1.0, "step": 0.1, "bound": 1.0}
 ARRAY_RULES = {"stride": 1, "dilation": 1, "output_padding": 0, "padding": 0,
@@ -85,6 +86,12 @@ def registrations(root):
     return table
 
 
+# A registration names its overload in this project's spelling, so the lookup
+# tries the equivalent aten spellings before giving up.
+PREFERRED_OVERLOADS = ("default", "int", "input", "Scalar", "Tensor",
+                       "memory_format", "x", "dx", "dy", "start")
+
+
 def resolve(name):
     base, _, overload = name.partition(".")
     op = getattr(torch.ops.aten, base, None)
@@ -92,12 +99,14 @@ def resolve(name):
         return None
     candidates = list(op.overloads())
     if overload:
-        if overload not in candidates:
-            return None
-        return getattr(op, overload)
-    if "default" in candidates:
-        return getattr(op, "default")
-    plain = [name for name in candidates if not name.endswith("out")]
+        for spelling in (overload, f"int_{overload}", f"{overload}_int"):
+            if spelling in candidates:
+                return getattr(op, spelling)
+        return None
+    for spelling in PREFERRED_OVERLOADS:
+        if spelling in candidates:
+            return getattr(op, spelling)
+    plain = [candidate for candidate in candidates if not candidate.endswith("out")]
     if len(plain) != 1:
         return None
     return getattr(op, plain[0])
@@ -128,6 +137,14 @@ def shape_plan(base):
     elif base.startswith(("max_pool", "avg_pool", "adaptive_", "upsample",
                           "grid_sampler", "fractional_max_pool")):
         plan.update(input=data, self=data, grid=(1, 8, 8, 2))
+        if base.startswith("upsample"):
+            plan["input"] = data
+            plan["self"] = data
+    elif base in ("addmm", "addmm_", "baddbmm", "baddbmm_"):
+        plan.update(self=(6, 4), input=(6, 4), mat1=(6, 5), mat2=(5, 4),
+                    batch1=(2, 4, 5), batch2=(2, 5, 3))
+    elif base.startswith(("glu",)) and base.endswith("backward"):
+        plan.update(grad_output=(6, 4), self=(6, 8), input=(6, 8))
     elif base.startswith(("matmul", "mm", "bmm", "addmm", "baddbmm", "mv", "dot",
                           "inner", "outer", "linear", "addmv", "addr", "tensordot",
                           "einsum", "chain_matmul")):
@@ -155,12 +172,27 @@ def shape_plan(base):
                     scalars=[1.0], scalars1=[1.0], scalars2=[1.0], scalars3=[1.0])
     elif base.startswith("_transform"):
         plan.update(self=(2, 3, 4), input=(2, 3, 4), qkv=(2, 3, 4), weight=(3,), bias=(3,))
+    elif base in ("item", "_local_scalar_dense", "_choose_qparams_per_tensor",
+                  "_choose_qparams_optimized"):
+        plan.update(self=(1,), input=(1,), ratio=(1,))
     elif base.startswith("topk"):
         plan.update(self=(6, 8), input=(6, 8), other=(6, 3))
+    elif base in ("_cummax_helper", "_cummin_helper"):
+        # The running extreme and its position are written side by side into
+        # buffers the caller sized like the input.
+        plan.update(self=(6, 8), values=(6, 8), indices=(6, 8))
     return plan
 
 
 def int_list_for(argname, base):
+    if argname == "output_size" and base.startswith("upsample"):
+        return [16] * rank_count(base)
+    if argname == "output_size" and "adaptive" in base:
+        return [3] * rank_count(base)
+    if argname == "output_size" and "upsample" in base:
+        return [16] * rank_count(base)
+    if argname == "input_size" and "upsample" in base:
+        return [1, 3] + [8] * rank_count(base)
     fill = ARRAY_RULES.get(argname)
     if fill is None:
         return None
@@ -180,6 +212,9 @@ def build_plan(op, name):
         atype = str(arg.type)
         kwonly = bool(getattr(arg, "kwarg_only", False))
         bare = re.sub(r"\([^)]*\)", "", atype).replace("?", "")
+        if arg.name in ("dtype", "layout", "device", "pin_memory", "memory_format"):
+            args.append((arg.name, "none", None, kwonly))
+            continue
         while True:
             wrapped = re.match(r"Optional\[(.*)\]$", bare)
             if not wrapped:
@@ -200,7 +235,13 @@ def build_plan(op, name):
                 continue
             if arg.name in tensor_plan:
                 shape = tensor_plan[arg.name]
-                if name.startswith("_amp") and arg.name == "growth_tracker":
+                if base.startswith("logical_"):
+                    # The predicate operators read flags, so their operands are
+                    # built as flags.
+                    args.append((arg.name, "tensor", ("bool", shape, "half"), kwonly))
+                elif base.startswith(("bitwise_", "lshift", "rshift", "__lshift__", "__rshift__")):
+                    args.append((arg.name, "tensor", ("int64", shape, "index"), kwonly))
+                elif name.startswith("_amp") and arg.name == "growth_tracker":
                     args.append((arg.name, "tensor", ("int32", shape, "index"), kwonly))
                 elif arg.name in INDEX_ARGS:
                     args.append((arg.name, "tensor", ("int64", shape, "index"), kwonly))
@@ -208,6 +249,10 @@ def build_plan(op, name):
                     args.append((arg.name, "tensor", ("bool", shape, "half"), kwonly))
                 else:
                     args.append((arg.name, "tensor", ("float32", shape, "randn"), kwonly))
+            elif base.startswith("logical_"):
+                args.append((arg.name, "tensor", ("bool", (6, 8), "half"), kwonly))
+            elif base.startswith(("bitwise_", "lshift", "rshift", "__lshift__", "__rshift__")):
+                args.append((arg.name, "tensor", ("int64", (6, 8), "index"), kwonly))
             elif arg.name in INDEX_ARGS:
                 args.append((arg.name, "tensor", ("int64", (4, 4), "index"), kwonly))
             elif arg.name in BOOL_ARGS:
@@ -223,6 +268,9 @@ def build_plan(op, name):
                 value = 2 if arg.name.endswith(("dim", "axis", "k")) else 1
             args.append((arg.name, "int", value, kwonly))
             continue
+        if ("?" in atype or "Optional[" in atype) and bare in ("float", "Scalar", "number"):
+            args.append((arg.name, "none", None, kwonly))
+            continue
         if bare in ("float", "Scalar", "number"):
             if base.startswith(("bitwise_", "lshift", "rshift", "logical_")):
                 args.append((arg.name, "int", 2 if arg.name == "other" else 1, kwonly))
@@ -231,10 +279,23 @@ def build_plan(op, name):
                              FLOAT_DEFAULTS.get(arg.name, 1.0), kwonly))
             continue
         if bare == "bool":
-            args.append((arg.name, "bool", False, kwonly))
+            # An unsorted distinct-value result has no defined order, so two
+            # correct answers can differ elementwise; asking for sorted keeps
+            # the elementwise comparison meaningful.
+            args.append((arg.name, "bool", arg.name == "sorted", kwonly))
             continue
         if bare == "str":
-            args.append((arg.name, "str", STR_DEFAULTS.get(arg.name, "sum"), kwonly))
+            value = STR_DEFAULTS.get(arg.name, "sum")
+            if arg.name == "mode":
+                # Each family names its modes differently: decompositions take
+                # reduced/complete/none, the samplers take nearest/linear/...
+                if "qr" in base or "svd" in base or "eig" in base or "cholesky" in base:
+                    value = "reduced" if "eig" not in base else "none"
+                elif "fold" in base or "unfold" in base or "pad" in base or "interpolate" in base:
+                    value = "constant"
+                else:
+                    value = "nearest"
+            args.append((arg.name, "str", value, kwonly))
             continue
         if arg.name == "target" and base.endswith("_loss"):
             args.append((arg.name, "tensor", ("int64", (4,), "index"), kwonly))
@@ -251,7 +312,8 @@ def build_plan(op, name):
             elif inner == "bool":
                 args.append((arg.name, "bool_list", [True, True, True], kwonly))
             elif inner in ("float", "double", "Scalar", "number"):
-                args.append((arg.name, "float_list", [0.5, 1.5, 2.5], kwonly))
+                count = 3 if base.startswith("_foreach_") else 2
+                args.append((arg.name, "float_list", [0.5, 1.5, 2.5][:count], kwonly))
             else:
                 args.append((arg.name, "int_list", [0, 1], kwonly))
             continue
@@ -272,6 +334,8 @@ def build_plan(op, name):
                 args.append((arg.name, "int_list", [2] * count, kwonly))
             elif arg.name in ("padding", "pad"):
                 args.append((arg.name, "int_list", [0] * count, kwonly))
+            elif arg.name in ("dim", "dims"):
+                args.append((arg.name, "int_list", list(range(count)), kwonly))
             else:
                 args.append((arg.name, "int_list", [1] * count, kwonly))
             continue
@@ -316,7 +380,12 @@ def _fill(spec):
         arr = np.zeros(shape, dtype=np.bool_)
         arr.reshape(-1)[::2] = True
         return arr
-    dtype = "float32" if dtype == "bool" else dtype
+    if dtype == "bool":
+        # A boolean operand is built as one: the operators that read flags
+        # take the flag type, not a numeric stand-in.
+        arr = np.zeros(shape, dtype=np.bool_)
+        arr.reshape(-1)[::2] = True
+        return arr
     return np.random.default_rng(0).standard_normal(shape).astype(dtype)
 
 
@@ -358,7 +427,12 @@ def sync(device):
         return
     if _RUNTIME is not None:
         _RUNTIME.synchronize()
-    torch.npu.synchronize()
+    # The side under test may run without the reference library loaded; its
+    # auto-loading is disabled so the two backends do not collide on the
+    # device name, which leaves ``torch.npu`` absent.
+    npu = getattr(torch, "npu", None)
+    if npu is not None:
+        npu.synchronize()
 
 
 def time_calls(fn, args, kwargs, device, warmup, iters, samples):
@@ -387,6 +461,11 @@ def parity(torch_out, tp_out):
         return False, f"{len(t_list)} outputs vs {len(p_list)}"
     for t, p in zip(t_list, p_list):
         if isinstance(t, torch.Tensor):
+            if t.layout != torch.strided:
+                # A sparse result has no plain buffer; compare its dense form.
+                t = t.to_dense()
+                if hasattr(p, "to_dense"):
+                    p = p.to_dense()
             t_np = t.detach().cpu().numpy()
             p_np = np.asarray(p.cpu().numpy() if hasattr(p, "cpu") else p)
             if t_np.shape != p_np.shape:
@@ -456,14 +535,21 @@ def evaluate(family, name, device, options):
         record.update(status="bad inputs",
                       reason=f"schema walk: {type(exc).__name__}: {exc}"[:200])
         return record
+    # The argument list is proven on the host.  A device implementation of this
+    # side launches faster until the other backend's kernels have run in the
+    # same process, so the TP-only pass never touches them and the host result
+    # doubles as the numerics reference.
+    validation_device = "cpu" if options.side == "tp" else device
     reason = ""
     for index, plan in enumerate(plan_variants(base_plan, name)):
         try:
-            torch_args, torch_kwargs = materialise(plan, device, "torch")
+            torch_args, torch_kwargs = materialise(plan, validation_device, "torch")
             torch_out = op(*torch_args, **torch_kwargs)
-            sync(device)
+            if validation_device != "cpu":
+                sync(device)
         except Exception as exc:
-            reason = f"{type(exc).__name__}: {exc}"[:200]
+            if not reason:
+                reason = f"{type(exc).__name__}: {exc}"[:200]
             continue
         record["variant"] = index
         break
@@ -473,8 +559,44 @@ def evaluate(family, name, device, options):
     if options.reference_only:
         record.update(status="reference ok", reason="")
         return record
+    if options.side == "torch":
+        try:
+            t_args, t_kwargs = materialise(plan, device, "torch")
+            ref_ms = time_calls(op, t_args, t_kwargs, device, options.warmup,
+                                options.iters, options.samples)
+        except Exception as exc:
+            record.update(status="bad inputs", reason=f"timing: {exc}"[:200])
+            return record
+        record.update(status="torch measured", torch_ms=ref_ms)
+        return record
     base = name.partition(".")[0]
     tp_fn = getattr(tp, base, None) or getattr(tp._C, base, None)
+    if options.side == "tp":
+        if tp_fn is None:
+            record.update(status="no reference", reason="no binding on this side")
+            return record
+        try:
+            p_args, p_kwargs = materialise(plan, device, "tp")
+            tp_out = tp_fn(*p_args, **p_kwargs)
+            sync(device)
+        except Exception as exc:
+            record.update(status="tp failed", reason=f"{type(exc).__name__}: {exc}"[:200])
+            return record
+        stays = getattr(tp_out, "device", None)
+        if device == "npu" and stays is not None and not stays.is_privateuse1():
+            record.update(status="host fallback",
+                          reason="result left the device; the call ran on the host")
+            return record
+        ok, detail = parity(torch_out, tp_out)
+        try:
+            tp_ms = time_calls(tp_fn, p_args, p_kwargs, device, options.warmup,
+                               options.iters, options.samples)
+        except Exception as exc:
+            record.update(status="tp failed", reason=f"timing: {exc}"[:200])
+            return record
+        record.update(status="tp measured", tp_ms=tp_ms,
+                      parity="pass" if ok else f"fail: {detail}")
+        return record
     if tp_fn is None:
         record.update(status="no reference", reason="no binding on this side")
         return record
@@ -484,6 +606,11 @@ def evaluate(family, name, device, options):
         sync(device)
     except Exception as exc:
         record.update(status="tp failed", reason=f"{type(exc).__name__}: {exc}"[:200])
+        return record
+    stays = getattr(tp_out, "device", None)
+    if device == "npu" and stays is not None and not stays.is_privateuse1():
+        record.update(status="host fallback",
+                      reason="result left the device; the call ran on the host")
         return record
     ok, detail = parity(torch_out, tp_out)
     if options.validate_only:
@@ -547,41 +674,71 @@ def main() -> int:
     parser.add_argument("--root", default=os.environ.get("TP_NPU_ROOT", "."))
     parser.add_argument("--device", default="npu")
     parser.add_argument("--out", default="/tmp/opencode/perf_full")
-    parser.add_argument("--iters", type=int, default=20)
-    parser.add_argument("--warmup", type=int, default=5)
-    parser.add_argument("--samples", type=int, default=3)
+    parser.add_argument("--iters", type=int, default=60)
+    parser.add_argument("--warmup", type=int, default=10)
+    parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--only", default="", help="comma separated operator names")
     parser.add_argument("--family", default="")
     parser.add_argument("--reference-only", action="store_true")
     parser.add_argument("--validate-only", action="store_true")
     parser.add_argument("--no-fork", action="store_true")
-    parser.add_argument("--resume-after", default="")
+    parser.add_argument("--side", default="both", choices=("both", "tp", "torch"))
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--trace-file", default="")
     options = parser.parse_args()
 
     if options.device == "npu":
-        import tensorplay_npu
-
-        tensorplay_npu.load()
         global _RUNTIME
-        _RUNTIME = tensorplay_npu.runtime
+        if options.side == "torch":
+            # Only the reference library loads: a process that has run this
+            # side's kernels launches the other side three times slower.
+            import torch_npu  # noqa: F401
+        else:
+            import tensorplay_npu
+
+            tensorplay_npu.load()
+            _RUNTIME = tensorplay_npu.runtime
 
     table = registrations(options.root)
     if options.family:
         table = [row for row in table if row[0] == options.family]
-    if options.resume_after:
-        names = [name for _, name in table]
-        table = table[names.index(options.resume_after) + 1:]
+
+    if options.only:
+        wanted = {name.strip() for name in options.only.split(",") if name.strip()}
+        table = [row for row in table if row[1] in wanted]
     if options.limit:
         table = table[: options.limit]
 
+    journal_path = options.out + ".jsonl"
+    done = set()
+    if options.resume and os.path.exists(journal_path):
+        for line in open(journal_path):
+            line = line.strip()
+            if line:
+                done.add(json.loads(line)["name"])
+    journal = open(journal_path, "a")
+
     rows = []
     for family, name in table:
+        if name in done:
+            continue
+        if options.trace_file:
+            with open(options.trace_file, "w") as trace:
+                trace.write(name)
         if os.environ.get("TP_BENCH_TRACE"):
             print("op", name, flush=True)
         if options.no_fork:
-            rows.append(evaluate(family, name, options.device, options))
+            row = evaluate(family, name, options.device, options)
         else:
-            rows.append(evaluate_isolated(family, name, options.device, options))
+            row = evaluate_isolated(family, name, options.device, options)
+        rows.append(row)
+        journal.write(json.dumps(row) + "\n")
+        journal.flush()
+
+    if options.resume and os.path.exists(journal_path):
+        rows = [json.loads(line) for line in open(journal_path) if line.strip()]
+    journal.close()
 
     buckets = {}
     for row in rows:
