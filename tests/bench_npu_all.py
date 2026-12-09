@@ -132,14 +132,25 @@ def rank_plan(base):
 def shape_plan(base):
     plan = {}
     data, kernel, channel, window, _ = rank_plan(base)
+    # The spatial operators keep their rank in the name, and a leading
+    # underscore does not change it: ``_adaptive_avg_pool3d`` is the same 5-D
+    # recipe as ``adaptive_avg_pool3d``.
+    bare = base[1:] if base.startswith("_") else base
     if base.startswith(("conv", "_conv")):
         plan.update(input=data, weight=kernel, bias=channel)
-    elif base.startswith(("max_pool", "avg_pool", "adaptive_", "upsample",
+    elif bare.startswith(("max_pool", "avg_pool", "adaptive_", "upsample",
                           "grid_sampler", "fractional_max_pool")):
         plan.update(input=data, self=data, grid=(1, 8, 8, 2))
-        if base.startswith("upsample"):
+        if bare.startswith("upsample"):
             plan["input"] = data
             plan["self"] = data
+        if bare.endswith("backward"):
+            # The backward form takes the gradient of the resized result, whose
+            # extents the matching forward produces; leaving it at the generic
+            # shape would make the pair describe a pool that maps 8 to 8.
+            extents = int_list_for("output_size", base)
+            if extents is not None:
+                plan["grad_output"] = (data[0], data[1], *extents)
     elif base in ("addmm", "addmm_", "baddbmm", "baddbmm_"):
         plan.update(self=(6, 4), input=(6, 4), mat1=(6, 5), mat2=(5, 4),
                     batch1=(2, 4, 5), batch2=(2, 5, 3))
@@ -162,8 +173,13 @@ def shape_plan(base):
         plan.update(weight=(10, 4), indices=(3, 4))
     elif base.startswith(("softmax", "log_softmax", "gumbel")):
         plan.update(self=(6, 8), input=(6, 8))
-    elif base.startswith(("prelu", "_prelu")):
-        plan.update(self=(2, 4, 5, 5), input=(2, 4, 5, 5), weight=(4,),
+    elif bare.startswith(("prelu", "_prelu")):
+        # ``prelu`` takes the slope as a one-dimensional channel vector; the
+        # uncoupled form takes any broadcastable slope, so it is given the
+        # per-channel layout of a convolution, which every backend reads the
+        # same way.
+        slope = (1, 4, 1, 1) if "_prelu" in base else (4,)
+        plan.update(self=(2, 4, 5, 5), input=(2, 4, 5, 5), weight=slope,
                     grad_output=(2, 4, 5, 5))
     elif base.startswith("_amp"):
         plan.update(self=(1,), scale=(1,), found_inf=(1,), growth_tracker=(1,))
@@ -202,8 +218,12 @@ def int_list_for(argname, base):
     return [fill] * count
 
 
-def build_plan(op, name):
-    """One argument list: (argument name, kind, value, keyword-only)."""
+def build_plan(op, name, trim=True):
+    """One argument list: (argument name, kind, value, keyword-only).
+
+    ``trim`` drops arguments left at their default; the realistic profile keeps
+    them so a mode the walk would drop can still be set afterwards.
+    """
     schema = op._schema
     base = name.partition(".")[0]
     tensor_plan = shape_plan(base)
@@ -359,7 +379,44 @@ def build_plan(op, name):
                 args.append((arg.name, "default", arg.default_value, kwonly))
             continue
         args.append((arg.name, "none", None, kwonly))
-    return args
+    # Leaving a keyword at its own default and leaving it out mean the same
+    # thing, and the binding only takes the arguments it declares, so a value
+    # that already equals the default is dropped.
+    if not trim:
+        return args
+    declared = {arg.name: arg.default_value for arg in schema.arguments}
+    kept = []
+    for entry in args:
+        name, _, value, kwonly = entry
+        if kwonly and name in declared:
+            default = declared[name]
+            same = value is None and default is None
+            if not same and default is not None and not isinstance(default, (list, tuple)):
+                try:
+                    same = bool(value == default)
+                except Exception:
+                    same = False
+            if same:
+                continue
+        kept.append(entry)
+    # A trailing argument left at its default is also left out: the call reads
+    # the same, and the binding need not declare it.
+    while kept and not kept[-1][3] and kept[-1][0] in declared:
+        name, _, value, _ = kept[-1]
+        default = declared[name]
+        if value is None and default is None:
+            kept.pop()
+            continue
+        if default is None or isinstance(default, (list, tuple)):
+            break
+        try:
+            if value == default:
+                kept.pop()
+                continue
+        except Exception:
+            pass
+        break
+    return kept
 
 
 def _fill(spec):
@@ -380,6 +437,10 @@ def _fill(spec):
         arr = np.zeros(shape, dtype=np.bool_)
         arr.reshape(-1)[::2] = True
         return arr
+    if fill == "triu":
+        return np.triu(np.ones(shape, dtype=np.bool_), 1)
+    if fill == "tril":
+        return np.tril(np.ones(shape, dtype=np.bool_))
     if dtype == "bool":
         # A boolean operand is built as one: the operators that read flags
         # take the flag type, not a numeric stand-in.
@@ -389,9 +450,26 @@ def _fill(spec):
     return np.random.default_rng(0).standard_normal(shape).astype(dtype)
 
 
-def materialise(plan, device, side):
+# These take their operands as separate positional arguments rather than as a
+# list, so one synthesised list is spread over the call.
+SPREAD_OPERANDS = ("block_diag", "broadcast_tensors", "cartesian_prod")
+
+
+def materialise(plan, device, side, base=""):
     positional, keyword = [], {}
     for argname, kind, value, kwonly in plan:
+        if kind == "tensor_list" and base in SPREAD_OPERANDS:
+            entries = []
+            for _ in range(3):
+                arr = _fill(value)
+                if side == "tp":
+                    entry = tp.tensor(arr)
+                    entries.append(entry if device == "cpu" else entry.to("npu"))
+                else:
+                    entry = torch.from_numpy(np.ascontiguousarray(arr))
+                    entries.append(entry if device == "cpu" else entry.npu())
+            positional.extend(entries)
+            continue
         if kind == "tensor":
             arr = _fill(value)
             if side == "tp":
@@ -433,6 +511,20 @@ def sync(device):
     npu = getattr(torch, "npu", None)
     if npu is not None:
         npu.synchronize()
+
+
+def snapshot(value):
+    """A host copy of a result, taken before the timing loop can overwrite it.
+
+    A writing operator returns one of its own operands, so the tensor a single
+    call produced is rewritten by every repetition that follows; the parity
+    verdict has to be read off a copy made at that point.
+    """
+    if isinstance(value, (list, tuple)):
+        return [snapshot(item) for item in value]
+    if hasattr(value, "detach") and hasattr(value, "cpu"):
+        return value.detach().cpu().numpy().copy()
+    return value
 
 
 def time_calls(fn, args, kwargs, device, warmup, iters, samples):
@@ -519,18 +611,171 @@ def plan_variants(plan, plan_name=""):
         yield lists([1, 1, 1, 1])
 
 
+# Realistic shapes for the operators on the inference and training hot path.
+# The generic walk above deliberately builds tiny operands, which says nothing
+# about the cost of the work these operators do at the shapes a transformer
+# feeds them.  Each entry names the operator, the operands (type, shape, fill)
+# and the arguments that carry the mode; every other argument keeps the value
+# the schema walk chose.
+# An argument the binding does not declare at all is left out of the call.
+OMIT = object()
+
+LLM_CASES = [
+    # attention
+    ("sdpa fp16 1x32x2048x128", "scaled_dot_product_attention",
+     {"query": ("float16", (1, 32, 2048, 128)),
+      "key": ("float16", (1, 32, 2048, 128)),
+      "value": ("float16", (1, 32, 2048, 128)),
+      "attn_mask": None},
+     {"dropout_p": 0.0, "is_causal": False}),
+    ("sdpa causal fp16 1x32x2048x128", "scaled_dot_product_attention",
+     {"query": ("float16", (1, 32, 2048, 128)),
+      "key": ("float16", (1, 32, 2048, 128)),
+      "value": ("float16", (1, 32, 2048, 128)),
+      "attn_mask": None},
+     {"dropout_p": 0.0, "is_causal": True}),
+    ("sdpa fp32 4x16x1024x64", "scaled_dot_product_attention",
+     {"query": ("float32", (4, 16, 1024, 64)),
+      "key": ("float32", (4, 16, 1024, 64)),
+      "value": ("float32", (4, 16, 1024, 64)),
+      "attn_mask": None},
+     {"dropout_p": 0.0, "is_causal": False}),
+    ("sdpa mask fp16 1x32x2048x128", "scaled_dot_product_attention",
+     {"query": ("float16", (1, 32, 2048, 128)),
+      "key": ("float16", (1, 32, 2048, 128)),
+      "value": ("float16", (1, 32, 2048, 128)),
+      "attn_mask": ("bool", (2048, 2048), "tril")},
+     {"dropout_p": 0.0, "is_causal": False}),
+    # matrix products
+    ("mm fp16 8192x4096x4096", "mm",
+     {"self": ("float16", (8192, 4096)), "mat2": ("float16", (4096, 4096))}, {}),
+    ("addmm fp16 8192x4096x4096", "addmm",
+     {"self": ("float16", (4096,)), "mat1": ("float16", (8192, 4096)),
+      "mat2": ("float16", (4096, 4096))}, {}),
+    ("matmul fp16 8192x4096x4096", "matmul",
+     {"self": ("float16", (8192, 4096)), "other": ("float16", (4096, 4096))}, {}),
+    ("linear fp16 8192x4096x4096", "linear",
+     {"input": ("float16", (8192, 4096)), "weight": ("float16", (4096, 4096)),
+      "bias": ("float16", (4096,))}, {}),
+    ("bmm fp16 32x1024x1024x64", "bmm",
+     {"self": ("float16", (32, 1024, 64)),
+      "mat2": ("float16", (32, 64, 1024))}, {}),
+    ("baddbmm fp16 32x1024x1024x64", "baddbmm",
+     {"self": ("float16", (32, 1024, 1024)),
+      "batch1": ("float16", (32, 1024, 64)),
+      "batch2": ("float16", (32, 64, 1024))}, {}),
+    ("dot fp16 4096", "dot",
+     {"self": ("float16", (4096,)), "tensor": ("float16", (4096,))}, {}),
+    ("mv fp16 4096x4096", "mv",
+     {"self": ("float16", (4096, 4096)), "vec": ("float16", (4096,))}, {}),
+    ("outer fp16 4096", "outer",
+     {"self": ("float16", (4096,)), "vec2": ("float16", (4096,))}, {}),
+    # row-wise reductions and normalizations
+    ("softmax fp16 8192x4096", "softmax",
+     {"self": ("float16", (8192, 4096))}, {"dim": -1}),
+    ("_softmax fp16 8192x4096", "_softmax",
+     {"self": ("float16", (8192, 4096))}, {"dim": -1}),
+    ("log_softmax fp16 8192x4096", "log_softmax",
+     {"self": ("float16", (8192, 4096))}, {"dim": -1}),
+    ("layer_norm fp16 8192x4096", "layer_norm",
+     {"input": ("float16", (8192, 4096)),
+      "weight": ("float16", (4096,)), "bias": ("float16", (4096,))},
+     {"normalized_shape": [4096], "eps": 1e-05, "cudnn_enable": OMIT}),
+    ("native_layer_norm fp16 8192x4096", "native_layer_norm",
+     {"input": ("float16", (8192, 4096)),
+      "weight": ("float16", (4096,)), "bias": ("float16", (4096,))},
+     {"normalized_shape": [4096], "eps": 1e-05}),
+    ("rms_norm fp16 8192x4096", "rms_norm",
+     {"input": ("float16", (8192, 4096)), "weight": ("float16", (4096,))},
+     {"normalized_shape": [4096]}),
+    ("group_norm fp16 4x32x64x64", "group_norm",
+     {"input": ("float16", (4, 32, 64, 64)),
+      "weight": ("float16", (32,)), "bias": ("float16", (32,))},
+     {"num_groups": 32, "eps": 1e-05, "cudnn_enabled": OMIT}),
+    # lookup and losses
+    ("embedding fp16 8192x4096", "embedding",
+     {"weight": ("float16", (32000, 4096)),
+      "indices": ("int64", (8192,), "index")}, {"padding_idx": -1}),
+    ("embedding_dense_backward fp16 8192x4096", "embedding_dense_backward",
+     {"grad_output": ("float16", (8192, 4096)),
+      "indices": ("int64", (8192,), "index")},
+     {"num_weights": 32000, "padding_idx": -1, "scale_grad_by_freq": False}),
+    ("cross_entropy_loss fp16 4096x32000", "cross_entropy_loss",
+     {"self": ("float16", (4096, 32000)),
+      "target": ("int64", (4096,), "index")},
+     {"weight": None, "reduction": 1, "ignore_index": -100, "label_smoothing": 0.0}),
+    ("nll_loss fp16 4096x32000", "nll_loss",
+     {"self": ("float16", (4096, 32000)),
+      "target": ("int64", (4096,), "index")},
+     {"weight": None, "reduction": 1, "ignore_index": -100}),
+    ("mse_loss fp16 8192x4096", "mse_loss",
+     {"self": ("float16", (8192, 4096)), "target": ("float16", (8192, 4096))},
+     {"reduction": 1}),
+    ("l1_loss fp16 8192x4096", "l1_loss",
+     {"self": ("float16", (8192, 4096)), "target": ("float16", (8192, 4096))},
+     {"reduction": 1}),
+    # activations and fused forms
+    ("silu fp16 8192x4096", "silu",
+     {"self": ("float16", (8192, 4096))}, {}),
+    ("gelu fp16 8192x4096", "gelu",
+     {"self": ("float16", (8192, 4096))}, {}),
+    ("add fp16 8192x4096", "add.Tensor",
+     {"self": ("float16", (8192, 4096)), "other": ("float16", (8192, 4096))}, {}),
+    ("mul fp16 8192x4096", "mul.Tensor",
+     {"self": ("float16", (8192, 4096)), "other": ("float16", (8192, 4096))}, {}),
+    # decoding
+    ("argmax fp16 8192x32000", "argmax",
+     {"self": ("float16", (8192, 32000))}, {"dim": -1}),
+    ("topk fp16 8192x32000", "topk",
+     {"self": ("float16", (8192, 32000))}, {"k": 5, "dim": -1, "largest": True,
+                                           "sorted": True}),
+]
+
+LLM_BY_LABEL = {case[0]: case for case in LLM_CASES}
+
+
+def llm_adjust(plan, tensors, values):
+    """Replace the synthesised operands and modes with the realistic ones."""
+    adjusted = []
+    for argname, kind, value, kwonly in plan:
+        if argname in tensors:
+            spec = tensors[argname]
+            if spec is None:
+                adjusted.append((argname, "none", None, kwonly))
+            elif kind == "tensor_list":
+                adjusted.append((argname, "tensor_list", spec, kwonly))
+            else:
+                adjusted.append((argname, "tensor", spec, kwonly))
+            continue
+        if argname in values:
+            given = values[argname]
+            if given is OMIT:
+                continue
+            if given is None:
+                adjusted.append((argname, "none", None, kwonly))
+            else:
+                adjusted.append((argname, kind, given, kwonly))
+            continue
+        adjusted.append((argname, kind, value, kwonly))
+    return adjusted
+
+
 def evaluate(family, name, device, options):
     record = {"family": family, "name": name}
-    op = resolve(name)
+    case = LLM_BY_LABEL.get(name) if options.profile == "llm" else None
+    aten_name = case[1] if case else name
+    op = resolve(aten_name)
     if op is None:
         record.update(status="no reference", reason="aten name has no callable entry")
         return record
-    if name.endswith(".out"):
+    if aten_name.endswith(".out"):
         record.update(status="no reference",
                       reason="out variant, covered by its functional form")
         return record
     try:
-        base_plan = build_plan(op, name)
+        base_plan = build_plan(op, aten_name, trim=case is None)
+        if case:
+            base_plan = llm_adjust(base_plan, case[2], case[3])
     except Exception as exc:
         record.update(status="bad inputs",
                       reason=f"schema walk: {type(exc).__name__}: {exc}"[:200])
@@ -541,27 +786,35 @@ def evaluate(family, name, device, options):
     # doubles as the numerics reference.
     validation_device = "cpu" if options.side == "tp" else device
     reason = ""
-    for index, plan in enumerate(plan_variants(base_plan, name)):
-        try:
-            torch_args, torch_kwargs = materialise(plan, validation_device, "torch")
-            torch_out = op(*torch_args, **torch_kwargs)
-            if validation_device != "cpu":
-                sync(device)
-        except Exception as exc:
-            if not reason:
-                reason = f"{type(exc).__name__}: {exc}"[:200]
-            continue
-        record["variant"] = index
-        break
+    base = aten_name.partition(".")[0]
+    variants = [base_plan] if case else plan_variants(base_plan, aten_name)
+    if case:
+        # The realistic profile has exactly one argument list, so it is
+        # proven by the run itself rather than on the host first.
+        plan = base_plan
+        record["variant"] = 0
     else:
-        record.update(status="bad inputs", reason=reason)
-        return record
+        for index, plan in enumerate(variants):
+            try:
+                torch_args, torch_kwargs = materialise(plan, validation_device, "torch", base)
+                torch_out = op(*torch_args, **torch_kwargs)
+                if validation_device != "cpu":
+                    sync(device)
+            except Exception as exc:
+                if not reason:
+                    reason = f"{type(exc).__name__}: {exc}"[:200]
+                continue
+            record["variant"] = index
+            break
+        else:
+            record.update(status="bad inputs", reason=reason)
+            return record
     if options.reference_only:
         record.update(status="reference ok", reason="")
         return record
     if options.side == "torch":
         try:
-            t_args, t_kwargs = materialise(plan, device, "torch")
+            t_args, t_kwargs = materialise(plan, device, "torch", base)
             ref_ms = time_calls(op, t_args, t_kwargs, device, options.warmup,
                                 options.iters, options.samples)
         except Exception as exc:
@@ -569,31 +822,47 @@ def evaluate(family, name, device, options):
             return record
         record.update(status="torch measured", torch_ms=ref_ms)
         return record
-    base = name.partition(".")[0]
+    base = aten_name.partition(".")[0]
     tp_fn = getattr(tp, base, None) or getattr(tp._C, base, None)
     if options.side == "tp":
         if tp_fn is None:
             record.update(status="no reference", reason="no binding on this side")
             return record
         try:
-            p_args, p_kwargs = materialise(plan, device, "tp")
+            p_args, p_kwargs = materialise(plan, device, "tp", base)
             tp_out = tp_fn(*p_args, **p_kwargs)
             sync(device)
         except Exception as exc:
             record.update(status="tp failed", reason=f"{type(exc).__name__}: {exc}"[:200])
             return record
+        # ``time_calls`` repeats the call on the same operands, so a writing
+        # operator has applied itself once per repetition by the time the loop
+        # ends.  The verdict is taken now, from this one call.
+        verdict_out = snapshot(tp_out)
         stays = getattr(tp_out, "device", None)
         if device == "npu" and stays is not None and not stays.is_privateuse1():
             record.update(status="host fallback",
                           reason="result left the device; the call ran on the host")
             return record
-        ok, detail = parity(torch_out, tp_out)
         try:
             tp_ms = time_calls(tp_fn, p_args, p_kwargs, device, options.warmup,
                                options.iters, options.samples)
         except Exception as exc:
             record.update(status="tp failed", reason=f"timing: {exc}"[:200])
             return record
+        if case:
+            # The reference runs only now: kernels of the other backend slow
+            # this side's launches once they have run in the same process.
+            import torch_npu  # noqa: F401
+            try:
+                ref_args, ref_kwargs = materialise(plan, device, "torch", base)
+                torch_out = op(*ref_args, **ref_kwargs)
+                sync(device)
+            except Exception as exc:
+                record.update(status="tp measured", tp_ms=tp_ms,
+                              parity=f"reference: {type(exc).__name__}: {exc}"[:150])
+                return record
+        ok, detail = parity(torch_out, verdict_out)
         record.update(status="tp measured", tp_ms=tp_ms,
                       parity="pass" if ok else f"fail: {detail}")
         return record
@@ -601,7 +870,7 @@ def evaluate(family, name, device, options):
         record.update(status="no reference", reason="no binding on this side")
         return record
     try:
-        tp_args, tp_kwargs = materialise(plan, device, "tp")
+        tp_args, tp_kwargs = materialise(plan, device, "tp", base)
         tp_out = tp_fn(*tp_args, **tp_kwargs)
         sync(device)
     except Exception as exc:
@@ -616,8 +885,8 @@ def evaluate(family, name, device, options):
     if options.validate_only:
         record.update(status="validated" if ok else "tp mismatch", reason=detail)
         return record
-    t_args, t_kwargs = materialise(plan, device, "torch")
-    p_args, p_kwargs = materialise(plan, device, "tp")
+    t_args, t_kwargs = materialise(plan, device, "torch", base)
+    p_args, p_kwargs = materialise(plan, device, "tp", base)
     try:
         torch_out = op(*t_args, **t_kwargs)
         tp_out = tp_fn(*p_args, **p_kwargs)
@@ -684,6 +953,8 @@ def main() -> int:
     parser.add_argument("--validate-only", action="store_true")
     parser.add_argument("--no-fork", action="store_true")
     parser.add_argument("--side", default="both", choices=("both", "tp", "torch"))
+    parser.add_argument("--profile", default="aten", choices=("aten", "llm"),
+                        help="operand shapes: the generic walk, or realistic ones")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--trace-file", default="")
     options = parser.parse_args()
@@ -701,6 +972,8 @@ def main() -> int:
             _RUNTIME = tensorplay_npu.runtime
 
     table = registrations(options.root)
+    if options.profile == "llm":
+        table = [("LLM", case[0]) for case in LLM_CASES]
     if options.family:
         table = [row for row in table if row[0] == options.family]
 
