@@ -255,6 +255,31 @@ Tensor& cumprod__kernel(Tensor& self, int64_t dim, std::optional<DType> dtype) {
     return self;
 }
 
+// The running extreme and its position, written into buffers the caller owns.
+// The operator writes both planes itself, so a caller that already sized them
+// like the input is served by the one launch instead of a result plus copies.
+bool cum_extreme_into(const Tensor& self, int64_t dim, const OpApi& api, const Tensor& values,
+                      const Tensor& indices) {
+    if (!on_device(self) || !api.valid() || self.numel() == 0 || values.numel() == 0) return false;
+    if (!values.device().is_privateuse1() || !indices.device().is_privateuse1()) return false;
+    if (!values.is_contiguous() || !indices.is_contiguous()) return false;
+    if (values.sizes().vec() != self.sizes().vec() ||
+        indices.sizes().vec() != self.sizes().vec()) {
+        return false;
+    }
+    if (values.dtype() != self.dtype() || indices.dtype() != DType::Int64) return false;
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) return false;
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef vr = args.tensor(values);
+    const AclTensorRef ir = args.tensor(indices);
+    api.run(index, xr, axis, vr, ir);
+    return true;
+}
+
 std::tuple<Tensor, Tensor> cum_extreme(const Tensor& self, int64_t dim, const OpApi& api,
                                         bool want_max) {
     const int64_t axis = dim < 0 ? dim + self.dim() : dim;
@@ -298,10 +323,13 @@ Tensor logaddexp_operand(const Tensor& a, const Tensor& b) {
     return Tensor::where(top.eq(Scalar(-std::numeric_limits<double>::infinity())), top, merged);
 }
 
-// The logarithm of the running sum of exponentials, built as an inclusive
-// scan of the stable log-sum-exp combine.  Each doubling step folds a
-// distance ``step`` to the left into every position, so a run of length w
-// needs ceil(log2(w)) passes whatever the axis position.
+// The logarithm of the running sum of exponentials.  Subtracting the largest
+// entry of the run before exponentiation keeps every term at or below one, so
+// the running sum cannot overflow; the shift is added back once at the end.
+//   log(sum_{j<=i} e^{x_j}) = log(sum_{j<=i} e^{x_j - m}) + m
+// A run that is minus infinity throughout would subtract infinity from
+// infinity, so its shift is taken as zero, which leaves the answer at minus
+// infinity.
 Tensor logcumsumexp_kernel(const Tensor& self, int64_t dim, std::optional<DType> dtype) {
     auto host = [&]() {
         return cpu_fallback::Kernel<"logcumsumexp", sig::logcumsumexp>::call(self, dim, dtype);
@@ -322,22 +350,24 @@ Tensor logcumsumexp_kernel(const Tensor& self, int64_t dim, std::optional<DType>
     const DType compute = requested == DType::Float64 ? DType::Float64 : DType::Float32;
     Tensor out = compute_operand(src, compute);
     if (!out.device().is_privateuse1()) return host();
-    const int64_t width = out.sizes()[axis];
-    for (int64_t step = 1; step < width; step <<= 1) {
-        const Tensor head = out.narrow(axis, 0, width - step);
-        const Tensor tail = out.narrow(axis, step, width - step);
-        const Tensor merged = logaddexp_operand(tail, head);
-        if (!merged.device().is_privateuse1()) return host();
-        out = Tensor::cat({out.narrow(axis, 0, step), merged}, axis);
-        if (!out.device().is_privateuse1()) return host();
-    }
-    return out.dtype() == requested ? out : cast_on_device(out, requested);
+    const double neg_inf = -std::numeric_limits<double>::infinity();
+    const Tensor top = Tensor::amax(out, {axis}, true);
+    const Tensor shift = Tensor::where(top.eq(Scalar(neg_inf)), Scalar(0.0), top);
+    if (!shift.device().is_privateuse1()) return host();
+    const Tensor shifted = out.sub(shift).exp().cumsum(axis).log().add(shift);
+    if (!shifted.device().is_privateuse1()) return host();
+    if (shifted.dtype() != requested) return cast_on_device(shifted, requested);
+    return shifted;
 }
 
 // The writing forms hand the running extreme and its position to buffers the
 // caller allocated; the scan itself is the same launch either way.
 void cum_extreme_helper(const Tensor& self, Tensor& values, Tensor& indices, int64_t dim,
                         bool want_max) {
+    static const OpApi max_api("aclnnCummax");
+    static const OpApi min_api("aclnnCummin");
+    const OpApi& api = want_max ? max_api : min_api;
+    if (cum_extreme_into(self, dim, api, values, indices)) return;
     const std::tuple<Tensor, Tensor> result =
         want_max ? cummax_kernel(self, dim) : cummin_kernel(self, dim);
     strided_copy(values, std::get<0>(result));
@@ -767,6 +797,23 @@ std::tuple<Tensor, Tensor> topk_kernel(const Tensor& self, int64_t k, int64_t di
 
 // In place, the result must land in the operand's own shape: the second
 // operand broadcasts against it rather than the other way round.
+// gcd writes each element from the same position of both operands, so the
+// destination may be the first operand itself: one launch, no staging copy.
+bool gcd_into(const Tensor& a, const Tensor& b, const Tensor& out) {
+    static const OpApi api("aclnnGcd");
+    if (!api.valid() || !a.device().is_privateuse1() || !b.device().is_privateuse1() ||
+        !out.device().is_privateuse1() || a.dtype() != b.dtype() || a.dtype() != out.dtype()) {
+        return false;
+    }
+    const int index = index_of(a.device());
+    AclArgs args;
+    const AclTensorRef ar = args.tensor(a);
+    const AclTensorRef br = args.tensor(b);
+    const AclTensorRef or_ = args.tensor(out);
+    api.run(index, ar, br, or_);
+    return true;
+}
+
 Tensor& gcd__kernel(Tensor& self, const Tensor& other) {
     const bool native = on_device(self) && on_device(other) && self.dtype() == other.dtype() &&
                         (self.dtype() == DType::Int8 || self.dtype() == DType::Int16 ||
@@ -777,6 +824,7 @@ Tensor& gcd__kernel(Tensor& self, const Tensor& other) {
         return cpu_fallback::Kernel<"gcd_", sig::gcd_>::call(self, other);
     }
     if (self.numel() == 0) return self;
+    if (self.is_contiguous() && gcd_into(self, dense(other), self)) return self;
     strided_copy(self, gcd_kernel(self, other));
     return self;
 }
