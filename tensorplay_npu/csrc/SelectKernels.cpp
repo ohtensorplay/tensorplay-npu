@@ -518,19 +518,22 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> unique_dim_on_device(
     const Tensor x = dense(self);
     const int64_t along = x.sizes()[axis];
     Tensor values = empty_on(x.sizes().vec(), self.dtype(), index);
-    Tensor inverse_buf = return_inverse ? empty_on({along}, DType::Int64, index)
-                                        : empty_on({0}, DType::Int64, index);
+    /* Both companion outputs are written whatever the caller asked for, so
+    /* each one gets its full extent: a zero-length buffer is still written to
+    /* by the operator and would corrupt memory beyond it. */
+    Tensor inverse_buf = empty_on({along}, DType::Int64, index);
     Tensor counts_buf = empty_on({along}, DType::Int64, index);
     AclArgs args;
     const AclTensorRef xr = args.tensor(x);
     const AclTensorRef vr = args.tensor(values);
     const AclTensorRef ir = args.tensor(inverse_buf);
     const AclTensorRef cr = args.tensor(counts_buf);
-    api.run_dynamic(index, xr, sorted, return_inverse, axis, vr, ir, cr);
+    api.run_dynamic(index, xr, sorted, true, axis, vr, ir, cr);
+    /* The companion outputs keep their full extent even when the caller
+    /* ignores them: the registered signature always hands back three tensors. */
     Tensor out_values = reshaped(values, view_shape_of(vr.ptr));
-    Tensor out_inverse = return_inverse ? inverse_buf : empty_on({0}, DType::Int64, index);
-    Tensor out_counts = return_counts ? reshaped(counts_buf, view_shape_of(cr.ptr))
-                                      : empty_on({0}, DType::Int64, index);
+    Tensor out_inverse = inverse_buf;
+    Tensor out_counts = reshaped(counts_buf, view_shape_of(cr.ptr));
     return std::make_tuple(out_values, out_inverse, out_counts);
 }
 
@@ -559,20 +562,19 @@ std::optional<std::tuple<Tensor, Tensor, Tensor>> unique_dim_consecutive_on_devi
     const Tensor x = dense(self);
     const int64_t along = x.sizes()[axis];
     Tensor values = empty_on(x.sizes().vec(), self.dtype(), index);
-    Tensor inverse_buf = return_inverse ? empty_on({along}, DType::Int64, index)
-                                        : empty_on({0}, DType::Int64, index);
-    Tensor counts_buf = return_counts ? empty_on({along}, DType::Int64, index)
-                                      : empty_on({0}, DType::Int64, index);
+    /* Same rule as the plain variant: the companion outputs are always
+    /* written, so their buffers always carry the full extent. */
+    Tensor inverse_buf = empty_on({along}, DType::Int64, index);
+    Tensor counts_buf = empty_on({along}, DType::Int64, index);
     AclArgs args;
     const AclTensorRef xr = args.tensor(x);
     const AclTensorRef vr = args.tensor(values);
     const AclTensorRef ir = args.tensor(inverse_buf);
     const AclTensorRef cr = args.tensor(counts_buf);
-    api.run_dynamic(index, xr, return_inverse, return_counts, axis, vr, ir, cr);
+    api.run_dynamic(index, xr, true, true, axis, vr, ir, cr);
     Tensor out_values = reshaped(values, view_shape_of(vr.ptr));
-    Tensor out_inverse = return_inverse ? inverse_buf : empty_on({0}, DType::Int64, index);
-    Tensor out_counts = return_counts ? reshaped(counts_buf, view_shape_of(cr.ptr))
-                                      : empty_on({0}, DType::Int64, index);
+    Tensor out_inverse = inverse_buf;
+    Tensor out_counts = reshaped(counts_buf, view_shape_of(cr.ptr));
     return std::make_tuple(out_values, out_inverse, out_counts);
 }
 
