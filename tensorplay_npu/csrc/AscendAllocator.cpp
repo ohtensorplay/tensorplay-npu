@@ -28,6 +28,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -114,7 +116,10 @@ struct DevicePool {
     // Without it each request walked every segment and block, which is what
     // made a cached allocation cost several microseconds as soon as a workload
     // had split a few hundred segments.
-    using FreeEntries = std::multimap<size_t, std::pair<Segment*, size_t>>;
+    // Keyed by (block size, offset, segment) so the entry is unique: an erase
+    // is then a lookup rather than a walk over every block of that size, which
+    // matters once a workload holds hundreds of same-sized pieces.
+    using FreeEntries = std::set<std::tuple<size_t, size_t, Segment*>>;
     std::map<std::pair<aclrtStream, bool>, FreeEntries> free;
 };
 
@@ -255,7 +260,6 @@ private:
                 }
             }
         }
-
         auto owned = std::make_unique<Segment>();
         Segment& seg = *owned;
         seg.base = static_cast<char*>(ptr);
@@ -276,19 +280,13 @@ private:
     }
 
     static void index_add(DevicePool& pool, Segment& seg, size_t offset, size_t size) {
-        pool.free[{seg.stream, seg.small}].emplace(size, std::make_pair(&seg, offset));
+        pool.free[{seg.stream, seg.small}].emplace(size, offset, &seg);
     }
 
     static void index_erase(DevicePool& pool, Segment& seg, size_t offset, size_t size) {
         auto kit = pool.free.find({seg.stream, seg.small});
         if (kit == pool.free.end()) return;
-        auto range = kit->second.equal_range(size);
-        for (auto it = range.first; it != range.second; ++it) {
-            if (it->second.first == &seg && it->second.second == offset) {
-                kit->second.erase(it);
-                return;
-            }
-        }
+        kit->second.erase(std::make_tuple(size, offset, &seg));
     }
 
     // Smallest free block of the ``(stream, pool class)`` set that fits
@@ -297,9 +295,9 @@ private:
                                                  size_t size) {
         auto kit = pool.free.find({s, small});
         if (kit == pool.free.end()) return {nullptr, 0};
-        auto it = kit->second.lower_bound(size);
+        auto it = kit->second.lower_bound(std::make_tuple(size, size_t(0), nullptr));
         if (it == kit->second.end()) return {nullptr, 0};
-        return it->second;
+        return {std::get<2>(*it), std::get<1>(*it)};
     }
 
     // Turn the free block at ``offset`` into a live block of ``size`` bytes,
