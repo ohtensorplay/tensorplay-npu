@@ -737,8 +737,10 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_launch(const Tensor& input,
     return {out, save_mean, save_invstd};
 }
 
-// The inference pass normalizes with the stored running statistics: the
-// inverse deviation is folded on device and one elementwise pass applies it.
+// The inference pass normalizes with the stored running statistics through
+// basic device arithmetic: shift, scale by the folded inverse deviation, then
+// apply the affine parameters.  The statistics reshape to one value per
+// channel so the elementwise passes broadcast over the sample axes.
 Tensor batch_norm_eval_kernel(const Tensor& input, const std::optional<Tensor>& weight,
                               const std::optional<Tensor>& bias,
                               const Tensor& running_mean, const Tensor& running_var,
@@ -747,7 +749,11 @@ Tensor batch_norm_eval_kernel(const Tensor& input, const std::optional<Tensor>& 
     const int64_t channels = input.sizes()[1];
     static const OpApi adds("aclnnAdds");
     static const OpApi rsqrt("aclnnRsqrt");
-    static const OpApi elemt("aclnnBatchNormElemt");
+    static const OpApi sub("aclnnSub");
+    static const OpApi mul("aclnnMul");
+    static const OpApi add("aclnnAdd");
+    std::vector<int64_t> stat_shape(input.dim(), 1);
+    stat_shape[1] = channels;
     Tensor shifted = empty_on({channels}, running_var.dtype(), index);
     Tensor invstd = empty_on({channels}, running_var.dtype(), index);
     {
@@ -765,14 +771,38 @@ Tensor batch_norm_eval_kernel(const Tensor& input, const std::optional<Tensor>& 
         rsqrt.run(index, sr, ir);
     }
     Tensor out = empty_on(input.sizes().vec(), input.dtype(), index);
-    AclArgs args;
-    const AclTensorRef xr = args.tensor(input);
-    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
-    const AclMaybeTensorRef br = args.maybe_tensor(bias);
-    const AclMaybeTensorRef mr = args.maybe_tensor(running_mean);
-    const AclTensorRef ir = args.tensor(invstd);
-    const AclTensorRef orr = args.tensor(out);
-    elemt.run(index, xr, wr, br, mr, ir, eps, orr);
+    const Tensor mean = running_mean.reshape(stat_shape);
+    const Tensor gain = invstd.reshape(stat_shape);
+    {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(input);
+        const AclTensorRef mr = args.tensor(mean);
+        const AclTensorRef outr = args.tensor(out);
+        sub.run(index, xr, mr, outr);
+    }
+    {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(out);
+        const AclTensorRef gr = args.tensor(gain);
+        const AclTensorRef outr = args.tensor(out);
+        mul.run(index, xr, gr, outr);
+    }
+    if (weight.has_value() && weight->defined()) {
+        const Tensor w = weight->reshape(stat_shape);
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(out);
+        const AclTensorRef wr = args.tensor(w);
+        const AclTensorRef outr = args.tensor(out);
+        mul.run(index, xr, wr, outr);
+    }
+    if (bias.has_value() && bias->defined()) {
+        const Tensor bt = bias->reshape(stat_shape);
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(out);
+        const AclTensorRef br = args.tensor(bt);
+        const AclTensorRef outr = args.tensor(out);
+        add.run(index, xr, br, outr);
+    }
     return out;
 }
 
