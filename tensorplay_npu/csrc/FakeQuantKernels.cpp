@@ -1,7 +1,12 @@
 // Pseudo-quantization that keeps the storage type, forward and the mask it
 // hands the backward pass.  The affine shift-and-round is one operator launch;
-// the backward pass is a mask multiply.
+// the backward pass is a mask multiply.  The fused moving-average observer sits
+// next to it: it folds the running extremes on the device and derives the
+// parameters the same launch reads.
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -204,6 +209,273 @@ Tensor fake_quantize_cachemask_backward_kernel(const Tensor& grad, const Tensor&
     return ops::mul(grad, cast_on_device(mask, grad.dtype()));
 }
 
+// -- fused moving-average observer and pseudo-quantization ------------------
+//
+// The observer folds the running extremes on the device: one extremum
+// reduction over the observed axes and one elementwise running-average update
+// per state tensor.  The affine parameters the pseudo-quantization reads are
+// then derived from that (small) range on the host, where the parameter choice
+// is defined in double precision, and written back into the caller's buffers;
+// the quantization itself is the same device launch the standalone spelling
+// uses.
+
+struct AffineParams {
+    double scale;
+    int64_t zero_point;
+};
+
+// The affine grid that maps [min, max] onto [quant_min, quant_max].  The range
+// is widened so zero stays exactly representable, a degenerate range takes the
+// unit step, and the zero point is the anchor with the smaller accumulated
+// error -- its side follows the symmetric flag when the range straddles zero.
+AffineParams choose_affine_params(double min, double max, int64_t qmin, int64_t qmax,
+                                  bool symmetric) {
+    constexpr double kSmallScale = 6.1e-5;
+    TP_CHECK(min <= max, "choose qparams: min must be <= max");
+    if (min < 0 && max > 0 && symmetric) {
+        const int64_t symmetric_qmin = -((qmax - qmin) / 2 + 1);
+        const int64_t symmetric_qmax = (qmax - qmin) / 2;
+        const double max_scale =
+            std::max(std::fabs(min / static_cast<double>(symmetric_qmin)),
+                     std::fabs(max / static_cast<double>(symmetric_qmax)));
+        min = max_scale * static_cast<double>(symmetric_qmin);
+        max = max_scale * static_cast<double>(symmetric_qmax);
+    }
+    min = std::min(min, 0.0);
+    max = std::max(max, 0.0);
+    TP_CHECK(qmin < qmax, "choose qparams: qmin must be < qmax");
+
+    double scale = (max - min) / static_cast<double>(qmax - qmin);
+    if (static_cast<float>(scale) == 0.0f ||
+        std::isinf(1.0f / static_cast<float>(scale))) {
+        scale = 0.1;
+    }
+    // A subnormal-range step would collapse the grid; widen the range instead.
+    if (scale < kSmallScale) {
+        const double original_scale = scale;
+        scale = kSmallScale;
+        if (min == 0.0) {
+            max = kSmallScale * static_cast<double>(qmax - qmin);
+        } else if (max == 0.0) {
+            min = -kSmallScale * static_cast<double>(qmax - qmin);
+        } else {
+            const double amplifier = kSmallScale / original_scale;
+            min *= amplifier;
+            max *= amplifier;
+        }
+    }
+
+    const double zero_point_from_min = static_cast<double>(qmin) - min / scale;
+    const double zero_point_from_max = static_cast<double>(qmax) - max / scale;
+    const double zero_point_from_min_error =
+        std::abs(static_cast<double>(qmin)) - std::abs(min / scale);
+    const double zero_point_from_max_error =
+        std::abs(static_cast<double>(qmax)) - std::abs(max / scale);
+    double anchor = zero_point_from_min_error < zero_point_from_max_error
+                        ? zero_point_from_min
+                        : zero_point_from_max;
+    if (min < 0 && max > 0 && symmetric) {
+        anchor = static_cast<double>(qmin + qmax) / 2.0;
+    }
+
+    int64_t zero_point = 0;
+    if (anchor < static_cast<double>(qmin)) {
+        zero_point = qmin;
+    } else if (anchor > static_cast<double>(qmax)) {
+        zero_point = qmax;
+    } else {
+        zero_point = static_cast<int64_t>(std::nearbyint(anchor));
+    }
+    return {scale, zero_point};
+}
+
+// A float32 running-range buffer: the observer state is always kept in float32.
+bool observer_state(const Tensor& t) {
+    return t.device().is_privateuse1() && t.dtype() == DType::Float32 &&
+           !has_negative_stride(t);
+}
+
+// The running range as a flat float32 vector of one entry per observed channel.
+Tensor channel_vector(const Tensor& t, int64_t channels) {
+    Tensor v = t.dtype() == DType::Float32 ? t : t.to(DType::Float32);
+    if (v.dim() != 1 || v.numel() != channels || !v.is_contiguous()) {
+        v = v.contiguous().reshape({channels});
+    }
+    return v;
+}
+
+// A host tensor holding ``values`` in ``dtype``.
+template <typename T>
+Tensor host_values(const std::vector<int64_t>& sizes, DType dtype,
+                   const std::vector<T>& values) {
+    Tensor host = Tensor::full(sizes, Scalar(0), dtype);
+    T* data = host.data_ptr<T>();
+    for (size_t i = 0; i < values.size(); ++i) data[i] = values[i];
+    return host;
+}
+
+std::tuple<Tensor, Tensor> fused_moving_avg_fq_helper_kernel(
+    const Tensor& self, const Tensor& observer_on, const Tensor& fake_quant_on,
+    Tensor& running_min, Tensor& running_max, Tensor& scale, Tensor& zero_point,
+    double averaging_const, int64_t quant_min, int64_t quant_max, int64_t ch_axis,
+    bool per_row_fake_quant, bool symmetric_quant) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"_fused_moving_avg_obs_fq_helper",
+                                    sig::_fused_moving_avg_obs_fq_helper>::call(
+            self, observer_on, fake_quant_on, running_min, running_max, scale,
+            zero_point, averaging_const, quant_min, quant_max, ch_axis,
+            per_row_fake_quant, symmetric_quant);
+    };
+    if (!fake_quant_operand(self) || quant_min > quant_max || self.dim() == 0 ||
+        self.numel() == 0 || ch_axis >= self.dim() ||
+        (per_row_fake_quant && self.dim() < 2) || !observer_state(running_min) ||
+        !observer_state(running_max) || !scale.device().is_privateuse1() ||
+        !zero_point.device().is_privateuse1() || scale.dtype() != DType::Float32) {
+        return host();
+    }
+    if (zero_point.dtype() != DType::Int64 && zero_point.dtype() != DType::Int32 &&
+        zero_point.dtype() != DType::Float32) {
+        return host();
+    }
+
+    const int64_t axis = ch_axis < 0 ? ch_axis + self.dim() : ch_axis;
+    if (axis < 0 || axis >= self.dim()) return host();
+    const int index = index_of(self.device());
+    const int64_t channels = per_row_fake_quant ? self.size(axis) : 1;
+    if ((running_min.numel() > 0 && running_min.numel() != channels) ||
+        (running_max.numel() > 0 && running_max.numel() != channels)) {
+        return host();
+    }
+
+    if (running_min.numel() == 0) {
+        running_min = Tensor::full({channels},
+                                   Scalar(std::numeric_limits<double>::infinity()),
+                                   DType::Float32, self.device());
+        running_max = Tensor::full({channels},
+                                   Scalar(-std::numeric_limits<double>::infinity()),
+                                   DType::Float32, self.device());
+        scale.resize_({channels});
+        zero_point.resize_({channels});
+    }
+
+    const bool observe =
+        observer_on.to(Device(DeviceType::CPU)).item().to<int64_t>() != 0;
+    const bool fake_on =
+        fake_quant_on.to(Device(DeviceType::CPU)).item().to<int64_t>() != 0;
+
+    if (observe) {
+        // The observed axes: every element for the per-tensor observer, every
+        // axis but the channel one for the per-row observer.
+        auto extremes = [&]() -> std::tuple<Tensor, Tensor> {
+            if (!per_row_fake_quant) return self.aminmax({}, false);
+            Tensor y = self;
+            if (self.dim() != 2) {
+                std::vector<int64_t> dims(static_cast<size_t>(self.dim()));
+                for (int64_t d = 0; d < self.dim(); ++d) dims[static_cast<size_t>(d)] = d;
+                dims[static_cast<size_t>(axis)] = 0;
+                dims[0] = axis;
+                y = self.permute(dims);
+            }
+            std::vector<int64_t> axes;
+            for (int64_t d = 1; d < y.dim(); ++d) axes.push_back(d);
+            return y.contiguous().aminmax(axes, false);
+        };
+        auto range = extremes();
+        Tensor low = channel_vector(std::get<0>(range), channels);
+        Tensor high = channel_vector(std::get<1>(range), channels);
+        if (!low.device().is_privateuse1() || !high.device().is_privateuse1()) return host();
+        // An infinite entry means the state has not been observed yet, so it
+        // takes the freshly observed extreme instead of blending with it.
+        const Scalar rate(averaging_const);
+        auto fold = [&](Tensor& running, const Tensor& current) {
+            const Tensor previous = channel_vector(running, channels);
+            const Tensor blended = previous.add(current.sub(previous).mul(rate));
+            running.copy_(Tensor::where(previous.isinf(), current, blended));
+        };
+        fold(running_min, low);
+        fold(running_max, high);
+    }
+
+    if (!fake_on) {
+        Tensor mask = Tensor::ones(self.sizes().vec(), DType::Bool, self.device());
+        return {self.clone(), mask};
+    }
+
+    // Derive the affine parameters from the running range.
+    const Tensor host_min = channel_vector(running_min, channels)
+                                .to(Device(DeviceType::CPU))
+                                .contiguous();
+    const Tensor host_max = channel_vector(running_max, channels)
+                                .to(Device(DeviceType::CPU))
+                                .contiguous();
+    const float* mins = host_min.data_ptr<float>();
+    const float* maxs = host_max.data_ptr<float>();
+    std::vector<float> scale_values(static_cast<size_t>(channels));
+    std::vector<int64_t> zero_values(static_cast<size_t>(channels));
+    for (int64_t i = 0; i < channels; ++i) {
+        const AffineParams qp =
+            choose_affine_params(static_cast<double>(mins[i]),
+                                 static_cast<double>(maxs[i]), quant_min, quant_max,
+                                 symmetric_quant);
+        scale_values[static_cast<size_t>(i)] = static_cast<float>(qp.scale);
+        zero_values[static_cast<size_t>(i)] = qp.zero_point;
+    }
+
+    const Tensor host_scale =
+        host_values<float>({channels}, DType::Float32, scale_values);
+    scale.copy_(host_scale);
+    switch (zero_point.dtype()) {
+        case DType::Int64:
+            zero_point.copy_(host_values<int64_t>({channels}, DType::Int64, zero_values));
+            break;
+        case DType::Int32: {
+            std::vector<int32_t> narrowed(zero_values.begin(), zero_values.end());
+            zero_point.copy_(host_values<int32_t>({channels}, DType::Int32, narrowed));
+            break;
+        }
+        default: {
+            std::vector<float> widened(zero_values.begin(), zero_values.end());
+            zero_point.copy_(host_values<float>({channels}, DType::Float32, widened));
+            break;
+        }
+    }
+
+    // The quantization operand reads the zero point as a 32-bit integer.
+    const std::vector<int32_t> code_points(zero_values.begin(), zero_values.end());
+    Tensor sc = empty_on({channels}, DType::Float32, index);
+    sc.copy_(host_scale);
+    Tensor zp = empty_on({channels}, DType::Int32, index);
+    zp.copy_(host_values<int32_t>({channels}, DType::Int32, code_points));
+    return fake_quant_launch(
+        self, sc, zp, 1.0f,
+        per_row_fake_quant ? std::optional<int64_t>(axis) : std::nullopt, quant_min,
+        quant_max);
+}
+
+Tensor fused_moving_avg_fake_quant_kernel(
+    const Tensor& self, const Tensor& observer_on, const Tensor& fake_quant_on,
+    Tensor& running_min, Tensor& running_max, Tensor& scale, Tensor& zero_point,
+    double averaging_const, int64_t quant_min, int64_t quant_max, int64_t ch_axis,
+    bool per_row_fake_quant, bool symmetric_quant) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"fused_moving_avg_obs_fake_quant",
+                                    sig::fused_moving_avg_obs_fake_quant>::call(
+            self, observer_on, fake_quant_on, running_min, running_max, scale,
+            zero_point, averaging_const, quant_min, quant_max, ch_axis,
+            per_row_fake_quant, symmetric_quant);
+    };
+    if (self.numel() == 0) return self.clone();
+    const bool on_device =
+        fake_quant_operand(self) && observer_state(running_min) &&
+        observer_state(running_max) && scale.device().is_privateuse1() &&
+        zero_point.device().is_privateuse1() && scale.dtype() == DType::Float32;
+    if (!on_device) return host();
+    return std::get<0>(fused_moving_avg_fq_helper_kernel(
+        self, observer_on, fake_quant_on, running_min, running_max, scale, zero_point,
+        averaging_const, quant_min, quant_max, ch_axis, per_row_fake_quant,
+        symmetric_quant));
+}
+
 }  // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUFakeQuantKernels) {
@@ -231,6 +503,12 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUFakeQuantKernels) {
     m.impl("fake_quantize_per_channel_affine_cachemask_backward",
            static_cast<sig::fake_quantize_per_channel_affine_cachemask_backward*>(
                &fake_quantize_cachemask_backward_kernel));
+    m.impl("_fused_moving_avg_obs_fq_helper",
+           static_cast<sig::_fused_moving_avg_obs_fq_helper*>(
+               &fused_moving_avg_fq_helper_kernel));
+    m.impl("fused_moving_avg_obs_fake_quant",
+           static_cast<sig::fused_moving_avg_obs_fake_quant*>(
+               &fused_moving_avg_fake_quant_kernel));
 }
 
 }  // namespace npu
