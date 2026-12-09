@@ -902,10 +902,30 @@ Tensor diag_kernel(const Tensor& self, int64_t diagonal) {
 
 Tensor trace_kernel(const Tensor& self) {
     static const OpApi api("aclnnTrace");
-    if (!on_device(self) || !api.valid() || self.dim() != 2 || self.size(0) != self.size(1)) {
+    if (!on_device(self) || !api.valid() || self.dim() != 2) {
         return cpu_fallback::Kernel<"trace", sig::trace>::call(self);
     }
     const int index = index_of(self.device());
+    if (self.size(0) != self.size(1)) {
+        // The operator carries a square operand's diagonal sum; a rectangular
+        // one is its diagonal reduced by a full sum, two passes.
+        static const OpApi sum_api("aclnnReduceSum");
+        const Tensor diag = diagonal_kernel(self, 0, 0, 1);
+        if (!diag.device().is_privateuse1() || !sum_api.valid() || diag.numel() == 0) {
+            return cpu_fallback::Kernel<"trace", sig::trace>::call(self);
+        }
+        aclDataType acl_out = ACL_DT_UNDEFINED;
+        if (!acl_dtype_of(diag.dtype(), &acl_out)) {
+            return cpu_fallback::Kernel<"trace", sig::trace>::call(self);
+        }
+        Tensor total = empty_on({}, diag.dtype(), index);
+        AclArgs sum_args;
+        const AclTensorRef dr = sum_args.tensor(diag);
+        const AclIntArrayRef axes = sum_args.ints({0});
+        const AclTensorRef tr = sum_args.tensor_0d(total);
+        sum_api.run(index, dr, axes, false, acl_out, tr);
+        return total;
+    }
     const Tensor x = dense(self);
     Tensor out = empty_on({}, self.dtype(), index);
     AclArgs args;
