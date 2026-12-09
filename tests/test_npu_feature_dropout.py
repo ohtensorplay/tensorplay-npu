@@ -1,10 +1,14 @@
-"""Tests for the feature-map dropout.
+"""Tests for the feature-map dropout and the alpha dropout family.
 
 The mask keeps one entry per sample and channel and broadcasts over the
 spatial axes, so the returned mask is directly comparable with the output.
+The alpha dropout pulls the kept lanes towards a negative saturation value and
+returns the same kind of mask; both backward passes are a mask multiply with
+the layer's own scale.
 Needs an NPU and the toolkit.
 """
 
+import math
 import os
 
 import pytest
@@ -54,3 +58,55 @@ def test_native_feature_dropout_keeps_everything():
     out, mask = tp._C.native_feature_dropout(x.to("npu"), 0.0)
     assert float(mask.cpu().min()) == 1.0
     close(out, x.to("npu"), 1e-6, "native_feature_dropout p=0")
+
+
+def test_native_feature_dropout_backward():
+    tp.manual_seed(11)
+    x = tp.randn(4, 8, 3, 3).to(tp.float32).to("npu")
+    grad = (tp.randn(4, 8, 3, 3) * 2).to(tp.float32).to("npu")
+    p = 0.3
+    _, mask = tp._C.native_feature_dropout(x, p)
+    got = tp._C._feature_dropout_backward(grad, mask, p)
+    assert got.device.type == "npu"
+    close(got, grad * mask.to(tp.float32) / (1.0 - p), 1e-6, "feature_dropout_backward")
+    # A boolean mask answers the same gradient.
+    bool_mask = mask.to(tp.bool).to("npu")
+    got_bool = tp._C._feature_dropout_backward(grad, bool_mask, p)
+    assert got_bool.device.type == "npu"
+    close(got_bool, grad * bool_mask.to(tp.float32) / (1.0 - p), 1e-6,
+          "feature_dropout_backward bool")
+
+
+ALPHA = 1.7580993408473766
+
+
+def alpha_scale(p):
+    return 1.0 / math.sqrt((ALPHA * ALPHA * p + 1.0) * (1.0 - p))
+
+
+@pytest.mark.parametrize("p", [0.0, 0.25, 0.5, 0.9])
+def test_native_alpha_dropout(p):
+    tp.manual_seed(9)
+    x = (tp.randn(16, 32).to(tp.float32) * 3).to("npu")
+    out, mask = tp._C.native_alpha_dropout(x, p)
+    assert out.device.type == "npu" and mask.device.type == "npu"
+    assert mask.dtype == tp.float32
+    values = set(mask.cpu().reshape([-1]).tolist())
+    assert values <= {0.0, 1.0}, values
+    a = alpha_scale(p)
+    expected = mask.to(tp.float32) * (x * a + ALPHA * a) + ALPHA * a * (p - 1.0)
+    close(out, expected, 1e-6, "native_alpha_dropout")
+    kept = mask.cpu().sum().item() / mask.numel()
+    assert abs(kept - (1.0 - p)) <= 0.2, kept
+
+
+def test_alpha_dropout_backward():
+    tp.manual_seed(10)
+    x = (tp.randn(8, 16) * 2).to(tp.float32).to("npu")
+    grad = tp.randn(8, 16).to(tp.float32).to("npu")
+    p = 0.4
+    _, mask = tp._C.native_alpha_dropout(x, p)
+    got = tp._C._alpha_dropout_backward(grad, mask, p)
+    assert got.device.type == "npu"
+    close(got, grad * mask.to(tp.float32) * alpha_scale(p), 1e-6,
+          "_alpha_dropout_backward")

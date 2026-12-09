@@ -51,3 +51,19 @@ def test_randn_like():
     host = r.cpu().to(tp.float32)
     assert abs(float(host.mean())) < 0.01
     assert abs(float(host.std()) - 1.0) < 0.01
+
+
+def test_randint_like():
+    x = rand(500, 400, seed=4).to("npu")
+    r = tp.randint_like(x, 0, 7, dtype=tp.float32)
+    assert r.shape == x.shape
+    assert r.dtype == tp.float32
+    assert r.device.type == "npu"
+    host = r.cpu().to(tp.float32)
+    assert float(host.min()) >= 0.0
+    assert float(host.max()) < 7.0
+    assert abs(float(host.mean()) - 3.0) < 0.2
+    # The codes are whole numbers, so a narrow interval repeats one value.
+    constant = tp.randint_like(x, 2, 3, dtype=tp.int32)
+    assert constant.device.type == "npu"
+    assert set(constant.cpu().reshape([-1]).tolist()) == {2}
