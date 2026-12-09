@@ -354,6 +354,7 @@ AclTensorRef AclArgs::make_tensor(const Tensor& t, aclFormat format) {
     view.storage_offset = static_cast<int64_t>(t.impl()->storage_offset());
     view.storage_elems = storage_elems;
     view.ndim = static_cast<int32_t>(ndim);
+    view.format = format;
     std::memcpy(view.sizes, dims, sizeof(int64_t) * static_cast<size_t>(ndim));
     std::memcpy(view.strides, strides, sizeof(int64_t) * static_cast<size_t>(ndim));
     return view;
@@ -500,15 +501,17 @@ OpApi::OpApi(const char* name) : name_(name) {
     execute_ = op_api_symbol(name);
     // The toolkit's per-thread executor cache keeps the tiling phase of one
     // launch off the critical path: without it every call pays phase one again
-    // (29.9us for aclnnMedian, against ~0.5us for a hit).  Measured on the
-    // activation family -- 41 different operators in one process, the mixed
-    // workload the earlier notes blamed for a regression -- enabling it is
-    // 1.13x faster geomean with no per-operator slowdown.  It is on by default;
-    // TP_NPU_EXEC_CACHE=0 turns it off.
+    // (29.9us for aclnnMedian, against ~0.5us for a hit).  It only pays off
+    // when the same tensor addresses come back, though, and a miss costs the
+    // key build plus the store.  Family sweeps measured both sides of that:
+    // activation 21.5->18.4us and unary 18.1->17.7us geomean (helps), binary
+    // 22.6->23.3us with div_.Scalar 16.1->52.8us and add_.Scalar 15.6->51.9us
+    // (hurts badly, the cache never hits there and every miss pins the
+    // executor).  So it stays opt-in: TP_NPU_EXEC_CACHE=1 enables it.
     const detail::ExecCacheApi& cache = detail::exec_cache_api();
     const char* cache_env = std::getenv("TP_NPU_EXEC_CACHE");
-    const bool cache_disabled = cache_env != nullptr && cache_env[0] == '0' && cache_env[1] == '\0';
-    cacheable_ = !cache_disabled && cache.find != nullptr &&
+    const bool cache_enabled = cache_env != nullptr && cache_env[0] == '1' && cache_env[1] == '\0';
+    cacheable_ = cache_enabled && cache.find != nullptr &&
                  cache.init != nullptr && cache.set_key != nullptr &&
                  (cache.usable == nullptr || cache.usable(name));
 }

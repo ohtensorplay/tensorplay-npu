@@ -70,6 +70,7 @@ struct AclTensorRef {
     int64_t storage_offset = 0;
     int64_t storage_elems = 0;
     int32_t ndim = 0;
+    aclFormat format = ACL_FORMAT_ND;
     operator aclTensor*() const { return ptr; }
 };
 
@@ -299,15 +300,18 @@ inline void hash_arg(uint64_t& h, const char* v) {
     for (; v != nullptr && *v != '\0'; ++v) hash_mix(h, static_cast<unsigned char>(*v));
 }
 
-// The executor cache keys on the serialized call signature: the same fields
-// the hash covers, written as raw bytes for the operator library's matcher.
+// The executor cache keys on the serialized call signature.  The byte format
+// follows the operator library's own launch record: for a tensor the view
+// shape, the element type, a separator, the strides, the storage offset, the
+// storage length and the layout; arrays close with their element count.
 inline void append_arg(std::string& buf, const AclTensorRef& t) {
-    buf.append(reinterpret_cast<const char*>(&t.dtype), sizeof(t.dtype));
-    buf.append(reinterpret_cast<const char*>(&t.ndim), sizeof(t.ndim));
     buf.append(reinterpret_cast<const char*>(t.sizes), sizeof(int64_t) * t.ndim);
+    buf.append(reinterpret_cast<const char*>(&t.dtype), sizeof(t.dtype));
+    buf.append(",", 1);
     buf.append(reinterpret_cast<const char*>(t.strides), sizeof(int64_t) * t.ndim);
     buf.append(reinterpret_cast<const char*>(&t.storage_offset), sizeof(t.storage_offset));
     buf.append(reinterpret_cast<const char*>(&t.storage_elems), sizeof(t.storage_elems));
+    buf.append(reinterpret_cast<const char*>(&t.format), sizeof(t.format));
 }
 inline void append_arg(std::string& buf, const AclScalarRef& s) {
     buf.append(reinterpret_cast<const char*>(&s.bits), sizeof(s.bits));
@@ -315,18 +319,23 @@ inline void append_arg(std::string& buf, const AclScalarRef& s) {
 }
 inline void append_arg(std::string& buf, const AclIntArrayRef& a) {
     buf.append(reinterpret_cast<const char*>(a.values), sizeof(int64_t) * a.size);
+    buf.append(reinterpret_cast<const char*>(&a.size), sizeof(a.size));
 }
 inline void append_arg(std::string& buf, const AclBoolArrayRef& a) {
-    buf.append(reinterpret_cast<const char*>(a.values), a.size);
+    for (int64_t i = 0; i < a.size; ++i) {
+        const uint8_t raw = a.values[i] ? 1 : 0;
+        buf.append(reinterpret_cast<const char*>(&raw), 1);
+    }
+    buf.append(reinterpret_cast<const char*>(&a.size), sizeof(a.size));
 }
 inline void append_arg(std::string& buf, const AclMaybeTensorRef& t) {
-    const uint8_t defined = t.defined ? 1 : 0;
-    buf.append(reinterpret_cast<const char*>(&defined), 1);
-    if (t.defined) append_arg(buf, t.tensor);
+    if (!t.defined) {
+        buf.append(",", 1);
+        return;
+    }
+    append_arg(buf, t.tensor);
 }
 inline void append_arg(std::string& buf, const AclMaybeScalarRef& s) {
-    const uint8_t defined = s.defined ? 1 : 0;
-    buf.append(reinterpret_cast<const char*>(&defined), 1);
     if (s.defined) append_arg(buf, s.scalar);
 }
 inline void append_arg(std::string& buf, int64_t v) {
