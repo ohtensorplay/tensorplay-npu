@@ -176,6 +176,17 @@ Tensor diagonal_kernel(const Tensor& self, int64_t offset, int64_t dim1, int64_t
     return self.as_strided(sizes, strides, view_offset);
 }
 
+// -- linalg_diagonal --------------------------------------------------------
+
+// The same view as `diagonal`, restricted to matrix axes: the two named axes
+// are walked together and their diagonal becomes the last dimension.  Nothing
+// moves on the device, so the result is a view of the input.
+Tensor linalg_diagonal_kernel(const Tensor& A, int64_t offset, int64_t dim1,
+                              int64_t dim2) {
+    TP_CHECK(A.dim() >= 2, "linalg.diagonal expects tensors with at least 2 dimensions");
+    return diagonal_kernel(A, offset, dim1, dim2);
+}
+
 // -- tril / triu ------------------------------------------------------------
 
 Tensor tril_kernel(const Tensor& self, int64_t diagonal) {
@@ -1596,6 +1607,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUShapeKernels) {
     m.impl("vander", static_cast<sig::vander*>(&vander_kernel));
     m.impl("linalg_vander", static_cast<sig::linalg_vander*>(&linalg_vander_kernel));
     m.impl("diagonal", static_cast<sig::diagonal*>(&diagonal_kernel));
+    m.impl("linalg_diagonal", static_cast<sig::linalg_diagonal*>(&linalg_diagonal_kernel));
     m.impl("tril", static_cast<sig::tril*>(&tril_kernel));
     m.impl("triu", static_cast<sig::triu*>(&triu_kernel));
     m.impl("roll", static_cast<sig::roll*>(&roll_kernel));

@@ -94,6 +94,6 @@ def test_draws_advance_and_reseed():
 def test_dropout_mask_advances():
     tp.manual_seed(9)
     x = tp.zeros(256, 256, dtype=tp.float32).to("npu")
-    _, first = tp._C.native_dropout(x, 0.5)
-    _, second = tp._C.native_dropout(x, 0.5)
+    _, first = tp._C.native_dropout(x, 0.5, True)
+    _, second = tp._C.native_dropout(x, 0.5, True)
     assert not first.cpu().equal(second.cpu()), "the mask repeats across launches"

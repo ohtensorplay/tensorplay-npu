@@ -92,3 +92,22 @@ def test_linalg_polar(shape):
     want_u, want_h = tp._C.linalg_polar(a)
     close(got_u, want_u, 1e-4, "linalg_polar U")
     close(got_h, want_h, 1e-4, "linalg_polar H")
+
+
+@pytest.mark.parametrize("offset", [0, 1, -1])
+@pytest.mark.parametrize("dim1,dim2", [(-2, -1), (0, 2), (2, 0)])
+def test_linalg_diagonal(offset, dim1, dim2):
+    x = rand(3, 4, 5, seed=8)
+    got = tp.linalg_diagonal(x.to("npu"), offset=offset, dim1=dim1, dim2=dim2)
+    want = tp.linalg_diagonal(x, offset=offset, dim1=dim1, dim2=dim2)
+    assert got.device.type == "npu", got.device
+    assert tuple(got.shape) == tuple(want.shape), (tuple(got.shape), tuple(want.shape))
+    assert got.cpu().equal(want)
+
+
+def test_linalg_diagonal_errors():
+    x = tp.zeros(3, 4)
+    with pytest.raises(RuntimeError):
+        tp.linalg_diagonal(x.to("npu"), dim1=1, dim2=1)
+    with pytest.raises(RuntimeError):
+        tp.linalg_diagonal(tp.zeros(4).to("npu"))

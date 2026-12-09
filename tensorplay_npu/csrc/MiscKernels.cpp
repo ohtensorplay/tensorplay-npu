@@ -545,6 +545,28 @@ Tensor corrcoef_kernel(const Tensor& self) {
     return out.device().is_privateuse1() ? out : host();
 }
 
+// -- assertion predicates ----------------------------------------------------
+
+// The predicate is a single element and deciding it requires the value on the
+// host, so these run through the host kernels; the transfer is one element.
+void assert_async_kernel(const Tensor& self) {
+    cpu_fallback::Kernel<"_assert_async", sig::_assert_async>::call(self);
+}
+
+void assert_async_msg_kernel(const Tensor& self, const ::std::string& assert_msg) {
+    cpu_fallback::Kernel<"_assert_async.msg", sig::_assert_async__msg>::call(
+        self, assert_msg);
+}
+
+// Checks the predicate, then hands back an untouched copy of the token the
+// caller chains the check behind.
+Tensor functional_assert_async_msg_kernel(const Tensor& self,
+                                          const ::std::string& assert_msg,
+                                          const Tensor& dep_token) {
+    assert_async_msg_kernel(self, assert_msg);
+    return dep_token.clone();
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMiscKernels) {
@@ -566,6 +588,10 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMiscKernels) {
     m.impl("isreal", static_cast<sig::isreal*>(&isreal_kernel));
     m.impl("cov", static_cast<sig::cov*>(&cov_kernel));
     m.impl("corrcoef", static_cast<sig::corrcoef*>(&corrcoef_kernel));
+    m.impl("_assert_async", static_cast<sig::_assert_async*>(&assert_async_kernel));
+    m.impl("_assert_async.msg", static_cast<sig::_assert_async__msg*>(&assert_async_msg_kernel));
+    m.impl("_functional_assert_async.msg",
+           static_cast<sig::_functional_assert_async__msg*>(&functional_assert_async_msg_kernel));
 }
 
 } // namespace npu
