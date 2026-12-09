@@ -1,7 +1,7 @@
 // Random operators through the Ascend operator library:
 // rand, randn, randint, randint_like, randperm, multinomial, bernoulli,
-// bernoulli.p, bernoulli_, normal_, uniform_, random_, exponential_, the
-// dropout family and its backward passes.
+// bernoulli.p, bernoulli_, normal_, uniform_, random_, exponential_, cauchy_,
+// geometric_, log_normal_, the dropout family and its backward passes.
 
 #include <cmath>
 #include <optional>
@@ -23,9 +23,19 @@ namespace {
 
 namespace sig = kernel_signatures;
 
-// Default seed for NPU random operators.
-constexpr int64_t kDefaultSeed = 67280421310721ULL;
-constexpr int64_t kDefaultOffset = 0;
+// The position one launch reads in the random stream.  The seed comes from the
+// active generator and the offset is drawn from the same state, so successive
+// launches see different positions of a seeded stream and a reseed re-anchors
+// every later draw.
+struct StreamPosition {
+    uint64_t seed;
+    uint64_t offset;
+};
+
+StreamPosition stream_position(const ::std::optional<Generator>& generator) {
+    Generator gen = generator.value_or(default_generator());
+    return {static_cast<uint64_t>(gen.current_seed()), gen.random64()};
+}
 
 // -- rand (uniform [0, 1)) ---------------------------------------------------
 
@@ -47,7 +57,8 @@ Tensor rand_kernel(const std::vector<int64_t>& size, ::std::optional<DType> dtyp
     AclArgs args;
     const AclTensorRef outr = args.tensor(out);
     // aclnnInplaceUniform: (selfRef, from, to, seed, offset) — in-place, no separate output.
-    rand_api().run(index, outr, 0.0, 1.0, kDefaultSeed, kDefaultOffset);
+    const StreamPosition rng = stream_position(::std::nullopt);
+    rand_api().run(index, outr, 0.0, 1.0, rng.seed, rng.offset);
     return out;
 }
 
@@ -71,7 +82,8 @@ Tensor randn_kernel(const std::vector<int64_t>& size, ::std::optional<DType> dty
     AclArgs args;
     const AclTensorRef outr = args.tensor(out);
     // aclnnInplaceNormal: (selfRef, mean, std, seed, offset) — in-place.
-    randn_api().run(index, outr, 0.0f, 1.0f, kDefaultSeed, kDefaultOffset);
+    const StreamPosition rng = stream_position(::std::nullopt);
+    randn_api().run(index, outr, 0.0f, 1.0f, rng.seed, rng.offset);
     return out;
 }
 
@@ -112,7 +124,8 @@ Tensor randint_kernel(int64_t low, int64_t high, const std::vector<int64_t>& siz
     AclArgs args;
     const AclTensorRef outr = args.tensor(out);
     // aclnnInplaceRandom: (selfRef, from, to, seed, offset) — in-place.
-    randint_api().run(index, outr, low, high, kDefaultSeed, kDefaultOffset);
+    const StreamPosition rng = stream_position(::std::nullopt);
+    randint_api().run(index, outr, low, high, rng.seed, rng.offset);
     return out;
 }
 
@@ -146,7 +159,8 @@ Tensor randperm_kernel(int64_t n, DType dtype, ::std::optional<Device> device) {
     AclArgs args;
     const AclTensorRef outr = args.tensor(out);
     // aclnnRandperm: (n, seed, offset, out).
-    randperm_api().run(index, n, kDefaultSeed, kDefaultOffset, outr);
+    const StreamPosition rng = stream_position(::std::nullopt);
+    randperm_api().run(index, n, rng.seed, rng.offset, outr);
     return out;
 }
 
@@ -177,8 +191,8 @@ Tensor multinomial_kernel(const Tensor& self, int64_t num_samples, bool replacem
     const AclTensorRef selfr = args.tensor(self);
     const AclTensorRef outr = args.tensor(out);
     // aclnnMultinomial: (self, numsamples, replacement, seed, offset, out).
-    multinomial_api().run(index, selfr, num_samples, replacement, kDefaultSeed, kDefaultOffset,
-                          outr);
+    const StreamPosition rng = stream_position(generator);
+    multinomial_api().run(index, selfr, num_samples, replacement, rng.seed, rng.offset, outr);
     return out;
 }
 
@@ -220,7 +234,8 @@ Tensor bernoulli_kernel(const Tensor& self, ::std::optional<Generator> generator
     const AclTensorRef probs = args.tensor(self);
     const AclTensorRef outr = args.tensor(out);
     // aclnnBernoulliTensor: (self, prob, seed, offset, out).
-    bernoulli_tensor_api().run(index, sr, probs, kDefaultSeed, kDefaultOffset, outr);
+    const StreamPosition rng = stream_position(generator);
+    bernoulli_tensor_api().run(index, sr, probs, rng.seed, rng.offset, outr);
     return out;
 }
 
@@ -238,7 +253,8 @@ Tensor bernoulli_p_kernel(const Tensor& self, double p, ::std::optional<Generato
     AclArgs args;
     const AclTensorRef sr = args.tensor(self);
     const AclTensorRef outr = args.tensor(out);
-    bernoulli_api().run(index, sr, args.scalar(p, dtype), kDefaultSeed, kDefaultOffset, outr);
+    const StreamPosition rng = stream_position(generator);
+    bernoulli_api().run(index, sr, args.scalar(p, dtype), rng.seed, rng.offset, outr);
     return out;
 }
 
@@ -256,8 +272,8 @@ Tensor& bernoulli_float_kernel(Tensor& self, double p, ::std::optional<Generator
     AclArgs args;
     const AclTensorRef sr = args.tensor(self);
     // aclnnInplaceBernoulli: (selfRef, prob, seed, offset).
-    bernoulli_inplace_api().run(index, sr, args.scalar(p, self.dtype()), kDefaultSeed,
-                                kDefaultOffset);
+    const StreamPosition rng = stream_position(generator);
+    bernoulli_inplace_api().run(index, sr, args.scalar(p, self.dtype()), rng.seed, rng.offset);
     return self;
 }
 
@@ -276,7 +292,8 @@ Tensor& bernoulli_tensor_inplace_kernel(Tensor& self, const Tensor& p,
     const AclTensorRef sr = args.tensor(self);
     const AclTensorRef pr = args.tensor(p);
     // aclnnInplaceBernoulliTensor: (selfRef, prob, seed, offset).
-    bernoulli_tensor_inplace_api().run(index, sr, pr, kDefaultSeed, kDefaultOffset);
+    const StreamPosition rng = stream_position(generator);
+    bernoulli_tensor_inplace_api().run(index, sr, pr, rng.seed, rng.offset);
     return self;
 }
 
@@ -293,8 +310,9 @@ Tensor& normal___kernel(Tensor& self, double mean, double std,
     AclArgs args;
     const AclTensorRef sr = args.tensor(self);
     // aclnnInplaceNormal: (selfRef, mean, std, seed, offset) — in-place.
-    randn_api().run(index, sr, static_cast<float>(mean), static_cast<float>(std),
-                    kDefaultSeed, kDefaultOffset);
+    const StreamPosition rng = stream_position(generator);
+    randn_api().run(index, sr, static_cast<float>(mean), static_cast<float>(std), rng.seed,
+                    rng.offset);
     return self;
 }
 
@@ -311,7 +329,8 @@ Tensor& uniform___kernel(Tensor& self, double from, double to,
     AclArgs args;
     const AclTensorRef sr = args.tensor(self);
     // aclnnInplaceUniform: (selfRef, from, to, seed, offset) — in-place.
-    rand_api().run(index, sr, from, to, kDefaultSeed, kDefaultOffset);
+    const StreamPosition rng = stream_position(generator);
+    rand_api().run(index, sr, from, to, rng.seed, rng.offset);
     return self;
 }
 
@@ -326,7 +345,8 @@ Tensor& random___kernel(Tensor& self, ::std::optional<Generator> generator) {
     if (self.numel() == 0) return self;
     AclArgs args;
     const AclTensorRef sr = args.tensor(self);
-    rand_api().run(index, sr, 0.0, 1.0, kDefaultSeed, kDefaultOffset);
+    const StreamPosition rng = stream_position(generator);
+    rand_api().run(index, sr, 0.0, 1.0, rng.seed, rng.offset);
     return self;
 }
 
@@ -360,6 +380,85 @@ Tensor& exponential_kernel(Tensor& self, double lambd, ::std::optional<Generator
     self.clamp_max_(Scalar(below_one));
     self.log_();
     self.mul_(Scalar(-1.0 / lambd));
+    return self;
+}
+
+// -- cauchy_ ----------------------------------------------------------------
+
+// A uniform draw mapped through the inverse distribution function.  The
+// tangent is unbounded as the draw reaches either end of the unit interval, so
+// the draw is held one step inside it, at the spacing the element type has
+// just below one.
+Tensor& cauchy_kernel(Tensor& self, double median, double sigma,
+                      ::std::optional<Generator> generator) {
+    if (!(sigma > 0.0)) {
+        TP_THROW(RuntimeError, "cauchy_ expects sigma > 0.0, but found sigma=", sigma);
+    }
+    if (self.numel() == 0) return self;
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        !rand_api().valid()) {
+        return cpu_fallback::Kernel<"cauchy_", sig::cauchy_>::call(self, median, sigma, generator);
+    }
+    const double inside = self.dtype() == DType::Float16   ? 0x1p-11
+                          : self.dtype() == DType::BFloat16 ? 0x1p-8
+                                                            : 0x1p-24;
+    uniform___kernel(self, 0.0, 1.0, generator);
+    self.clamp_min_(Scalar(inside));
+    self.clamp_max_(Scalar(1.0 - inside));
+    self.sub_(Scalar(0.5));
+    self.mul_(Scalar(3.14159265358979323846));
+    self.tan_();
+    self.mul_(Scalar(sigma));
+    self.add_(Scalar(median));
+    return self;
+}
+
+// -- geometric_ -------------------------------------------------------------
+
+// The trial count up to the first success, from the inverse distribution
+// function: the ceiling of the log draw over the log of the failure
+// probability.  A draw of zero would make the logarithm unbounded, so it is
+// held at the smallest positive value this width can hold.
+Tensor& geometric_kernel(Tensor& self, double p, ::std::optional<Generator> generator) {
+    if (!(0.0 < p && p < 1.0)) {
+        TP_THROW(RuntimeError, "geometric_ expects p to be in (0, 1), but got p=", p);
+    }
+    if (self.numel() == 0) return self;
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        !rand_api().valid()) {
+        return cpu_fallback::Kernel<"geometric_", sig::geometric_>::call(self, p, generator);
+    }
+    const double smallest = self.dtype() == DType::Float16 ? 0x1p-24 : 0x1p-126;
+    uniform___kernel(self, 0.0, 1.0, generator);
+    self.clamp_min_(Scalar(smallest));
+    self.log_();
+    self.mul_(Scalar(1.0 / std::log1p(-p)));
+    self.ceil_();
+    return self;
+}
+
+// -- log_normal_ ------------------------------------------------------------
+
+// The exponential of a normal draw, so the parameters describe the underlying
+// normal and the element type only carries the result.
+Tensor& log_normal_kernel(Tensor& self, double mean, double std,
+                          ::std::optional<Generator> generator) {
+    if (!(std > 0.0)) {
+        TP_THROW(RuntimeError, "log_normal_ expects std > 0.0, but found std=", std);
+    }
+    if (self.numel() == 0) return self;
+    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
+        !randn_api().valid()) {
+        return cpu_fallback::Kernel<"log_normal_", sig::log_normal_>::call(self, mean, std,
+                                                                          generator);
+    }
+    const int index = index_of(self.device());
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const StreamPosition rng = stream_position(generator);
+    randn_api().run(index, sr, static_cast<float>(mean), static_cast<float>(std), rng.seed,
+                    rng.offset);
+    self.exp_();
     return self;
 }
 
@@ -544,6 +643,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPURandomKernels) {
     m.impl("uniform_", static_cast<sig::uniform_*>(&uniform___kernel));
     m.impl("random_", static_cast<sig::random_*>(&random___kernel));
     m.impl("exponential_", static_cast<sig::exponential_*>(&exponential_kernel));
+    m.impl("cauchy_", static_cast<sig::cauchy_*>(&cauchy_kernel));
+    m.impl("geometric_", static_cast<sig::geometric_*>(&geometric_kernel));
+    m.impl("log_normal_", static_cast<sig::log_normal_*>(&log_normal_kernel));
     m.impl("native_dropout", static_cast<sig::native_dropout*>(&native_dropout_kernel));
     m.impl("native_feature_dropout",
            static_cast<sig::native_feature_dropout*>(&native_feature_dropout_kernel));

@@ -255,6 +255,7 @@ inline void hash_arg(uint64_t& h, const AclTensorListRef& l) {
 
 inline void hash_arg(uint64_t& h, int64_t v) { hash_mix(h, static_cast<uint64_t>(v)); }
 inline void hash_arg(uint64_t& h, int32_t v) { hash_mix(h, static_cast<uint64_t>(v)); }
+inline void hash_arg(uint64_t& h, uint64_t v) { hash_mix(h, v); }
 inline void hash_arg(uint64_t& h, bool v) { hash_mix(h, v ? 1u : 0u); }
 inline void hash_arg(uint64_t& h, double v) {
     uint64_t bits = 0;
