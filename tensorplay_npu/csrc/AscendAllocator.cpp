@@ -109,6 +109,13 @@ struct DevicePool {
     std::vector<std::unique_ptr<Segment>> segments;
     std::vector<Pending> pending;
     MemoryStats stats;
+    // Best-fit index over the free blocks of every segment, one multimap per
+    // (stream, pool class) because a block is only reusable on its own stream.
+    // Without it each request walked every segment and block, which is what
+    // made a cached allocation cost several microseconds as soon as a workload
+    // had split a few hundred segments.
+    using FreeEntries = std::multimap<size_t, std::pair<Segment*, size_t>>;
+    std::map<std::pair<aclrtStream, bool>, FreeEntries> free;
 };
 
 // Add ``value`` (negative for a decrease) to one metric of one pool, keeping
@@ -225,10 +232,10 @@ private:
         const bool small = is_small_request(size);
         drain(pool);
 
-        if (Segment* seg = find_free(pool, s, small, size)) {
-            size_t offset = 0;
-            reserve(pool, size, requested, *seg, offset);
-            Handle* handle = make_handle(index, requested, *seg, offset);
+        std::pair<Segment*, size_t> slot = find_free(pool, s, small, size);
+        if (slot.first != nullptr) {
+            reserve(pool, size, requested, *slot.first, slot.second);
+            Handle* handle = make_handle(index, requested, *slot.first, slot.second);
             live_[block_ptr(*handle)] = handle;
             return handle;
         }
@@ -261,55 +268,54 @@ private:
         bump(pool.stats, small, &PoolStats::reserved_bytes,
              static_cast<int64_t>(seg_size));
 
-        size_t offset = 0;
-        reserve(pool, size, requested, seg, offset);
+        reserve(pool, size, requested, seg, 0);
         pool.segments.push_back(std::move(owned));
-        Handle* handle = make_handle(index, requested, seg, offset);
+        Handle* handle = make_handle(index, requested, seg, 0);
         live_[block_ptr(*handle)] = handle;
         return handle;
     }
 
-    // Best-fit free block of the segment set ``(device, stream, pool)`` large
-    // enough for ``size``; null when none is.
-    static Segment* find_free(DevicePool& pool, aclrtStream s, bool small, size_t size) {
-        Segment* best = nullptr;
-        size_t best_size = 0;
-        for (auto& owned : pool.segments) {
-            Segment& seg = *owned;
-            if (seg.stream != s || seg.small != small) continue;
-            for (auto& [offset, block] : seg.blocks) {
-                if (!block.free || block.size < size) continue;
-                if (best == nullptr || block.size < best_size) {
-                    best = &seg;
-                    best_size = block.size;
-                }
+    static void index_add(DevicePool& pool, Segment& seg, size_t offset, size_t size) {
+        pool.free[{seg.stream, seg.small}].emplace(size, std::make_pair(&seg, offset));
+    }
+
+    static void index_erase(DevicePool& pool, Segment& seg, size_t offset, size_t size) {
+        auto kit = pool.free.find({seg.stream, seg.small});
+        if (kit == pool.free.end()) return;
+        auto range = kit->second.equal_range(size);
+        for (auto it = range.first; it != range.second; ++it) {
+            if (it->second.first == &seg && it->second.second == offset) {
+                kit->second.erase(it);
+                return;
             }
         }
-        return best;
+    }
+
+    // Smallest free block of the ``(stream, pool class)`` set that fits
+    // ``size``; {nullptr, 0} when none is.
+    static std::pair<Segment*, size_t> find_free(DevicePool& pool, aclrtStream s, bool small,
+                                                 size_t size) {
+        auto kit = pool.free.find({s, small});
+        if (kit == pool.free.end()) return {nullptr, 0};
+        auto it = kit->second.lower_bound(size);
+        if (it == kit->second.end()) return {nullptr, 0};
+        return it->second;
     }
 
     // Turn the free block at ``offset`` into a live block of ``size`` bytes,
     // splitting off the remainder when it is worth keeping.
     static void reserve(DevicePool& pool, size_t size, size_t requested, Segment& seg,
-                        size_t& offset) {
-        auto it = seg.blocks.begin();
-        size_t best_size = SIZE_MAX;
-        for (auto candidate = seg.blocks.begin(); candidate != seg.blocks.end(); ++candidate) {
-            const Block& block = candidate->second;
-            if (!block.free || block.size < size) continue;
-            if (block.size < best_size) {
-                best_size = block.size;
-                it = candidate;
-            }
-        }
-        offset = it->first;
+                        size_t offset) {
+        auto it = seg.blocks.find(offset);
         Block& block = it->second;
         const size_t remaining = block.size - size;
         const bool split = seg.small ? remaining >= kMinBlockSize
                                      : remaining > kSmallSize;
+        index_erase(pool, seg, offset, block.size);
         if (split) {
             block.size = size;
             seg.blocks.emplace(offset + size, Block{remaining, true, 0});
+            index_add(pool, seg, offset + size, remaining);
         }
         block.free = false;
         block.requested = requested;
@@ -396,7 +402,7 @@ private:
         Block& block = seg->blocks.at(handle->offset);
         block.free = true;
         block.requested = 0;
-        merge_free(*seg, handle->offset);
+        merge_free(pool, *seg, handle->offset);
         refresh_segment(pool, *seg);
     }
 
@@ -422,22 +428,28 @@ private:
         }
     }
 
-    // Coalesce the free block at ``offset`` with a free neighbour.
-    static void merge_free(Segment& seg, size_t offset) {
+    // Coalesce the free block at ``offset`` with a free neighbour, moving the
+    // merged block's index entry with it.
+    static void merge_free(DevicePool& pool, Segment& seg, size_t offset) {
         auto it = seg.blocks.find(offset);
         auto next = std::next(it);
         if (next != seg.blocks.end() && next->first == offset + it->second.size &&
             next->second.free) {
+            index_erase(pool, seg, next->first, next->second.size);
             it->second.size += next->second.size;
             seg.blocks.erase(next);
         }
         if (it != seg.blocks.begin()) {
             auto prev = std::prev(it);
             if (prev->first + prev->second.size == it->first && prev->second.free) {
+                index_erase(pool, seg, prev->first, prev->second.size);
                 prev->second.size += it->second.size;
                 seg.blocks.erase(it);
+                index_add(pool, seg, prev->first, prev->second.size);
+                return;
             }
         }
+        index_add(pool, seg, it->first, it->second.size);
     }
 
     // Bring a segment's contribution to its pool's counters up to date after
@@ -494,6 +506,17 @@ private:
                  -static_cast<int64_t>(seg.size));
             aclrtFree(seg.base);
             it = pool.segments.erase(it);
+        }
+        rebuild_index(pool);
+    }
+
+    // Rebuild the best-fit index from the segments that remain.
+    static void rebuild_index(DevicePool& pool) {
+        pool.free.clear();
+        for (auto& owned : pool.segments) {
+            for (auto& [offset, block] : owned->blocks) {
+                if (block.free) index_add(pool, *owned, offset, block.size);
+            }
         }
     }
 
