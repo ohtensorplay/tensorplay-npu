@@ -1561,46 +1561,65 @@ std::tuple<Tensor, Tensor> max_pool1d_indices_kernel(const Tensor& input,
 // -- adaptive pooling in three dimensions ------------------------------------
 
 // The device body both three-dimensional average-pool spellings share; the
-// caller supplies its own host fallback.
+// caller supplies its own host fallback.  The device operator pools a batched
+// operand and an unbatched one alike, so the four-dimensional form is given a
+// leading extent of one and its result narrowed back.
 std::optional<Tensor> adaptive_avg_pool3d_on(const Tensor& input,
                                              const std::vector<int64_t>& output_size) {
     static const OpApi api("aclnnAdaptiveAvgPool3d");
-    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 5 ||
-        has_negative_stride(input) || output_size.size() != 3 || !api.valid()) {
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) ||
+        !(input.dim() == 5 || input.dim() == 4) || has_negative_stride(input) ||
+        output_size.size() != 3 || !api.valid()) {
         return std::nullopt;
     }
     const int index = index_of(input.device());
-    const std::vector<int64_t> sizes = adaptive_output_size(input, output_size);
-    Tensor out = empty_on({input.sizes()[0], input.sizes()[1], sizes[0], sizes[1], sizes[2]},
+    const bool unbatched = input.dim() == 4;
+    const Tensor x = unbatched
+        ? input.reshape({1, input.sizes()[0], input.sizes()[1], input.sizes()[2],
+                         input.sizes()[3]})
+        : input;
+    const std::vector<int64_t> sizes = adaptive_output_size(x, output_size);
+    Tensor out = empty_on({x.sizes()[0], x.sizes()[1], sizes[0], sizes[1], sizes[2]},
                           input.dtype(), index);
     if (out.numel() == 0) return out;
     AclArgs args;
-    const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCDHW);
+    const AclTensorRef ir = args.tensor_format(x, ACL_FORMAT_NCDHW);
     const AclIntArrayRef sr = args.ints(sizes);
     const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCDHW);
     api.run(index, ir, sr, outr);
-    return out;
+    if (!unbatched) return out;
+    return out.reshape({out.sizes()[1], out.sizes()[2], out.sizes()[3], out.sizes()[4]});
 }
 
 std::optional<Tensor> adaptive_avg_pool3d_backward_on(const Tensor& grad_output,
                                                       const Tensor& input) {
     static const OpApi api("aclnnAdaptiveAvgPool3dBackward");
-    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) || input.dim() != 5 ||
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) ||
+        !(input.dim() == 5 || input.dim() == 4) || input.dim() != grad_output.dim() ||
         has_negative_stride(input) || has_negative_stride(grad_output) ||
         grad_output.dtype() != input.dtype() || !api.valid()) {
         return std::nullopt;
     }
     const int index = index_of(input.device());
-    const Tensor dy = compute_operand(grad_output, input.dtype());
-    const Tensor x = compute_operand(input, input.dtype());
-    Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
+    const bool unbatched = input.dim() == 4;
+    // The device operator reads the same rank it is given, so the unbatched
+    // pair is lifted to the batched layout and the gradient narrowed back.
+    auto batched = [](const Tensor& t) {
+        return t.dim() == 4 ? t.reshape({1, t.sizes()[0], t.sizes()[1], t.sizes()[2],
+                                         t.sizes()[3]})
+                            : t;
+    };
+    const Tensor x = batched(input);
+    const Tensor dy = compute_operand(batched(grad_output), input.dtype());
+    Tensor dx = empty_on(x.sizes().vec(), input.dtype(), index);
     if (dx.numel() == 0) return dx;
     AclArgs args;
     const AclTensorRef dyr = args.tensor_format(dy, ACL_FORMAT_NCDHW);
     const AclTensorRef xr = args.tensor_format(x, ACL_FORMAT_NCDHW);
     const AclTensorRef dxr = args.tensor_format(dx, ACL_FORMAT_NCDHW);
     api.run(index, dyr, xr, dxr);
-    return dx;
+    if (!unbatched) return dx;
+    return dx.reshape({dx.sizes()[1], dx.sizes()[2], dx.sizes()[3], dx.sizes()[4]});
 }
 
 Tensor adaptive_avg_pool3d_kernel(const Tensor& input, const std::vector<int64_t>& output_size) {

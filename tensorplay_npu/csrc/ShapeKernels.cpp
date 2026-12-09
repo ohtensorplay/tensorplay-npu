@@ -900,34 +900,24 @@ Tensor diag_kernel(const Tensor& self, int64_t diagonal) {
     return out;
 }
 
+// The diagonal sum of a two-dimensional operand, square or not: the device
+// operator reads the main diagonal up to the shorter extent, so one launch
+// answers both shapes.  An integral operand is summed into the wider integer
+// the device operator reports, exactly as the summing reduction does.
 Tensor trace_kernel(const Tensor& self) {
     static const OpApi api("aclnnTrace");
     if (!on_device(self) || !api.valid() || self.dim() != 2) {
         return cpu_fallback::Kernel<"trace", sig::trace>::call(self);
     }
-    const int index = index_of(self.device());
-    if (self.size(0) != self.size(1)) {
-        // The operator carries a square operand's diagonal sum; a rectangular
-        // one is its diagonal reduced by a full sum, two passes.
-        static const OpApi sum_api("aclnnReduceSum");
-        const Tensor diag = diagonal_kernel(self, 0, 0, 1);
-        if (!diag.device().is_privateuse1() || !sum_api.valid() || diag.numel() == 0) {
-            return cpu_fallback::Kernel<"trace", sig::trace>::call(self);
-        }
-        aclDataType acl_out = ACL_DT_UNDEFINED;
-        if (!acl_dtype_of(diag.dtype(), &acl_out)) {
-            return cpu_fallback::Kernel<"trace", sig::trace>::call(self);
-        }
-        Tensor total = empty_on({}, diag.dtype(), index);
-        AclArgs sum_args;
-        const AclTensorRef dr = sum_args.tensor(diag);
-        const AclIntArrayRef axes = sum_args.ints({0});
-        const AclTensorRef tr = sum_args.tensor_0d(total);
-        sum_api.run(index, dr, axes, false, acl_out, tr);
-        return total;
+    const DType dtype = self.dtype();
+    const bool float_total = is_native_float(dtype);
+    if (!float_total && !(isIntegralType(dtype, true) || dtype == DType::Bool)) {
+        return cpu_fallback::Kernel<"trace", sig::trace>::call(self);
     }
+    const int index = index_of(self.device());
+    const DType out_dtype = float_total ? dtype : DType::Int64;
     const Tensor x = dense(self);
-    Tensor out = empty_on({}, self.dtype(), index);
+    Tensor out = empty_on({}, out_dtype, index);
     AclArgs args;
     const AclTensorRef xr = args.tensor(x);
     const AclTensorRef outr = args.tensor_0d(out);
