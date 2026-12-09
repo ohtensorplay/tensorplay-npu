@@ -1,0 +1,1097 @@
+operator,family,status,tp_ms,reference_ms,speedup,match
+__iand__.Scalar,BinaryKernels,unpaired (bad inputs),,,,
+__iand__.Tensor,BinaryKernels,unpaired (no reference),,,,
+__ilshift__.Scalar,BinaryKernels,unpaired (bad inputs),,,,
+__ilshift__.Tensor,BinaryKernels,unpaired (no reference),,,,
+__ior__.Scalar,BinaryKernels,unpaired (bad inputs),,,,
+__ior__.Tensor,BinaryKernels,unpaired (no reference),,,,
+__irshift__.Scalar,BinaryKernels,unpaired (bad inputs),,,,
+__irshift__.Tensor,BinaryKernels,unpaired (no reference),,,,
+__ixor__.Scalar,BinaryKernels,unpaired (bad inputs),,,,
+__ixor__.Tensor,BinaryKernels,unpaired (no reference),,,,
+__lshift__.Scalar,BinaryKernels,unpaired (bad inputs),,,,
+__lshift__.Tensor,BinaryKernels,measured,0.039075,0.050443,1.2909,pass
+__rshift__.Scalar,BinaryKernels,unpaired (bad inputs),,,,
+__rshift__.Tensor,BinaryKernels,measured,0.039658,0.051488,1.2983,pass
+_adaptive_avg_pool2d,ConvPoolKernels,measured,0.054244,0.033688,0.6210,pass
+_adaptive_avg_pool2d_backward,ConvPoolKernels,measured,0.058701,0.034921,0.5949,pass
+_adaptive_avg_pool3d,ConvPoolKernels,measured,0.194770,0.027936,0.1434,pass
+_adaptive_avg_pool3d_backward,ConvPoolKernels,measured,0.197662,0.026359,0.1334,pass
+_alpha_dropout_backward,RandomKernels,unpaired (no reference),,,,
+_aminmax,ReduceKernels,measured,0.025535,0.027425,1.0740,pass
+_aminmax.dim,ReduceKernels,measured,0.030194,0.030290,1.0032,pass
+_amp_foreach_non_finite_check_and_unscale_,ForeachKernels,unpaired (bad inputs),,,,
+_amp_update_scale_,AmpKernels,measured,0.017627,0.028114,1.5949,pass
+_assert_async,MiscKernels,measured,0.035377,0.050124,1.4168,pass
+_assert_async.msg,MiscKernels,unpaired (tp failed),,,,
+_cholesky_solve_helper,MatmulKernels,unpaired (bad inputs),,,,
+_choose_qparams_per_tensor,QuantizerKernels,measured,0.161588,0.172792,1.0693,pass
+_chunk_cat,ShapeKernels,unpaired (tp failed),,,,
+_coalesce,SparseKernels,unpaired (bad inputs),,,,
+_compute_linear_combination,MatmulKernels,unpaired (bad inputs),,,,
+_conv_depthwise2d,ConvPoolKernels,unpaired (bad inputs),,,,
+_convert_indices_from_coo_to_csr,SelectKernels,unpaired (bad inputs),,,,
+_ctc_loss,LossKernels,unpaired (bad inputs),,,,
+_cummax_helper,IndexKernels,measured,0.029316,0.032230,1.0994,pass
+_cummin_helper,IndexKernels,measured,0.055718,0.040077,0.7193,pass
+_cumulative_trapezoid_backward,MiscKernels,unpaired (no reference),,,,
+_empty_affine_quantized,QuantizerKernels,unpaired (bad inputs),,,,
+_empty_per_channel_affine_quantized,QuantizerKernels,unpaired (bad inputs),,,,
+_fake_quantize_per_tensor_affine_cachemask_tensor_qparams,FakeQuantKernels,unpaired (bad inputs),,,,
+_feature_dropout_backward,RandomKernels,unpaired (no reference),,,,
+_foreach_,ForeachKernels,unpaired (no reference),,,,
+_foreach_add.List,ForeachKernels,measured,0.110176,0.121390,1.1018,pass
+_foreach_add.Scalar,ForeachKernels,measured,0.029067,0.036760,1.2647,pass
+_foreach_add.ScalarList,ForeachKernels,measured,0.061987,0.058553,0.9446,pass
+_foreach_add.Tensor,ForeachKernels,unpaired (bad inputs),,,,
+_foreach_add_.List,ForeachKernels,measured,0.087588,0.098740,1.1273,pass
+_foreach_add_.Scalar,ForeachKernels,measured,0.020282,0.022045,1.0869,pass
+_foreach_add_.ScalarList,ForeachKernels,measured,0.049640,0.038951,0.7847,pass
+_foreach_add_.Tensor,ForeachKernels,unpaired (bad inputs),,,,
+_foreach_addcdiv.Scalar,ForeachKernels,measured,0.082564,0.044953,0.5445,pass
+_foreach_addcdiv.ScalarList,ForeachKernels,measured,0.064365,0.060792,0.9445,pass
+_foreach_addcdiv.Tensor,ForeachKernels,unpaired (bad inputs),,,,
+_foreach_addcdiv_.Scalar,ForeachKernels,measured,0.050997,0.028015,0.5493,pass
+_foreach_addcdiv_.ScalarList,ForeachKernels,measured,0.050106,0.037919,0.7568,pass
+_foreach_addcdiv_.Tensor,ForeachKernels,unpaired (bad inputs),,,,
+_foreach_addcmul.Scalar,ForeachKernels,measured,0.084202,0.045802,0.5440,pass
+_foreach_addcmul.ScalarList,ForeachKernels,measured,0.064379,0.058281,0.9053,pass
+_foreach_addcmul.Tensor,ForeachKernels,unpaired (bad inputs),,,,
+_foreach_addcmul_.Scalar,ForeachKernels,measured,0.049933,0.028125,0.5633,pass
+_foreach_addcmul_.ScalarList,ForeachKernels,measured,0.049467,0.034128,0.6899,pass
+_foreach_addcmul_.Tensor,ForeachKernels,unpaired (bad inputs),,,,
+_foreach_clamp_max.List,ForeachKernels,measured,0.104864,0.064727,0.6172,pass
+_foreach_clamp_max.Scalar,ForeachKernels,measured,0.030520,0.040825,1.3377,pass
+_foreach_clamp_max.ScalarList,ForeachKernels,measured,0.060711,0.066000,1.0871,pass
+_foreach_clamp_max_.List,ForeachKernels,measured,0.062564,0.048368,0.7731,pass
+_foreach_clamp_max_.Scalar,ForeachKernels,measured,0.033272,0.025225,0.7581,pass
+_foreach_clamp_max_.ScalarList,ForeachKernels,measured,0.027881,0.048114,1.7257,pass
+_foreach_clamp_min.List,ForeachKernels,measured,0.105137,0.065021,0.6184,pass
+_foreach_clamp_min.Scalar,ForeachKernels,measured,0.030247,0.041155,1.3606,pass
+_foreach_clamp_min.ScalarList,ForeachKernels,measured,0.061348,0.065690,1.0708,pass
+_foreach_clamp_min_.List,ForeachKernels,measured,0.063801,0.048692,0.7632,pass
+_foreach_clamp_min_.Scalar,ForeachKernels,measured,0.033551,0.025246,0.7524,pass
+_foreach_clamp_min_.ScalarList,ForeachKernels,measured,0.027250,0.047987,1.7610,pass
+_foreach_clone,ForeachKernels,unpaired (no reference),,,,
+_foreach_copy,ForeachKernels,measured,0.084856,0.207552,2.4459,pass
+_foreach_copy_,ForeachKernels,measured,0.015830,0.095774,6.0501,pass
+_foreach_div.List,ForeachKernels,measured,0.190109,0.116073,0.6106,pass
+_foreach_div.Scalar,ForeachKernels,measured,0.161003,0.117888,0.7322,pass
+_foreach_div.ScalarList,ForeachKernels,measured,0.039526,0.060386,1.5278,pass
+_foreach_div.Tensor,ForeachKernels,unpaired (bad inputs),,,,
+_foreach_div_.List,ForeachKernels,measured,0.136090,0.092593,0.6804,pass
+_foreach_div_.Scalar,ForeachKernels,measured,0.119349,0.095665,0.8016,pass
+_foreach_div_.ScalarList,ForeachKernels,measured,0.026563,0.039612,1.4913,pass
+_foreach_div_.Tensor,ForeachKernels,unpaired (bad inputs),,,,
+_foreach_lerp.List,ForeachKernels,measured,0.168239,0.134556,0.7998,pass
+_foreach_lerp.Scalar,ForeachKernels,measured,0.117804,0.136508,1.1588,pass
+_foreach_lerp.ScalarList,ForeachKernels,measured,0.146190,0.053413,0.3654,pass
+_foreach_lerp_.List,ForeachKernels,measured,0.121032,0.115808,0.9568,pass
+_foreach_lerp_.Scalar,ForeachKernels,measured,0.083191,0.117047,1.4070,pass
+_foreach_lerp_.ScalarList,ForeachKernels,measured,0.320904,0.028886,0.0900,pass
+_foreach_max,ForeachKernels,measured,0.049600,0.052556,1.0596,pass
+_foreach_maximum.List,ForeachKernels,measured,0.104666,0.066794,0.6382,pass
+_foreach_maximum.Scalar,ForeachKernels,measured,0.029680,0.040975,1.3805,pass
+_foreach_maximum.ScalarList,ForeachKernels,measured,0.063802,0.065238,1.0225,pass
+_foreach_maximum_.List,ForeachKernels,measured,0.065166,0.048503,0.7443,pass
+_foreach_maximum_.Scalar,ForeachKernels,measured,0.033986,0.024792,0.7295,pass
+_foreach_maximum_.ScalarList,ForeachKernels,measured,0.027826,0.047486,1.7065,pass
+_foreach_minimum.List,ForeachKernels,measured,0.101932,0.065814,0.6457,pass
+_foreach_minimum.Scalar,ForeachKernels,measured,0.030243,0.041114,1.3594,pass
+_foreach_minimum.ScalarList,ForeachKernels,measured,0.061798,0.066498,1.0761,pass
+_foreach_minimum_.List,ForeachKernels,measured,0.063926,0.047199,0.7383,pass
+_foreach_minimum_.Scalar,ForeachKernels,measured,0.033497,0.024822,0.7410,pass
+_foreach_minimum_.ScalarList,ForeachKernels,measured,0.028154,0.047506,1.6874,pass
+_foreach_mm,ForeachKernels,unpaired (no reference),,,,
+_foreach_mul.List,ForeachKernels,measured,0.166247,0.112843,0.6788,pass
+_foreach_mul.Scalar,ForeachKernels,measured,0.069580,0.038325,0.5508,pass
+_foreach_mul.ScalarList,ForeachKernels,measured,0.036330,0.058797,1.6184,pass
+_foreach_mul.Tensor,ForeachKernels,unpaired (bad inputs),,,,
+_foreach_mul_.List,ForeachKernels,measured,0.119106,0.091106,0.7649,pass
+_foreach_mul_.Scalar,ForeachKernels,measured,0.040360,0.020383,0.5050,pass
+_foreach_mul_.ScalarList,ForeachKernels,measured,0.028602,0.039511,1.3814,pass
+_foreach_mul_.Tensor,ForeachKernels,unpaired (bad inputs),,,,
+_foreach_neg,ForeachKernels,measured,0.031465,0.057423,1.8250,pass
+_foreach_neg_,ForeachKernels,measured,0.020983,0.040018,1.9072,pass
+_foreach_norm.Scalar,ForeachKernels,measured,0.092688,0.054824,0.5915,pass
+_foreach_pow.List,ForeachKernels,measured,0.106244,0.064091,0.6032,pass
+_foreach_pow.Scalar,ForeachKernels,measured,0.029915,0.040841,1.3652,pass
+_foreach_pow.ScalarAndTensor,ForeachKernels,measured,0.055530,0.061874,1.1143,pass
+_foreach_pow.ScalarList,ForeachKernels,measured,0.067416,0.064746,0.9604,pass
+_foreach_pow_.List,ForeachKernels,measured,0.056146,0.047410,0.8444,pass
+_foreach_pow_.Scalar,ForeachKernels,measured,0.020474,0.025454,1.2433,pass
+_foreach_pow_.ScalarList,ForeachKernels,measured,0.044602,0.046959,1.0528,pass
+_foreach_powsum.Scalar,ForeachKernels,unpaired (no reference),,,,
+_foreach_sqrt,ForeachKernels,measured,0.099087,0.118049,1.1914,pass
+_foreach_sqrt_,ForeachKernels,measured,0.075809,0.095432,1.2589,pass
+_foreach_sub.List,ForeachKernels,measured,0.034629,0.044941,1.2978,pass
+_foreach_sub.Scalar,ForeachKernels,measured,0.029874,0.039329,1.3165,pass
+_foreach_sub.ScalarList,ForeachKernels,measured,0.060332,0.063019,1.0445,pass
+_foreach_sub.Tensor,ForeachKernels,unpaired (no reference),,,,
+_foreach_sub_.List,ForeachKernels,measured,0.024841,0.029554,1.1897,pass
+_foreach_sub_.Scalar,ForeachKernels,measured,0.019882,0.024399,1.2272,pass
+_foreach_sub_.ScalarList,ForeachKernels,measured,0.047625,0.043385,0.9110,pass
+_foreach_sub_.Tensor,ForeachKernels,unpaired (no reference),,,,
+_foreach_zero_,ForeachKernels,measured,0.018559,0.039557,2.1315,pass
+_functional_assert_async.msg,MiscKernels,unpaired (bad inputs),,,,
+_fused_moving_avg_obs_fq_helper,FakeQuantKernels,unpaired (bad inputs),,,,
+_fused_rms_norm,NormalizationKernels,unpaired (bad inputs),,,,
+_fused_rms_norm_backward,NormalizationKernels,unpaired (bad inputs),,,,
+_index_put_impl_,IndexKernels,unpaired (bad inputs),,,,
+_linalg_svd,MatmulKernels,unpaired (bad inputs),,,,
+_linalg_svd.U,MatmulKernels,unpaired (bad inputs),,,,
+_local_scalar_dense,CopyKernels,measured,0.029636,0.032013,1.0802,pass
+_log_softmax,ReduceKernels,measured,0.018861,0.028025,1.4859,pass
+_log_softmax_backward_data,ReduceKernels,unpaired (tp failed),,,,
+_make_per_channel_quantized_tensor,QuantizerKernels,unpaired (bad inputs),,,,
+_make_per_tensor_quantized_tensor,QuantizerKernels,unpaired (bad inputs),,,,
+_nnz,SparseKernels,unpaired (bad inputs),,,,
+_prelu_kernel,ActivationKernels,measured,0.056094,0.019740,0.3519,pass
+_prelu_kernel_backward,ActivationKernels,measured,0.102596,0.033718,0.3286,pass
+_scaled_dot_product_attention_math,AttentionKernels,unpaired (tp failed),,,,
+_softmax,ReduceKernels,measured,0.019679,0.029582,1.5032,pass
+_softmax_backward_data,ReduceKernels,unpaired (tp failed),,,,
+_sparse_addmm,SparseKernels,unpaired (bad inputs),,,,
+_sparse_mm,SparseKernels,unpaired (bad inputs),,,,
+_sparse_mm.reduce,SparseKernels,unpaired (bad inputs),,,,
+_sparse_sum,SparseKernels,unpaired (bad inputs),,,,
+_sparse_sum.dim,SparseKernels,unpaired (bad inputs),,,,
+_sparse_sum.dim_dtype,SparseKernels,unpaired (bad inputs),,,,
+_sparse_sum.dtype,SparseKernels,unpaired (bad inputs),,,,
+_sparse_sum_backward,SparseKernels,unpaired (bad inputs),,,,
+_spdiags,SparseKernels,unpaired (bad inputs),,,,
+_sum_dim_backward,ReduceKernels,unpaired (no reference),,,,
+_to_sparse.sparse_dim,SparseKernels,unpaired (no reference),,,,
+_to_sparse_bsc,SparseKernels,unpaired (bad inputs),,,,
+_to_sparse_bsr,SparseKernels,unpaired (bad inputs),,,,
+_to_sparse_csc,SparseKernels,unpaired (no reference),,,,
+_transform_bias_rescale_qkv,AttentionKernels,unpaired (bad inputs),,,,
+_trapezoid_backward,MiscKernels,unpaired (no reference),,,,
+_unique,SelectKernels,measured,0.205244,0.219449,1.0692,pass
+_unique2,SelectKernels,measured,0.208492,0.226003,1.0840,pass
+_upsample_nearest_exact1d,ConvPoolKernels,measured,0.028488,0.027008,0.9480,pass
+_upsample_nearest_exact1d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+_upsample_nearest_exact2d,ConvPoolKernels,measured,0.062338,0.030472,0.4888,pass
+_upsample_nearest_exact2d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+_upsample_nearest_exact3d,ConvPoolKernels,unpaired (bad inputs),,,,
+_upsample_nearest_exact3d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+_version,ShapeKernels,unpaired (no reference),,,,
+abs,UnaryKernels,measured,0.020413,0.019841,0.9719,pass
+abs_,UnaryKernels,measured,0.012744,0.012009,0.9423,pass
+absolute,UnaryKernels,measured,0.018724,0.020405,1.0897,pass
+absolute_,UnaryKernels,measured,0.012609,0.013250,1.0509,pass
+acos,UnaryKernels,measured,0.019855,0.018299,0.9216,pass
+acos_,UnaryKernels,measured,0.012608,0.011473,0.9100,pass
+acosh,UnaryKernels,measured,0.019646,0.019003,0.9673,pass
+acosh_,UnaryKernels,measured,0.012431,0.011578,0.9314,pass
+adaptive_avg_pool1d,ConvPoolKernels,measured,0.063318,0.033371,0.5270,pass
+adaptive_avg_pool2d,ConvPoolKernels,measured,0.054961,0.031098,0.5658,pass
+adaptive_avg_pool2d_backward,ConvPoolKernels,unpaired (no reference),,,,
+adaptive_avg_pool3d,ConvPoolKernels,measured,0.052405,0.027367,0.5222,pass
+adaptive_avg_pool3d_backward,ConvPoolKernels,unpaired (tp failed),,,,
+adaptive_max_pool1d,ConvPoolKernels,unpaired (tp failed),,,,
+adaptive_max_pool2d,ConvPoolKernels,unpaired (tp failed),,,,
+adaptive_max_pool2d_backward,ConvPoolKernels,unpaired (tp failed),,,,
+adaptive_max_pool2d_with_indices,ConvPoolKernels,unpaired (no reference),,,,
+adaptive_max_pool2d_with_indices_backward,ConvPoolKernels,unpaired (no reference),,,,
+adaptive_max_pool3d,ConvPoolKernels,measured,0.038790,0.029953,0.7722,pass
+adaptive_max_pool3d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+add.Scalar,BinaryKernels,unpaired (tp failed),,,,
+add.Tensor,BinaryKernels,measured,0.026021,0.025719,0.9884,pass
+add_.Scalar,BinaryKernels,measured,0.015529,0.014673,0.9449,pass
+add_.Tensor,BinaryKernels,measured,0.017499,0.016348,0.9342,pass
+add_relu,FusionKernels,unpaired (no reference),,,,
+addbmm,MatmulKernels,unpaired (bad inputs),,,,
+addbmm_,MatmulKernels,unpaired (bad inputs),,,,
+addcdiv,BinaryKernels,measured,0.027915,0.028441,1.0188,pass
+addcdiv_,BinaryKernels,measured,0.018079,0.019746,1.0922,pass
+addcmul,BinaryKernels,measured,0.026944,0.028415,1.0546,pass
+addcmul_,BinaryKernels,measured,0.017827,0.020105,1.1278,pass
+addmm,MatmulKernels,measured,0.030659,0.023815,0.7768,pass
+addmm_,MatmulKernels,measured,0.021402,0.027704,1.2944,pass
+addmv,MatmulKernels,unpaired (bad inputs),,,,
+addmv_,MatmulKernels,unpaired (bad inputs),,,,
+addr,BinaryKernels,measured,0.029949,0.031852,1.0636,pass
+addr_,BinaryKernels,measured,0.021134,0.024476,1.1581,pass
+all,LogicalKernels,measured,0.030101,0.021341,0.7090,pass
+all.dim,LogicalKernels,measured,0.030946,0.024627,0.7958,pass
+all.dims,LogicalKernels,measured,0.030797,0.087295,2.8345,pass
+amax,ReduceKernels,measured,0.025604,0.029007,1.1329,pass
+amin,ReduceKernels,measured,0.025483,0.029229,1.1470,pass
+aminmax,ReduceKernels,measured,0.037855,0.031938,0.8437,pass
+angle,UnaryKernels,measured,0.019457,0.020084,1.0322,pass
+any,LogicalKernels,measured,0.029424,0.022326,0.7588,pass
+any.dim,LogicalKernels,measured,0.031260,0.024873,0.7957,pass
+any.dims,LogicalKernels,measured,0.030992,0.095545,3.0829,pass
+arange,MiscKernels,unpaired (tp failed),,,,
+arange.end,MiscKernels,unpaired (no reference),,,,
+arccos,UnaryKernels,measured,0.018663,0.019567,1.0485,pass
+arccos_,UnaryKernels,measured,0.012067,0.012846,1.0645,pass
+arccosh,UnaryKernels,measured,0.018369,0.018900,1.0289,pass
+arccosh_,UnaryKernels,measured,0.012057,0.011424,0.9475,pass
+arcsin,UnaryKernels,measured,0.018256,0.019498,1.0680,pass
+arcsin_,UnaryKernels,measured,0.011946,0.011262,0.9427,pass
+arcsinh,UnaryKernels,measured,0.019013,0.018348,0.9650,pass
+arcsinh_,UnaryKernels,measured,0.011642,0.011512,0.9889,pass
+arctan,UnaryKernels,measured,0.018888,0.018845,0.9978,pass
+arctan2_,BinaryKernels,measured,0.014615,0.014894,1.0191,pass
+arctan_,UnaryKernels,measured,0.012240,0.011193,0.9144,pass
+arctanh,UnaryKernels,measured,0.019452,0.018621,0.9573,pass
+arctanh_,UnaryKernels,measured,0.012268,0.010989,0.8958,pass
+argmax,IndexKernels,measured,0.026264,0.029457,1.1216,pass
+argmin,IndexKernels,measured,0.030872,0.023028,0.7459,pass
+argsort,IndexKernels,measured,0.025427,0.027924,1.0982,pass
+asin,UnaryKernels,measured,0.019500,0.018600,0.9538,pass
+asin_,UnaryKernels,measured,0.012812,0.011378,0.8881,pass
+asinh,UnaryKernels,measured,0.020017,0.018799,0.9392,pass
+asinh_,UnaryKernels,measured,0.012315,0.011406,0.9262,pass
+atan,UnaryKernels,measured,0.020117,0.018886,0.9388,pass
+atan2,BinaryKernels,measured,0.023464,0.025044,1.0673,pass
+atan2_,BinaryKernels,measured,0.015209,0.014248,0.9368,pass
+atan_,UnaryKernels,measured,0.012391,0.011476,0.9261,pass
+atanh,UnaryKernels,measured,0.019818,0.018550,0.9360,pass
+atanh_,UnaryKernels,measured,0.012343,0.011272,0.9132,pass
+avg_pool1d,ConvPoolKernels,measured,0.054208,0.040609,0.7491,pass
+avg_pool2d,ConvPoolKernels,measured,0.142604,0.102452,0.7184,pass
+avg_pool2d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+avg_pool3d,ConvPoolKernels,measured,0.036652,0.038279,1.0444,pass
+avg_pool3d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+baddbmm,MatmulKernels,unpaired (bad inputs),,,,
+baddbmm_,MatmulKernels,unpaired (bad inputs),,,,
+batch_norm,NormalizationKernels,unpaired (tp failed),,,,
+batch_norm_backward,NormalizationKernels,unpaired (tp failed),,,,
+batch_norm_backward_elemt,NormalizationKernels,unpaired (bad inputs),,,,
+batch_norm_backward_reduce,NormalizationKernels,unpaired (bad inputs),,,,
+batch_norm_elemt,NormalizationKernels,unpaired (bad inputs),,,,
+batch_norm_gather_stats_with_counts,NormalizationKernels,unpaired (bad inputs),,,,
+batch_norm_stats,NormalizationKernels,unpaired (bad inputs),,,,
+bernoulli,RandomKernels,unpaired (bad inputs),,,,
+bernoulli.p,RandomKernels,unpaired (bad inputs),,,,
+bernoulli_.Tensor,RandomKernels,unpaired (bad inputs),,,,
+bernoulli_.float,RandomKernels,unpaired (bad inputs),,,,
+binary_cross_entropy,LossKernels,unpaired (bad inputs),,,,
+binary_cross_entropy_backward,LossKernels,unpaired (bad inputs),,,,
+binary_cross_entropy_with_logits,LossKernels,unpaired (bad inputs),,,,
+binary_cross_entropy_with_logits_backward,LossKernels,unpaired (no reference),,,,
+binary_cross_entropy_with_logits_target_backward,LossKernels,unpaired (no reference),,,,
+bincount,SelectKernels,unpaired (bad inputs),,,,
+bitwise_and.Scalar,BinaryKernels,measured,0.030626,0.021372,0.6979,pass
+bitwise_and.Scalar_Tensor,BinaryKernels,measured,0.030574,0.027255,0.8914,pass
+bitwise_and.Tensor,BinaryKernels,measured,0.020837,0.021746,1.0436,pass
+bitwise_and_.Scalar,BinaryKernels,measured,0.014364,0.014503,1.0097,pass
+bitwise_and_.Tensor,BinaryKernels,measured,0.014377,0.013579,0.9444,pass
+bitwise_left_shift.Scalar_Tensor,BinaryKernels,measured,0.156322,0.148756,0.9516,pass
+bitwise_left_shift.Tensor,BinaryKernels,measured,0.041748,0.163806,3.9237,pass
+bitwise_left_shift.Tensor_Scalar,BinaryKernels,measured,0.090973,0.139041,1.5284,pass
+bitwise_left_shift_.Tensor,BinaryKernels,measured,0.028043,0.137854,4.9157,pass
+bitwise_left_shift_.Tensor_Scalar,BinaryKernels,measured,0.071387,0.116358,1.6300,pass
+bitwise_not,LogicalKernels,measured,0.036408,0.048136,1.3221,pass
+bitwise_not_,LogicalKernels,measured,0.027126,0.033351,1.2295,pass
+bitwise_or.Scalar,BinaryKernels,measured,0.021903,0.021779,0.9943,pass
+bitwise_or.Scalar_Tensor,BinaryKernels,measured,0.020412,0.028290,1.3860,pass
+bitwise_or.Tensor,BinaryKernels,measured,0.022054,0.021458,0.9730,pass
+bitwise_or_.Scalar,BinaryKernels,measured,0.055485,0.023115,0.4166,pass
+bitwise_or_.Tensor,BinaryKernels,measured,0.055802,0.017292,0.3099,pass
+bitwise_right_shift.Scalar_Tensor,BinaryKernels,measured,0.151780,0.141843,0.9345,pass
+bitwise_right_shift.Tensor,BinaryKernels,measured,0.042275,0.151433,3.5821,pass
+bitwise_right_shift.Tensor_Scalar,BinaryKernels,measured,0.138968,0.140601,1.0118,pass
+bitwise_right_shift_.Tensor,BinaryKernels,measured,0.030350,0.140811,4.6396,pass
+bitwise_right_shift_.Tensor_Scalar,BinaryKernels,measured,0.071468,0.123340,1.7258,pass
+bitwise_xor.Scalar,BinaryKernels,measured,0.022566,0.024617,1.0909,pass
+bitwise_xor.Scalar_Tensor,BinaryKernels,measured,0.022305,0.030946,1.3874,pass
+bitwise_xor.Tensor,BinaryKernels,measured,0.022510,0.024999,1.1106,pass
+bitwise_xor_.Scalar,BinaryKernels,measured,0.014511,0.014541,1.0021,pass
+bitwise_xor_.Tensor,BinaryKernels,measured,0.014156,0.013421,0.9481,pass
+block_diag,ShapeKernels,unpaired (tp failed),,,,
+bmm,MatmulKernels,unpaired (bad inputs),,,,
+box_iou,MiscKernels,unpaired (no reference),,,,
+broadcast_tensors,ShapeKernels,unpaired (tp failed),,,,
+broadcast_to,ShapeKernels,unpaired (bad inputs),,,,
+bucketize.Scalar,IndexKernels,unpaired (bad inputs),,,,
+bucketize.Tensor,IndexKernels,unpaired (bad inputs),,,,
+cartesian_prod,ShapeKernels,unpaired (tp failed),,,,
+cat,IndexKernels,measured,0.024559,0.035484,1.4449,pass
+cauchy_,RandomKernels,unpaired (bad inputs),,,,
+ceil,UnaryKernels,measured,0.019710,0.018909,0.9594,pass
+ceil_,UnaryKernels,measured,0.012976,0.011673,0.8996,pass
+celu,ActivationKernels,measured,0.022233,0.021094,0.9487,pass
+celu_,ActivationKernels,measured,0.014123,0.013209,0.9353,pass
+channel_shuffle,ShapeKernels,measured,0.025573,0.027483,1.0747,pass
+cholesky,MatmulKernels,unpaired (bad inputs),,,,
+cholesky_inverse,MatmulKernels,unpaired (bad inputs),,,,
+cholesky_solve,MatmulKernels,unpaired (bad inputs),,,,
+choose_scale_float8,AffineQuantKernels,unpaired (no reference),,,,
+circular_pad_nd,ShapeKernels,unpaired (no reference),,,,
+circular_pad_nd_backward,ShapeKernels,unpaired (no reference),,,,
+clamp,BinaryKernels,unpaired (bad inputs),,,,
+clamp.Tensor,BinaryKernels,measured,0.023785,0.026203,1.1017,pass
+clamp_,BinaryKernels,unpaired (bad inputs),,,,
+clamp_.Tensor,BinaryKernels,measured,0.015751,0.015823,1.0046,pass
+clamp_backward,BinaryKernels,unpaired (no reference),,,,
+clamp_max,BinaryKernels,measured,0.023443,0.026108,1.1137,pass
+clamp_max.Tensor,BinaryKernels,measured,0.023651,0.024916,1.0535,pass
+clamp_max_,BinaryKernels,measured,0.014111,0.015178,1.0756,pass
+clamp_max_.Tensor,BinaryKernels,measured,0.014269,0.013033,0.9134,pass
+clamp_min,BinaryKernels,measured,0.023782,0.025875,1.0880,pass
+clamp_min.Tensor,BinaryKernels,measured,0.023882,0.024990,1.0464,pass
+clamp_min_,BinaryKernels,measured,0.014396,0.015634,1.0859,pass
+clamp_min_.Tensor,BinaryKernels,measured,0.014757,0.013648,0.9249,pass
+clip_,BinaryKernels,unpaired (bad inputs),,,,
+clone,CopyKernels,measured,0.039451,0.047975,1.2161,pass
+coalesce,SparseKernels,unpaired (bad inputs),,,,
+col2im,ShapeKernels,unpaired (bad inputs),,,,
+col2im_backward,ShapeKernels,unpaired (no reference),,,,
+concat,IndexKernels,measured,0.022935,0.026094,1.1377,pass
+concatenate,IndexKernels,measured,0.022377,0.025920,1.1583,pass
+constant_pad_nd,ShapeKernels,measured,0.037244,0.048607,1.3051,pass
+constant_pad_nd_backward,ShapeKernels,unpaired (no reference),,,,
+contiguous,CopyKernels,unpaired (bad inputs),,,,
+conv1d,ConvPoolKernels,measured,0.039458,0.038999,0.9884,pass
+conv1d_grad_bias,ConvPoolKernels,unpaired (no reference),,,,
+conv1d_grad_input,ConvPoolKernels,unpaired (no reference),,,,
+conv1d_grad_weight,ConvPoolKernels,unpaired (no reference),,,,
+conv2d,ConvPoolKernels,measured,0.039834,0.041010,1.0295,pass
+conv2d_grad_bias,ConvPoolKernels,unpaired (no reference),,,,
+conv2d_grad_input,ConvPoolKernels,unpaired (no reference),,,,
+conv2d_grad_weight,ConvPoolKernels,unpaired (no reference),,,,
+conv2d_relu,ConvPoolKernels,unpaired (no reference),,,,
+conv3d,ConvPoolKernels,measured,0.041594,0.043328,1.0417,pass
+conv3d_grad_bias,ConvPoolKernels,unpaired (no reference),,,,
+conv3d_grad_input,ConvPoolKernels,unpaired (no reference),,,,
+conv3d_grad_weight,ConvPoolKernels,unpaired (no reference),,,,
+conv_depthwise3d,ConvPoolKernels,unpaired (bad inputs),,,,
+conv_transpose1d,ConvPoolKernels,unpaired (bad inputs),,,,
+conv_transpose1d_grad_bias,ConvPoolKernels,unpaired (no reference),,,,
+conv_transpose1d_grad_input,ConvPoolKernels,unpaired (no reference),,,,
+conv_transpose1d_grad_weight,ConvPoolKernels,unpaired (no reference),,,,
+conv_transpose2d,ConvPoolKernels,unpaired (bad inputs),,,,
+conv_transpose2d_grad_bias,ConvPoolKernels,unpaired (no reference),,,,
+conv_transpose2d_grad_input,ConvPoolKernels,unpaired (no reference),,,,
+conv_transpose2d_grad_weight,ConvPoolKernels,unpaired (no reference),,,,
+conv_transpose3d,ConvPoolKernels,unpaired (bad inputs),,,,
+conv_transpose3d_grad_bias,ConvPoolKernels,unpaired (no reference),,,,
+conv_transpose3d_grad_input,ConvPoolKernels,unpaired (no reference),,,,
+conv_transpose3d_grad_weight,ConvPoolKernels,unpaired (no reference),,,,
+convolution,ConvPoolKernels,measured,0.039865,0.043832,1.0995,pass
+convolution_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+convolution_backward_overrideable,ConvPoolKernels,unpaired (bad inputs),,,,
+convolution_overrideable,ConvPoolKernels,unpaired (bad inputs),,,,
+copy_,CopyKernels,measured,0.006692,0.028819,4.3067,pass
+copysign.Scalar,BinaryKernels,measured,0.023552,0.164213,6.9724,pass
+copysign.Tensor,BinaryKernels,measured,0.148007,0.159813,1.0798,pass
+corrcoef,MiscKernels,measured,0.174109,0.374344,2.1501,pass
+cos,UnaryKernels,measured,0.019464,0.024691,1.2686,pass
+cos_,UnaryKernels,measured,0.012442,0.011070,0.8897,pass
+cosh,UnaryKernels,measured,0.019367,0.018592,0.9600,pass
+cosh_,UnaryKernels,measured,0.012970,0.011511,0.8875,pass
+cosine_embedding_loss,LossKernels,unpaired (bad inputs),,,,
+cosine_embedding_loss_backward,LossKernels,unpaired (no reference),,,,
+cot,UnaryKernels,unpaired (no reference),,,,
+count_nonzero,SelectKernels,measured,0.049220,0.033776,0.6862,pass
+cov,MiscKernels,unpaired (bad inputs),,,,
+cross,MatmulKernels,unpaired (bad inputs),,,,
+cross_entropy_loss,NormalizationKernels,unpaired (bad inputs),,,,
+csc,UnaryKernels,unpaired (no reference),,,,
+ctc_loss.IntList,LossKernels,unpaired (bad inputs),,,,
+ctc_loss.Tensor,LossKernels,unpaired (bad inputs),,,,
+cummax,IndexKernels,measured,0.056213,0.057097,1.0157,pass
+cummin,IndexKernels,measured,0.076247,0.038888,0.5100,pass
+cumprod,IndexKernels,measured,0.041347,0.055896,1.3519,pass
+cumprod_,IndexKernels,measured,0.030180,0.039150,1.2972,pass
+cumsum,IndexKernels,measured,0.027286,0.024120,0.8840,pass
+cumsum_,IndexKernels,measured,0.058936,0.059208,1.0046,pass
+cumulative_trapezoid,MiscKernels,measured,0.127187,0.097975,0.7703,pass
+deform_conv2d,ConvPoolKernels,unpaired (no reference),,,,
+deform_conv2d_backward,ConvPoolKernels,unpaired (no reference),,,,
+deg2rad,UnaryKernels,measured,0.022844,0.026748,1.1709,pass
+deg2rad_,UnaryKernels,measured,0.015854,0.016736,1.0556,pass
+dequantize.self,QuantizerKernels,measured,0.001194,0.087712,73.4503,pass
+dequantize_affine,AffineQuantKernels,unpaired (no reference),,,,
+diag,ShapeKernels,measured,0.021732,0.028737,1.3223,pass
+diag_embed,ShapeKernels,measured,0.063577,0.068786,1.0819,pass
+diagflat,ShapeKernels,measured,0.021306,0.039926,1.8740,pass
+diagonal,ShapeKernels,measured,0.003251,0.007263,2.2340,pass
+diagonal_backward,ShapeKernels,unpaired (bad inputs),,,,
+diagonal_scatter,ShapeKernels,unpaired (bad inputs),,,,
+diff,ShapeKernels,measured,0.118827,0.134254,1.1298,pass
+digamma,UnaryKernels,measured,0.036658,0.126701,3.4563,pass
+digamma_,UnaryKernels,measured,0.029028,0.108635,3.7424,pass
+dim,ShapeKernels,measured,0.000838,0.001920,2.2902,pass
+dist,ReduceKernels,measured,0.041170,0.040101,0.9740,pass
+div.Scalar,BinaryKernels,measured,0.024161,0.023422,0.9694,pass
+div.Scalar_mode,BinaryKernels,measured,0.039058,0.026885,0.6883,pass
+div.Tensor,BinaryKernels,measured,0.024378,0.022268,0.9135,pass
+div.Tensor_mode,BinaryKernels,measured,0.039855,0.025681,0.6444,pass
+div_.Scalar,BinaryKernels,measured,0.016624,0.015270,0.9185,pass
+div_.Tensor,BinaryKernels,measured,0.018745,0.013728,0.7323,pass
+divide.Scalar,BinaryKernels,measured,0.024578,0.023567,0.9589,pass
+divide.Scalar_mode,BinaryKernels,measured,0.039134,0.028123,0.7186,pass
+divide.Tensor,BinaryKernels,measured,0.024467,0.023805,0.9730,pass
+divide.Tensor_mode,BinaryKernels,measured,0.039455,0.026031,0.6598,pass
+divide_.Scalar,BinaryKernels,measured,0.016450,0.014423,0.8767,pass
+divide_.Tensor,BinaryKernels,measured,0.018187,0.013973,0.7683,pass
+dot,MatmulKernels,measured,0.023045,0.022684,0.9843,pass
+einsum,EinsumKernels,unpaired (bad inputs),,,,
+elu,ActivationKernels,measured,0.023251,0.022439,0.9651,pass
+elu_,ActivationKernels,measured,0.013888,0.014059,1.0123,pass
+elu_backward,ActivationKernels,measured,0.025442,0.024576,0.9660,pass
+embedding,ConvPoolKernels,measured,0.031187,0.023009,0.7378,pass
+embedding_backward,ConvPoolKernels,measured,0.046704,0.026721,0.5721,pass
+embedding_bag,EmbeddingKernels,unpaired (bad inputs),,,,
+embedding_bag.padding_idx,EmbeddingKernels,unpaired (bad inputs),,,,
+embedding_dense_backward,ConvPoolKernels,measured,0.049775,0.025144,0.5052,pass
+embedding_renorm_,NormalizationKernels,measured,0.165648,0.132943,0.8026,pass
+empty,CopyKernels,unpaired (host fallback),,,,
+empty.memory_format,CopyKernels,unpaired (host fallback),,,,
+empty_like,CopyKernels,unpaired (tp failed),,,,
+empty_quantized,QuantizerKernels,unpaired (bad inputs),,,,
+entr,UnaryKernels,unpaired (no reference),,,,
+eq.Scalar,BinaryKernels,measured,0.022045,0.022398,1.0160,pass
+eq.Tensor,BinaryKernels,measured,0.022633,0.023923,1.0570,pass
+erf,UnaryKernels,measured,0.019869,0.018823,0.9474,pass
+erf_,UnaryKernels,measured,0.012293,0.010841,0.8819,pass
+erfc,UnaryKernels,measured,0.019757,0.019080,0.9657,pass
+erfc_,UnaryKernels,measured,0.012614,0.011405,0.9041,pass
+erfinv,UnaryKernels,measured,0.020239,0.017838,0.8814,pass
+erfinv_,UnaryKernels,measured,0.012658,0.011949,0.9440,pass
+exp,UnaryKernels,measured,0.020680,0.018844,0.9112,pass
+exp2,UnaryKernels,measured,0.020160,0.018188,0.9022,pass
+exp2_,UnaryKernels,measured,0.012421,0.011665,0.9391,pass
+exp_,UnaryKernels,measured,0.011958,0.011254,0.9411,pass
+expand,ShapeKernels,unpaired (bad inputs),,,,
+expm1,UnaryKernels,measured,0.020375,0.018576,0.9117,pass
+expm1_,UnaryKernels,measured,0.012148,0.011332,0.9329,pass
+exponential_,RandomKernels,unpaired (bad inputs),,,,
+eye,MiscKernels,unpaired (tp failed),,,,
+fake_quantize_per_channel_affine,FakeQuantKernels,measured,0.047259,0.218354,4.6204,pass
+fake_quantize_per_channel_affine_cachemask,FakeQuantKernels,measured,0.048713,0.210490,4.3210,pass
+fake_quantize_per_channel_affine_cachemask_backward,FakeQuantKernels,measured,0.034060,0.020601,0.6049,pass
+fake_quantize_per_tensor_affine,FakeQuantKernels,measured,0.168892,0.141831,0.8398,pass
+fake_quantize_per_tensor_affine.tensor_qparams,FakeQuantKernels,unpaired (bad inputs),,,,
+fake_quantize_per_tensor_affine_cachemask,FakeQuantKernels,measured,0.165308,0.152363,0.9217,pass
+fake_quantize_per_tensor_affine_cachemask_backward,FakeQuantKernels,measured,0.034385,0.020733,0.6030,pass
+fft_fft,SpectralKernels,measured,0.166375,0.087927,0.5285,pass
+fft_fft2,SpectralKernels,unpaired (bad inputs),,,,
+fft_fft2_backward,SpectralKernels,unpaired (no reference),,,,
+fft_fft_backward,SpectralKernels,unpaired (no reference),,,,
+fft_ifft,SpectralKernels,unpaired (faulted),,,,
+fft_ifft2,SpectralKernels,unpaired (bad inputs),,,,
+fft_ifft2_backward,SpectralKernels,unpaired (no reference),,,,
+fft_ifft_backward,SpectralKernels,unpaired (no reference),,,,
+fft_irfft,SpectralKernels,unpaired (tp failed),,,,
+fft_irfft2,SpectralKernels,unpaired (bad inputs),,,,
+fft_irfft2_backward,SpectralKernels,unpaired (no reference),,,,
+fft_irfft_backward,SpectralKernels,unpaired (no reference),,,,
+fft_rfft,SpectralKernels,measured,0.152320,0.089751,0.5892,pass
+fft_rfft2,SpectralKernels,unpaired (bad inputs),,,,
+fft_rfft2_backward,SpectralKernels,unpaired (no reference),,,,
+fft_rfft_backward,SpectralKernels,unpaired (no reference),,,,
+fill_.Scalar,CopyKernels,measured,0.016041,0.013704,0.8543,pass
+fill_diagonal_,ShapeKernels,measured,0.027214,0.029545,1.0857,pass
+flip,ShapeKernels,measured,0.023499,0.023707,1.0088,pass
+float_power_.Scalar,BinaryKernels,unpaired (bad inputs),,,,
+float_power_.Tensor,BinaryKernels,unpaired (bad inputs),,,,
+floor,UnaryKernels,measured,0.019925,0.018139,0.9104,pass
+floor_,UnaryKernels,measured,0.012833,0.011745,0.9152,pass
+floor_divide,BinaryKernels,measured,0.023246,0.025926,1.1153,pass
+floor_divide.Scalar,BinaryKernels,measured,0.023537,0.239423,10.1720,pass
+floor_divide_.Scalar,BinaryKernels,measured,0.014629,0.238055,16.2732,pass
+floor_divide_.Tensor,BinaryKernels,measured,0.015126,0.016030,1.0597,pass
+fmax,BinaryKernels,measured,0.055850,0.159952,2.8640,pass
+fmin,BinaryKernels,measured,0.055783,0.163531,2.9315,pass
+fmod.Scalar,BinaryKernels,measured,0.023281,0.240060,10.3115,pass
+fmod.Tensor,BinaryKernels,measured,0.023251,0.022085,0.9498,pass
+fmod_.Scalar,BinaryKernels,measured,0.015009,0.239497,15.9572,pass
+fmod_.Tensor,BinaryKernels,measured,0.015339,0.014264,0.9299,pass
+forward_add,ForwardKernels,unpaired (no reference),,,,
+forward_cos,ForwardKernels,unpaired (no reference),,,,
+forward_div,ForwardKernels,unpaired (no reference),,,,
+forward_exp,ForwardKernels,unpaired (no reference),,,,
+forward_log,ForwardKernels,unpaired (no reference),,,,
+forward_mm,ForwardKernels,unpaired (no reference),,,,
+forward_mul,ForwardKernels,unpaired (no reference),,,,
+forward_neg,ForwardKernels,unpaired (no reference),,,,
+forward_pow,ForwardKernels,unpaired (no reference),,,,
+forward_relu,ForwardKernels,unpaired (no reference),,,,
+forward_sigmoid,ForwardKernels,unpaired (no reference),,,,
+forward_sin,ForwardKernels,unpaired (no reference),,,,
+forward_sqrt,ForwardKernels,unpaired (no reference),,,,
+forward_sub,ForwardKernels,unpaired (no reference),,,,
+forward_tanh,ForwardKernels,unpaired (no reference),,,,
+frac,UnaryKernels,measured,0.022558,0.019096,0.8465,pass
+frac_,UnaryKernels,measured,0.014780,0.014544,0.9840,pass
+frobenius_norm.dim,ReduceKernels,measured,0.035014,0.030579,0.8733,pass
+full,CopyKernels,unpaired (tp failed),,,,
+full_like,CopyKernels,unpaired (tp failed),,,,
+fused_moving_avg_obs_fake_quant,FakeQuantKernels,unpaired (bad inputs),,,,
+fused_mul_add,BinaryKernels,unpaired (no reference),,,,
+fused_mul_add.Scalar,BinaryKernels,unpaired (no reference),,,,
+fused_rope,AttentionKernels,unpaired (no reference),,,,
+fused_swiglu,FusionKernels,unpaired (no reference),,,,
+fused_swiglu_backward,FusionKernels,unpaired (no reference),,,,
+gather,IndexKernels,measured,0.022386,0.025232,1.1271,pass
+gcd,IndexKernels,measured,0.020352,0.024414,1.1996,pass
+gcd_,IndexKernels,measured,0.016886,0.016422,0.9725,pass
+ge.Scalar,BinaryKernels,measured,0.021636,0.022303,1.0308,pass
+ge.Tensor,BinaryKernels,measured,0.023156,0.024332,1.0508,pass
+gelu,UnaryKernels,measured,0.020388,0.022369,1.0971,pass
+gelu_,UnaryKernels,measured,0.014290,0.013789,0.9649,pass
+gelu_backward,UnaryKernels,measured,0.021100,0.043857,2.0785,pass
+geometric_,RandomKernels,unpaired (bad inputs),,,,
+ger,MatmulKernels,measured,0.021494,0.028805,1.3402,pass
+glu,ActivationKernels,measured,0.021075,0.024096,1.1434,pass
+glu_backward,ActivationKernels,measured,0.043270,0.022613,0.5226,pass
+greater,BinaryKernels,measured,0.021045,0.022942,1.0901,pass
+greater.Scalar,BinaryKernels,measured,0.020880,0.022944,1.0989,pass
+greater.Tensor,BinaryKernels,measured,0.021493,0.021732,1.0111,pass
+greater_equal,BinaryKernels,measured,0.021562,0.023092,1.0710,pass
+greater_equal.Scalar,BinaryKernels,measured,0.020716,0.022594,1.0906,pass
+greater_equal.Tensor,BinaryKernels,measured,0.020979,0.021543,1.0269,pass
+grid_sampler_2d,ConvPoolKernels,measured,0.061976,0.023248,0.3751,pass
+grid_sampler_2d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+grid_sampler_3d,ConvPoolKernels,unpaired (bad inputs),,,,
+grid_sampler_3d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+group_norm,NormalizationKernels,unpaired (tp failed),,,,
+group_norm_backward,NormalizationKernels,unpaired (no reference),,,,
+grouped_mm,MatmulKernels,unpaired (no reference),,,,
+gru,RNNKernels,unpaired (bad inputs),,,,
+gt.Scalar,BinaryKernels,measured,0.022247,0.022630,1.0172,pass
+gt.Tensor,BinaryKernels,measured,0.022436,0.024281,1.0822,pass
+hardshrink,ActivationKernels,measured,0.021454,0.020928,0.9755,pass
+hardshrink_backward,ActivationKernels,measured,0.023182,0.022717,0.9800,pass
+hardsigmoid,ActivationKernels,measured,0.021559,0.019076,0.8848,pass
+hardsigmoid_,ActivationKernels,measured,0.013382,0.011351,0.8482,pass
+hardsigmoid_backward,ActivationKernels,measured,0.022880,0.020328,0.8885,pass
+hardswish,ActivationKernels,measured,0.021038,0.019887,0.9453,pass
+hardswish_,ActivationKernels,measured,0.012757,0.011708,0.9178,pass
+hardswish_backward,ActivationKernels,measured,0.023016,0.450144,19.5581,pass
+hardtanh,ActivationKernels,measured,0.022005,0.021548,0.9792,pass
+hardtanh_,ActivationKernels,measured,0.013979,0.013752,0.9837,pass
+hardtanh_backward,ActivationKernels,measured,0.059388,0.048207,0.8117,pass
+heaviside,BinaryKernels,measured,0.022550,0.156852,6.9557,pass
+heaviside_,BinaryKernels,measured,0.059940,0.152604,2.5460,pass
+hinge_embedding_loss,LossKernels,measured,0.264063,0.136359,0.5164,pass
+hinge_embedding_loss_backward,LossKernels,unpaired (no reference),,,,
+huber_loss,LossKernels,measured,0.258035,0.162022,0.6279,pass
+huber_loss_backward,LossKernels,unpaired (bad inputs),,,,
+hypot,BinaryKernels,measured,0.158760,0.161029,1.0143,pass
+hypot_,BinaryKernels,measured,0.107265,0.139140,1.2972,pass
+im2col,ShapeKernels,measured,0.025081,0.029121,1.1611,pass
+im2col_backward,ShapeKernels,unpaired (no reference),,,,
+index_add,IndexKernels,unpaired (bad inputs),,,,
+index_add_,IndexKernels,unpaired (bad inputs),,,,
+index_copy,IndexKernels,unpaired (bad inputs),,,,
+index_copy_,IndexKernels,unpaired (bad inputs),,,,
+index_fill.Scalar,IndexKernels,unpaired (bad inputs),,,,
+index_fill.Tensor,IndexKernels,unpaired (bad inputs),,,,
+index_fill.int_Scalar,IndexKernels,unpaired (bad inputs),,,,
+index_fill.int_Tensor,IndexKernels,unpaired (bad inputs),,,,
+index_fill_.Scalar,IndexKernels,unpaired (bad inputs),,,,
+index_fill_.Tensor,IndexKernels,unpaired (bad inputs),,,,
+index_fill_.int_Scalar,IndexKernels,unpaired (bad inputs),,,,
+index_fill_.int_Tensor,IndexKernels,unpaired (bad inputs),,,,
+index_put,IndexKernels,unpaired (bad inputs),,,,
+index_put_,IndexKernels,unpaired (bad inputs),,,,
+index_select,IndexKernels,unpaired (bad inputs),,,,
+inner,MatmulKernels,unpaired (bad inputs),,,,
+inner_backward_other,MatmulKernels,unpaired (no reference),,,,
+inner_backward_self,MatmulKernels,unpaired (no reference),,,,
+instance_norm,NormalizationKernels,unpaired (tp failed),,,,
+instance_norm_backward,NormalizationKernels,unpaired (no reference),,,,
+int_repr,QuantizerKernels,unpaired (bad inputs),,,,
+inverse,MatmulKernels,measured,0.037135,0.044895,1.2090,pass
+is_coalesced,ShapeKernels,unpaired (bad inputs),,,,
+is_complex,ShapeKernels,measured,0.001014,0.002000,1.9719,pass
+is_contiguous,ShapeKernels,measured,0.001056,0.002124,2.0107,pass
+is_contiguous.memory_format,ShapeKernels,unpaired (bad inputs),,,,
+is_distributed,ShapeKernels,measured,0.001165,0.001918,1.6464,pass
+is_floating_point,ShapeKernels,measured,0.001037,0.001995,1.9238,pass
+is_pinned,ShapeKernels,measured,0.001332,0.002476,1.8580,pass
+is_quantized,ShapeKernels,unpaired (no reference),,,,
+is_signed,ShapeKernels,measured,0.001174,0.001924,1.6389,pass
+isclose,LogicalKernels,measured,0.023101,0.024355,1.0543,pass
+isfinite,LogicalKernels,measured,0.018655,0.022479,1.2050,pass
+isinf,LogicalKernels,measured,0.022242,0.031959,1.4369,pass
+isnan,LogicalKernels,measured,0.037849,0.023445,0.6194,pass
+isneginf,LogicalKernels,measured,0.019075,0.026005,1.3633,pass
+isposinf,LogicalKernels,measured,0.019143,0.025633,1.3390,pass
+isreal,MiscKernels,measured,0.073100,0.022749,0.3112,pass
+istft,SpectralKernels,unpaired (bad inputs),,,,
+item,CopyKernels,measured,0.030226,0.034494,1.1412,pass
+kl_div,LossKernels,unpaired (bad inputs),,,,
+kl_div_backward,LossKernels,unpaired (no reference),,,,
+kron,MatmulKernels,unpaired (bad inputs),,,,
+kthvalue,SelectKernels,measured,0.039602,0.027486,0.6941,pass
+l1_loss,LossKernels,measured,0.211507,0.022565,0.1067,pass
+l1_loss_backward,LossKernels,unpaired (no reference),,,,
+layer_norm,NormalizationKernels,unpaired (bad inputs),,,,
+layer_norm_backward,NormalizationKernels,unpaired (no reference),,,,
+lcm,IndexKernels,measured,0.162515,0.158190,0.9734,pass
+lcm_,IndexKernels,measured,0.112462,0.142158,1.2641,pass
+le.Scalar,BinaryKernels,measured,0.022396,0.022558,1.0072,pass
+le.Tensor,BinaryKernels,measured,0.022004,0.024383,1.1081,pass
+leaky_relu,ActivationKernels,measured,0.022848,0.022178,0.9707,pass
+leaky_relu_,ActivationKernels,measured,0.013699,0.013085,0.9552,pass
+leaky_relu_backward,ActivationKernels,measured,0.022517,0.025092,1.1144,pass
+lerp,BinaryKernels,measured,0.049810,0.026506,0.5321,pass
+lerp.Tensor,BinaryKernels,measured,0.050575,0.025697,0.5081,pass
+lerp_.Scalar,BinaryKernels,measured,0.092913,0.016861,0.1815,pass
+lerp_.Tensor,BinaryKernels,measured,0.093509,0.015328,0.1639,pass
+less,BinaryKernels,measured,0.022376,0.023131,1.0338,pass
+less.Scalar,BinaryKernels,measured,0.021809,0.022991,1.0542,pass
+less.Tensor,BinaryKernels,measured,0.022104,0.021806,0.9865,pass
+less_equal,BinaryKernels,measured,0.020522,0.022620,1.1022,pass
+less_equal.Scalar,BinaryKernels,measured,0.019719,0.022516,1.1419,pass
+less_equal.Tensor,BinaryKernels,measured,0.019626,0.021787,1.1101,pass
+lgamma,UnaryKernels,measured,0.035858,0.120637,3.3643,pass
+lgamma_,UnaryKernels,measured,0.028138,0.114197,4.0585,pass
+linalg__powsum,ReduceKernels,unpaired (no reference),,,,
+linalg_cholesky,MatmulKernels,unpaired (bad inputs),,,,
+linalg_cholesky_ex,MatmulKernels,unpaired (bad inputs),,,,
+linalg_cond,MatmulKernels,unpaired (bad inputs),,,,
+linalg_cond.p_str,MatmulKernels,unpaired (bad inputs),,,,
+linalg_cross,MatmulKernels,measured,0.022127,0.028000,1.2654,pass
+linalg_diagonal,ShapeKernels,measured,0.003224,0.009020,2.7975,pass
+linalg_matrix_norm,MatmulKernels,unpaired (bad inputs),,,,
+linalg_matrix_norm.str_ord,MatmulKernels,unpaired (bad inputs),,,,
+linalg_matrix_power,MatmulKernels,unpaired (bad inputs),,,,
+linalg_matrix_rank,MatmulKernels,unpaired (bad inputs),,,,
+linalg_matrix_rank.atol_rtol_float,MatmulKernels,unpaired (bad inputs),,,,
+linalg_matrix_rank.atol_rtol_tensor,MatmulKernels,unpaired (bad inputs),,,,
+linalg_matrix_rank.tol_tensor,MatmulKernels,unpaired (bad inputs),,,,
+linalg_matrix_sqrth,MatmulKernels,unpaired (no reference),,,,
+linalg_multi_dot,MatmulKernels,unpaired (bad inputs),,,,
+linalg_norm,ReduceKernels,measured,0.026665,0.033418,1.2532,pass
+linalg_norm.ord_str,ReduceKernels,unpaired (bad inputs),,,,
+linalg_polar,MatmulKernels,unpaired (no reference),,,,
+linalg_qr,MatmulKernels,unpaired (bad inputs),,,,
+linalg_slogdet,MatmulKernels,measured,0.041459,0.582019,14.0383,pass
+linalg_solve_triangular,MatmulKernels,unpaired (bad inputs),,,,
+linalg_tensorinv,MatmulKernels,unpaired (bad inputs),,,,
+linalg_tensorsolve,MatmulKernels,unpaired (bad inputs),,,,
+linalg_vander,ShapeKernels,unpaired (bad inputs),,,,
+linalg_vector_norm,ReduceKernels,measured,0.026658,0.031192,1.1701,pass
+linear,MatmulKernels,unpaired (bad inputs),,,,
+linspace,MiscKernels,unpaired (tp failed),,,,
+log,UnaryKernels,measured,0.020587,0.019944,0.9688,pass
+log10,UnaryKernels,measured,0.019575,0.018189,0.9292,pass
+log10_,UnaryKernels,measured,0.014267,0.011499,0.8060,pass
+log1p,UnaryKernels,measured,0.019352,0.018565,0.9593,pass
+log1p_,UnaryKernels,measured,0.012527,0.011868,0.9474,pass
+log2,UnaryKernels,measured,0.019782,0.018497,0.9350,pass
+log2_,UnaryKernels,measured,0.012483,0.011683,0.9359,pass
+log_,UnaryKernels,measured,0.012784,0.011100,0.8682,pass
+log_normal_,RandomKernels,unpaired (bad inputs),,,,
+log_sigmoid,ActivationKernels,measured,0.021797,0.022678,1.0404,pass
+log_sigmoid_backward,ActivationKernels,unpaired (tp failed),,,,
+log_softmax,ReduceKernels,measured,0.024368,0.029684,1.2181,pass
+logaddexp,BinaryKernels,measured,0.022873,0.024763,1.0826,pass
+logaddexp2,BinaryKernels,measured,0.022514,0.024360,1.0820,pass
+logcumsumexp,IndexKernels,measured,0.160286,0.121262,0.7565,pass
+logical_and,LogicalKernels,measured,0.023975,0.024491,1.0215,pass
+logical_and_,LogicalKernels,measured,0.015228,0.012392,0.8137,pass
+logical_not,LogicalKernels,measured,0.021461,0.021649,1.0088,pass
+logical_not_,LogicalKernels,measured,0.013249,0.012096,0.9130,pass
+logical_or,LogicalKernels,measured,0.024019,0.021708,0.9038,pass
+logical_or_,LogicalKernels,measured,0.014506,0.014016,0.9663,pass
+logical_xor,LogicalKernels,measured,0.023533,0.024216,1.0291,pass
+logical_xor_,LogicalKernels,measured,0.015330,0.014926,0.9737,pass
+logit,UnaryKernels,measured,0.021920,0.026617,1.2143,pass
+logit_,UnaryKernels,measured,0.015529,0.023203,1.4942,pass
+logit_backward,UnaryKernels,measured,0.022512,0.028794,1.2790,pass
+logspace,MiscKernels,unpaired (tp failed),,,,
+logsumexp,ReduceKernels,measured,0.067213,0.031661,0.4711,pass
+lstm,RNNKernels,unpaired (bad inputs),,,,
+lt.Scalar,BinaryKernels,measured,0.021533,0.022742,1.0562,pass
+lt.Tensor,BinaryKernels,measured,0.022136,0.024479,1.1059,pass
+margin_ranking_loss,LossKernels,measured,0.280573,0.093921,0.3347,pass
+margin_ranking_loss_backward,LossKernels,unpaired (no reference),,,,
+masked_fill,LogicalKernels,measured,0.067537,0.057957,0.8582,pass
+masked_fill.Scalar,LogicalKernels,measured,0.068970,0.059916,0.8687,pass
+masked_fill.Tensor,LogicalKernels,unpaired (bad inputs),,,,
+masked_fill_,LogicalKernels,measured,0.016306,0.015446,0.9473,pass
+masked_fill_.Scalar,LogicalKernels,measured,0.016181,0.014838,0.9170,pass
+masked_fill_.Tensor,LogicalKernels,unpaired (bad inputs),,,,
+masked_scatter,LogicalKernels,measured,0.072121,0.067120,0.9307,pass
+masked_scatter_,LogicalKernels,measured,0.017014,0.019028,1.1184,pass
+masked_select,SelectKernels,measured,0.134698,0.145149,1.0776,pass
+matmul,MatmulKernels,measured,0.023881,0.030172,1.2634,pass
+matmul_backward_other,MatmulKernels,unpaired (no reference),,,,
+matmul_backward_self,MatmulKernels,unpaired (no reference),,,,
+matrix_power,MatmulKernels,unpaired (bad inputs),,,,
+max,ReduceKernels,measured,0.020623,0.024553,1.1905,pass
+max.dim,ReduceKernels,measured,0.032131,0.030357,0.9448,pass
+max_pool1d,ConvPoolKernels,measured,0.043745,0.132992,3.0402,pass
+max_pool1d_with_indices,ConvPoolKernels,unpaired (bad inputs),,,,
+max_pool2d,ConvPoolKernels,measured,0.027203,0.112856,4.1487,pass
+max_pool2d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+max_pool2d_with_indices,ConvPoolKernels,measured,0.044345,0.112743,2.5424,pass
+max_pool2d_with_indices_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+max_pool3d,ConvPoolKernels,measured,0.039691,0.037608,0.9475,pass
+max_pool3d_backward,ConvPoolKernels,unpaired (no reference),,,,
+max_pool3d_with_indices,ConvPoolKernels,unpaired (bad inputs),,,,
+max_pool3d_with_indices_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+max_unpool2d,ConvPoolKernels,unpaired (tp failed),,,,
+max_unpool2d_backward,ConvPoolKernels,unpaired (no reference),,,,
+max_unpool3d,ConvPoolKernels,unpaired (bad inputs),,,,
+max_unpool3d_backward,ConvPoolKernels,unpaired (no reference),,,,
+maximum,BinaryKernels,measured,0.023167,0.022233,0.9597,pass
+mean,ReduceKernels,measured,0.028680,0.029190,1.0178,pass
+mean.dim,ReduceKernels,measured,0.029534,0.034026,1.1521,pass
+mean_dim_backward,ReduceKernels,unpaired (no reference),,,,
+median,SelectKernels,measured,0.033644,0.020548,0.6108,pass
+median.dim,SelectKernels,measured,0.061261,0.040288,0.6576,pass
+min,ReduceKernels,measured,0.020314,0.024860,1.2238,pass
+min.dim,ReduceKernels,measured,0.034850,0.027532,0.7900,pass
+minimum,BinaryKernels,measured,0.023149,0.022739,0.9823,pass
+mish,ActivationKernels,measured,0.021331,0.021647,1.0148,pass
+mish_,ActivationKernels,measured,0.013588,0.011652,0.8575,pass
+mish_backward,ActivationKernels,measured,0.021975,0.022122,1.0067,pass
+mm,MatmulKernels,measured,0.022812,0.021682,0.9505,pass
+mse_loss,MiscKernels,unpaired (bad inputs),,,,
+mse_loss_backward,LossKernels,unpaired (bad inputs),,,,
+mul.Scalar,BinaryKernels,measured,0.023745,0.022364,0.9419,pass
+mul.Tensor,BinaryKernels,measured,0.024960,0.022331,0.8947,pass
+mul_.Scalar,BinaryKernels,measured,0.015515,0.014892,0.9598,pass
+mul_.Tensor,BinaryKernels,measured,0.016010,0.013071,0.8164,pass
+multi_margin_loss,LossKernels,unpaired (bad inputs),,,,
+multi_margin_loss_backward,LossKernels,unpaired (bad inputs),,,,
+multilabel_margin_loss_forward,LossKernels,measured,0.032526,0.026887,0.8266,pass
+multilabel_soft_margin_loss,LossKernels,unpaired (no reference),,,,
+multilabel_soft_margin_loss_backward,LossKernels,unpaired (no reference),,,,
+multilabel_soft_margin_loss_target_backward,LossKernels,unpaired (no reference),,,,
+multinomial,RandomKernels,unpaired (bad inputs),,,,
+multiply.Scalar,BinaryKernels,measured,0.023326,0.023970,1.0276,pass
+multiply.Tensor,BinaryKernels,measured,0.023841,0.023187,0.9726,pass
+multiply_.Scalar,BinaryKernels,measured,0.015101,0.015096,0.9996,pass
+multiply_.Tensor,BinaryKernels,measured,0.015417,0.014163,0.9187,pass
+mv,MatmulKernels,unpaired (bad inputs),,,,
+nan_to_num,UnaryKernels,measured,0.019652,0.018711,0.9521,pass
+nan_to_num_,UnaryKernels,measured,0.012596,0.012019,0.9542,pass
+nanmean,ReduceKernels,unpaired (tp failed),,,,
+nanmedian,SelectKernels,measured,0.041026,0.025695,0.6263,pass
+nanmedian.dim,SelectKernels,measured,0.054733,0.032514,0.5940,pass
+nanmedian.dim_values,SelectKernels,unpaired (tp failed),,,,
+nansum,ReduceKernels,unpaired (tp failed),,,,
+native_alpha_dropout,RandomKernels,unpaired (no reference),,,,
+native_batch_norm,NormalizationKernels,unpaired (tp failed),,,,
+native_batch_norm_backward,NormalizationKernels,unpaired (tp failed),,,,
+native_dropout,RandomKernels,unpaired (bad inputs),,,,
+native_dropout_backward,RandomKernels,unpaired (bad inputs),,,,
+native_dropout_double_backward,RandomKernels,unpaired (no reference),,,,
+native_feature_dropout,RandomKernels,unpaired (no reference),,,,
+native_group_norm,NormalizationKernels,unpaired (bad inputs),,,,
+native_group_norm_backward,NormalizationKernels,unpaired (bad inputs),,,,
+native_layer_norm,NormalizationKernels,unpaired (bad inputs),,,,
+native_layer_norm_backward,NormalizationKernels,unpaired (bad inputs),,,,
+native_norm,ReduceKernels,unpaired (bad inputs),,,,
+native_norm.ScalarOpt_dim_dtype,ReduceKernels,unpaired (bad inputs),,,,
+ndtr,UnaryKernels,unpaired (no reference),,,,
+ndtri,UnaryKernels,unpaired (no reference),,,,
+ne.Scalar,BinaryKernels,measured,0.021871,0.022604,1.0335,pass
+ne.Tensor,BinaryKernels,measured,0.022703,0.024242,1.0678,pass
+neg,UnaryKernels,measured,0.020705,0.019120,0.9234,pass
+neg_,UnaryKernels,measured,0.012516,0.012266,0.9800,pass
+negative,UnaryKernels,measured,0.021497,0.019703,0.9165,pass
+negative_,UnaryKernels,measured,0.013209,0.013321,1.0085,pass
+nll_loss,NormalizationKernels,unpaired (bad inputs),,,,
+nll_loss2d,NormalizationKernels,unpaired (bad inputs),,,,
+nll_loss2d_backward,NormalizationKernels,unpaired (bad inputs),,,,
+nll_loss2d_forward,NormalizationKernels,unpaired (bad inputs),,,,
+nll_loss_backward,NormalizationKernels,unpaired (bad inputs),,,,
+nll_loss_forward,NormalizationKernels,unpaired (bad inputs),,,,
+nonzero,SelectKernels,measured,0.145413,0.156433,1.0758,pass
+norm,ReduceKernels,measured,0.036402,0.022854,0.6278,pass
+norm.dim,ReduceKernels,unpaired (no reference),,,,
+normal_,RandomKernels,unpaired (bad inputs),,,,
+not_equal,BinaryKernels,measured,0.020524,0.022648,1.1035,pass
+not_equal.Scalar,BinaryKernels,measured,0.020244,0.022537,1.1133,pass
+not_equal.Tensor,BinaryKernels,measured,0.020941,0.021776,1.0399,pass
+nuclear_norm,MatmulKernels,unpaired (bad inputs),,,,
+numel,ShapeKernels,measured,0.000866,0.002078,2.3997,pass
+one_hot,SelectKernels,unpaired (bad inputs),,,,
+ones,CopyKernels,unpaired (tp failed),,,,
+ones_like,CopyKernels,unpaired (tp failed),,,,
+outer,MatmulKernels,unpaired (bad inputs),,,,
+pairwise_distance,ReduceKernels,measured,0.075706,0.053774,0.7103,pass
+pdist,ReduceKernels,measured,0.048812,0.048512,0.9939,pass
+permute,ShapeKernels,measured,0.003653,0.007425,2.0328,pass
+permute_backward,ShapeKernels,unpaired (no reference),,,,
+pixel_shuffle,ShapeKernels,measured,0.006978,0.060433,8.6605,pass
+pixel_unshuffle,ShapeKernels,measured,0.007416,0.060913,8.2141,pass
+poisson_nll_loss,LossKernels,measured,0.234419,0.081645,0.3483,pass
+poisson_nll_loss_backward,LossKernels,unpaired (no reference),,,,
+pow.Scalar,BinaryKernels,measured,0.021587,0.024808,1.1492,pass
+pow.Tensor_Scalar,BinaryKernels,measured,0.022662,0.028575,1.2610,pass
+pow.Tensor_Tensor,BinaryKernels,measured,0.022371,0.023248,1.0392,pass
+pow_.Scalar,BinaryKernels,measured,0.015077,0.019147,1.2700,pass
+pow_.Tensor,BinaryKernels,measured,0.015179,0.014198,0.9354,pass
+prelu,ActivationKernels,measured,0.023772,0.026458,1.1130,pass
+prod,ReduceKernels,measured,0.023547,0.027501,1.1679,pass
+prod.dim_IntList,ReduceKernels,unpaired (no reference),,,,
+q_per_channel_axis,QuantizerKernels,unpaired (bad inputs),,,,
+q_per_channel_scales,QuantizerKernels,unpaired (bad inputs),,,,
+q_per_channel_zero_points,QuantizerKernels,unpaired (bad inputs),,,,
+q_scale,QuantizerKernels,unpaired (bad inputs),,,,
+q_zero_point,QuantizerKernels,unpaired (bad inputs),,,,
+qscheme,QuantizerKernels,unpaired (bad inputs),,,,
+quantize_affine,AffineQuantKernels,unpaired (no reference),,,,
+quantize_per_channel,QuantizeKernels,unpaired (bad inputs),,,,
+quantize_per_tensor,QuantizeKernels,unpaired (bad inputs),,,,
+quantize_per_tensor_dynamic,QuantizerKernels,unpaired (bad inputs),,,,
+quantized_add,QuantizedKernels,unpaired (no reference),,,,
+quantized_batch_norm,QuantizedKernels,unpaired (bad inputs),,,,
+quantized_batch_norm_relu,QuantizedKernels,unpaired (no reference),,,,
+quantized_cat,QuantizedKernels,unpaired (no reference),,,,
+quantized_cat_relu,QuantizedKernels,unpaired (no reference),,,,
+quantized_clamp,QuantizedKernels,unpaired (no reference),,,,
+quantized_conv1d,QuantizedKernels,unpaired (no reference),,,,
+quantized_conv2d,QuantizedKernels,unpaired (no reference),,,,
+quantized_conv2d_prepack,QuantizedKernels,unpaired (no reference),,,,
+quantized_conv2d_unpack,QuantizedKernels,unpaired (no reference),,,,
+quantized_conv3d,QuantizedKernels,unpaired (no reference),,,,
+quantized_div,QuantizedKernels,unpaired (no reference),,,,
+quantized_elu,QuantizedKernels,unpaired (no reference),,,,
+quantized_group_norm,QuantizedKernels,unpaired (no reference),,,,
+quantized_hardsigmoid,QuantizedKernels,unpaired (no reference),,,,
+quantized_hardswish,QuantizedKernels,unpaired (no reference),,,,
+quantized_instance_norm,QuantizedKernels,unpaired (no reference),,,,
+quantized_layer_norm,QuantizedKernels,unpaired (no reference),,,,
+quantized_leaky_relu,QuantizedKernels,unpaired (no reference),,,,
+quantized_linear,QuantizedKernels,unpaired (no reference),,,,
+quantized_linear_dynamic,QuantizedKernels,unpaired (no reference),,,,
+quantized_max_pool1d,QuantizedKernels,unpaired (bad inputs),,,,
+quantized_max_pool2d,QuantizedKernels,unpaired (bad inputs),,,,
+quantized_max_pool3d,QuantizedKernels,unpaired (bad inputs),,,,
+quantized_mul,QuantizedKernels,unpaired (no reference),,,,
+quantized_relu,QuantizedKernels,unpaired (no reference),,,,
+quantized_relu6,QuantizedKernels,unpaired (no reference),,,,
+quantized_sigmoid,QuantizedKernels,unpaired (no reference),,,,
+quantized_sub,QuantizedKernels,unpaired (no reference),,,,
+quantized_tanh,QuantizedKernels,unpaired (no reference),,,,
+rad2deg,UnaryKernels,measured,0.023542,0.026899,1.1426,pass
+rad2deg_,UnaryKernels,measured,0.015384,0.016674,1.0838,pass
+rand,RandomKernels,unpaired (tp failed),,,,
+rand_like,RandomKernels,measured,0.104994,0.063590,0.6057,fail: max|diff|=0.974
+randint,RandomKernels,unpaired (host fallback),,,,
+randint_like,RandomKernels,unpaired (bad inputs),,,,
+randn,RandomKernels,unpaired (tp failed),,,,
+randn_like,RandomKernels,measured,0.110035,0.065200,0.5925,fail: max|diff|=4.47
+random_,RandomKernels,unpaired (bad inputs),,,,
+randperm,RandomKernels,unpaired (host fallback),,,,
+reciprocal,UnaryKernels,measured,0.019624,0.017814,0.9078,pass
+reciprocal_,UnaryKernels,measured,0.012496,0.011761,0.9412,pass
+reflection_pad1d,ShapeKernels,unpaired (bad inputs),,,,
+reflection_pad1d_backward,ShapeKernels,unpaired (bad inputs),,,,
+reflection_pad2d,ShapeKernels,unpaired (bad inputs),,,,
+reflection_pad2d_backward,ShapeKernels,unpaired (bad inputs),,,,
+reflection_pad3d,ShapeKernels,unpaired (bad inputs),,,,
+reflection_pad3d_backward,ShapeKernels,unpaired (bad inputs),,,,
+reflection_pad_nd,ShapeKernels,unpaired (no reference),,,,
+reflection_pad_nd_backward,ShapeKernels,unpaired (no reference),,,,
+relu,UnaryKernels,measured,0.020245,0.018780,0.9276,pass
+relu6,ActivationKernels,measured,0.021774,0.020583,0.9453,pass
+relu6_,ActivationKernels,measured,0.014346,0.011767,0.8202,pass
+relu_,UnaryKernels,measured,0.012551,0.011385,0.9071,pass
+remainder.Scalar,BinaryKernels,measured,0.025393,0.026367,1.0384,pass
+remainder.Scalar_Tensor,BinaryKernels,measured,0.024589,0.026018,1.0581,pass
+remainder.Tensor,BinaryKernels,measured,0.023322,0.022916,0.9826,pass
+remainder_.Scalar,BinaryKernels,measured,0.018462,0.018580,1.0064,pass
+remainder_.Tensor,BinaryKernels,measured,0.015445,0.014182,0.9183,pass
+renorm,NormalizationKernels,measured,0.032393,0.092535,2.8566,pass
+renorm_,NormalizationKernels,measured,0.024010,0.082804,3.4487,pass
+repeat,ShapeKernels,measured,0.003500,0.023240,6.6399,pass
+repeat_interleave.Tensor,IndexKernels,unpaired (bad inputs),,,,
+replication_pad1d,ShapeKernels,unpaired (bad inputs),,,,
+replication_pad1d_backward,ShapeKernels,unpaired (bad inputs),,,,
+replication_pad2d,ShapeKernels,unpaired (bad inputs),,,,
+replication_pad2d_backward,ShapeKernels,unpaired (bad inputs),,,,
+replication_pad3d,ShapeKernels,unpaired (bad inputs),,,,
+replication_pad3d_backward,ShapeKernels,unpaired (bad inputs),,,,
+replication_pad_nd,ShapeKernels,unpaired (no reference),,,,
+replication_pad_nd_backward,ShapeKernels,unpaired (no reference),,,,
+rms_norm,NormalizationKernels,unpaired (bad inputs),,,,
+rnn_relu,RNNKernels,unpaired (bad inputs),,,,
+rnn_tanh,RNNKernels,unpaired (bad inputs),,,,
+roi_align,VisionKernels,unpaired (no reference),,,,
+roll,ShapeKernels,measured,0.065863,0.035318,0.5362,pass
+rot90,ShapeKernels,measured,0.026151,0.031957,1.2220,pass
+rotary_embedding,AttentionKernels,unpaired (no reference),,,,
+rotary_embedding_backward,AttentionKernels,unpaired (no reference),,,,
+round,UnaryKernels,measured,0.019352,0.018711,0.9669,pass
+round_,UnaryKernels,measured,0.013231,0.011917,0.9007,pass
+rrelu_with_noise,ActivationKernels,measured,0.025940,0.076718,2.9575,pass
+rrelu_with_noise_,ActivationKernels,measured,0.063915,0.059114,0.9249,pass
+rrelu_with_noise_backward,ActivationKernels,measured,0.024174,0.027471,1.1364,pass
+rsqrt,UnaryKernels,measured,0.020554,0.019752,0.9610,pass
+rsqrt_,UnaryKernels,measured,0.011991,0.011981,0.9992,pass
+rsub.Scalar,BinaryKernels,unpaired (tp failed),,,,
+rsub.Tensor,BinaryKernels,measured,0.026108,0.025590,0.9802,pass
+scaled_dot_product_attention,FusionKernels,measured,0.399987,0.215218,0.5381,pass
+scaled_dot_product_attention_backward,AttentionKernels,unpaired (no reference),,,,
+scatter.src,IndexKernels,measured,0.110763,0.121782,1.0995,pass
+scatter.value,IndexKernels,measured,0.142461,0.137955,0.9684,pass
+scatter_.src,IndexKernels,measured,0.159802,0.097120,0.6078,pass
+scatter_.value,IndexKernels,measured,0.189829,0.115141,0.6066,pass
+scatter_add,IndexKernels,measured,0.112659,0.150702,1.3377,pass
+scatter_add_,IndexKernels,measured,0.158490,0.099614,0.6285,pass
+scatter_reduce,IndexKernels,measured,0.212391,0.209035,0.9842,pass
+scatter_reduce.two,IndexKernels,measured,0.212611,0.214519,1.0090,pass
+scatter_reduce_.two,IndexKernels,measured,0.220818,0.205522,0.9307,pass
+searchsorted.Scalar,IndexKernels,unpaired (bad inputs),,,,
+searchsorted.Tensor,IndexKernels,unpaired (bad inputs),,,,
+sec,UnaryKernels,unpaired (no reference),,,,
+select_backward,ShapeKernels,unpaired (bad inputs),,,,
+select_scatter,ShapeKernels,unpaired (bad inputs),,,,
+selu,ActivationKernels,measured,0.020047,0.020326,1.0139,pass
+selu_,ActivationKernels,measured,0.013270,0.011940,0.8998,pass
+sgn,UnaryKernels,measured,0.019842,0.018036,0.9090,pass
+sgn_,UnaryKernels,measured,0.012890,0.014543,1.1283,pass
+sigmoid,UnaryKernels,measured,0.020650,0.018744,0.9077,pass
+sigmoid_,UnaryKernels,measured,0.012506,0.011765,0.9408,pass
+sigmoid_backward,UnaryKernels,measured,0.020963,0.020340,0.9703,pass
+sign,UnaryKernels,measured,0.018733,0.017962,0.9589,pass
+sign_,UnaryKernels,measured,0.012516,0.011608,0.9275,pass
+signbit,UnaryKernels,measured,0.018467,0.020901,1.1318,pass
+silu,UnaryKernels,measured,0.020174,0.017890,0.8868,pass
+silu_,UnaryKernels,measured,0.012903,0.011642,0.9022,pass
+silu_and_mul,FusionKernels,unpaired (no reference),,,,
+silu_and_mul_backward,FusionKernels,unpaired (no reference),,,,
+silu_backward,UnaryKernels,measured,0.020437,0.019256,0.9423,pass
+silu_mul,FusionKernels,unpaired (no reference),,,,
+silu_mul_backward,FusionKernels,unpaired (no reference),,,,
+sin,UnaryKernels,measured,0.019924,0.019484,0.9779,pass
+sin_,UnaryKernels,measured,0.012506,0.010986,0.8784,pass
+sinc,UnaryKernels,measured,0.038788,0.025085,0.6467,pass
+sinc_,UnaryKernels,measured,0.029481,0.021282,0.7219,pass
+sinh,UnaryKernels,measured,0.020051,0.018191,0.9072,pass
+sinh_,UnaryKernels,measured,0.012337,0.011262,0.9129,pass
+size,ShapeKernels,measured,0.001018,0.002482,2.4385,pass
+size.int,ShapeKernels,unpaired (tp failed),,,,
+slice_backward,ShapeKernels,unpaired (bad inputs),,,,
+slice_scatter,ShapeKernels,measured,0.045012,0.075951,1.6874,pass
+slogdet,MatmulKernels,measured,0.043326,0.047567,1.0979,pass
+smm,SparseKernels,unpaired (bad inputs),,,,
+smooth_l1_loss,LossKernels,unpaired (bad inputs),,,,
+smooth_l1_loss_backward,LossKernels,unpaired (bad inputs),,,,
+snn_lif_seq,SnnKernels,unpaired (no reference),,,,
+snn_lif_step,SnnKernels,unpaired (no reference),,,,
+snn_surrogate_grad,SnnKernels,unpaired (no reference),,,,
+soft_margin_loss,LossKernels,unpaired (bad inputs),,,,
+soft_margin_loss_backward,LossKernels,unpaired (bad inputs),,,,
+softmax,ReduceKernels,measured,0.021593,0.028990,1.3425,pass
+softplus,ActivationKernels,measured,0.021887,0.022453,1.0259,pass
+softplus_backward,ActivationKernels,measured,0.024058,0.027997,1.1637,pass
+softshrink,ActivationKernels,measured,0.022328,0.020907,0.9363,pass
+softshrink_backward,ActivationKernels,measured,0.022971,0.022387,0.9746,pass
+sort,IndexKernels,measured,0.033785,0.027928,0.8266,pass
+sort.stable,IndexKernels,measured,0.035480,0.029923,0.8434,pass
+sparse_add,SparseKernels,unpaired (no reference),,,,
+sparse_coo_tensor,SparseKernels,unpaired (no reference),,,,
+sparse_mask,SparseKernels,unpaired (bad inputs),,,,
+sparse_mm,SparseKernels,unpaired (no reference),,,,
+sparse_mul,SparseKernels,unpaired (no reference),,,,
+sparse_sampled_addmm,SparseKernels,unpaired (bad inputs),,,,
+sparse_sampled_addmm.out,SparseKernels,unpaired (no reference),,,,
+sparse_sum,SparseKernels,unpaired (no reference),,,,
+spdiags,SparseKernels,unpaired (no reference),,,,
+sqrt,UnaryKernels,measured,0.021031,0.020696,0.9840,pass
+sqrt_,UnaryKernels,measured,0.012382,0.011912,0.9621,pass
+square,UnaryKernels,measured,0.023167,0.021636,0.9339,pass
+square_,UnaryKernels,measured,0.013857,0.014813,1.0690,pass
+squared_difference,BinaryKernels,unpaired (no reference),,,,
+squeeze_backward,ShapeKernels,unpaired (no reference),,,,
+stack,ShapeKernels,measured,0.024684,0.026915,1.0904,pass
+std,ReduceKernels,measured,0.044319,0.022713,0.5125,pass
+std.dim,ReduceKernels,measured,0.035040,0.029536,0.8429,pass
+std_mean,ReduceKernels,measured,0.038615,0.027054,0.7006,pass
+stft,SpectralKernels,unpaired (bad inputs),,,,
+stft_backward,SpectralKernels,unpaired (no reference),,,,
+stride,ShapeKernels,measured,0.001001,0.002401,2.3982,pass
+stride.int,ShapeKernels,unpaired (tp failed),,,,
+sub.Scalar,BinaryKernels,measured,0.023957,0.023220,0.9692,pass
+sub.Tensor,BinaryKernels,measured,0.025614,0.026067,1.0177,pass
+sub_.Scalar,BinaryKernels,measured,0.015572,0.015426,0.9906,pass
+sub_.Tensor,BinaryKernels,measured,0.018004,0.015997,0.8885,pass
+subtract.Scalar,BinaryKernels,measured,0.023896,0.023797,0.9958,pass
+subtract.Tensor,BinaryKernels,measured,0.025599,0.026047,1.0175,pass
+subtract_.Scalar,BinaryKernels,measured,0.024775,0.015386,0.6210,pass
+subtract_.Tensor,BinaryKernels,measured,0.027251,0.016916,0.6207,pass
+sum,ReduceKernels,measured,0.028331,0.028006,0.9885,pass
+sum.dim_IntList,ReduceKernels,measured,0.030010,0.033542,1.1177,pass
+sum_abs_error,ReduceKernels,unpaired (no reference),,,,
+sum_squared_error,ReduceKernels,unpaired (no reference),,,,
+svd,MatmulKernels,unpaired (bad inputs),,,,
+swish,UnaryKernels,unpaired (no reference),,,,
+take,IndexKernels,unpaired (bad inputs),,,,
+tan,UnaryKernels,measured,0.019619,0.019190,0.9781,pass
+tan_,UnaryKernels,measured,0.012662,0.011248,0.8883,pass
+tanh,UnaryKernels,measured,0.019424,0.018105,0.9321,pass
+tanh_,UnaryKernels,measured,0.012840,0.010936,0.8516,pass
+tanh_backward,UnaryKernels,measured,0.021182,0.019712,0.9306,pass
+tanhshrink,ActivationKernels,unpaired (no reference),,,,
+threshold,ActivationKernels,measured,0.021796,0.022648,1.0391,pass
+threshold_,ActivationKernels,measured,0.013963,0.013283,0.9513,pass
+threshold_backward,UnaryKernels,measured,0.022453,0.020463,0.9114,pass
+to_dense,SparseKernels,unpaired (tp failed),,,,
+to_sparse,SparseKernels,unpaired (bad inputs),,,,
+to_sparse.sparse_dim,SparseKernels,unpaired (tp failed),,,,
+to_sparse_bsc,SparseKernels,unpaired (bad inputs),,,,
+to_sparse_bsr,SparseKernels,unpaired (bad inputs),,,,
+to_sparse_csc,SparseKernels,measured,0.233591,0.286987,1.2286,pass
+to_sparse_csr,SparseKernels,unpaired (tp failed),,,,
+topk,IndexKernels,unpaired (bad inputs),,,,
+trace,ShapeKernels,measured,0.118721,0.019481,0.1641,pass
+trace_backward,ShapeKernels,unpaired (bad inputs),,,,
+trapezoid,MiscKernels,measured,0.140452,0.097551,0.6946,pass
+triangular_solve,MatmulKernels,unpaired (bad inputs),,,,
+tril,ShapeKernels,measured,0.023818,0.023650,0.9929,pass
+tril_,ShapeKernels,measured,0.019101,0.014339,0.7507,pass
+triplet_margin_loss,LossKernels,measured,0.233354,0.133364,0.5715,pass
+triu,ShapeKernels,measured,0.024163,0.023073,0.9549,pass
+triu_,ShapeKernels,measured,0.014958,0.014164,0.9469,pass
+true_divide.Scalar,BinaryKernels,measured,0.023454,0.023031,0.9820,pass
+true_divide.Tensor,BinaryKernels,measured,0.024007,0.022308,0.9292,pass
+true_divide_.Scalar,BinaryKernels,measured,0.014948,0.015084,1.0091,pass
+true_divide_.Tensor,BinaryKernels,measured,0.017007,0.014925,0.8776,pass
+trunc,UnaryKernels,measured,0.019798,0.018499,0.9344,pass
+trunc_,UnaryKernels,measured,0.012841,0.011287,0.8790,pass
+unfold_backward,ShapeKernels,unpaired (bad inputs),,,,
+uniform_,RandomKernels,unpaired (bad inputs),,,,
+unique,SelectKernels,unpaired (no reference),,,,
+unique_dim,SelectKernels,measured,0.212749,0.232341,1.0921,pass
+unique_dim_consecutive,SelectKernels,measured,0.210058,0.324805,1.5463,pass
+upsample_bicubic2d,ConvPoolKernels,measured,0.031243,0.030225,0.9674,pass
+upsample_bicubic2d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+upsample_bilinear2d,ConvPoolKernels,measured,0.032689,0.028410,0.8691,pass
+upsample_bilinear2d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+upsample_linear1d,ConvPoolKernels,unpaired (tp failed),,,,
+upsample_linear1d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+upsample_nearest1d,ConvPoolKernels,unpaired (tp failed),,,,
+upsample_nearest1d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+upsample_nearest2d,ConvPoolKernels,measured,0.029412,0.027775,0.9443,pass
+upsample_nearest2d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+upsample_nearest3d,ConvPoolKernels,measured,0.023264,0.028370,1.2195,pass
+upsample_nearest3d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+upsample_trilinear3d,ConvPoolKernels,measured,0.049139,0.048122,0.9793,pass
+upsample_trilinear3d_backward,ConvPoolKernels,unpaired (bad inputs),,,,
+vander,ShapeKernels,measured,0.039097,0.044162,1.1296,pass
+var,ReduceKernels,measured,0.046418,0.024160,0.5205,pass
+var.dim,ReduceKernels,measured,0.033412,0.028791,0.8617,pass
+var_mean,ReduceKernels,measured,0.038247,0.025478,0.6661,pass
+vdot,MatmulKernels,measured,0.023018,0.022240,0.9662,pass
+where.Scalar,LogicalKernels,measured,0.064180,0.058796,0.9161,pass
+where.ScalarOther,LogicalKernels,measured,0.050074,0.044349,0.8857,pass
+where.ScalarSelf,LogicalKernels,measured,0.050229,0.044371,0.8834,pass
+where.self,LogicalKernels,measured,0.025019,0.023775,0.9502,pass
+xlog1py,BinaryKernels,unpaired (no reference),,,,
+xlogy,BinaryKernels,measured,0.023443,0.025241,1.0767,pass
+xlogy.Scalar_Other,BinaryKernels,measured,0.021505,0.026399,1.2276,pass
+xlogy.Scalar_Self,BinaryKernels,measured,0.021331,0.026359,1.2357,pass
+xlogy.Tensor,BinaryKernels,measured,0.023480,0.025280,1.0766,pass
+xlogy_,BinaryKernels,measured,0.015756,0.015227,0.9664,pass
+xlogy_.Scalar_Other,BinaryKernels,measured,0.014010,0.015100,1.0778,pass
+xlogy_.Tensor,BinaryKernels,measured,0.015279,0.015228,0.9967,pass
+zero_,CopyKernels,measured,0.014169,0.012700,0.8964,pass
+zeros,CopyKernels,unpaired (tp failed),,,,
+zeros_like,CopyKernels,unpaired (tp failed),,,,
