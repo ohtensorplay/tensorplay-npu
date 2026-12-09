@@ -29,23 +29,30 @@ const OpApi& smooth_l1_loss_api() {
 
 Tensor smooth_l1_loss_kernel(const Tensor& self, const Tensor& target, int64_t reduction,
                              double beta) {
+    // An integer target promotes to the floating type the loss is reported in.
     const bool native = self.device().is_privateuse1() && target.device().is_privateuse1() &&
-                        is_native_float(self.dtype()) && self.dtype() == target.dtype() &&
                         self.sizes().vec() == target.sizes().vec() &&
                         self.dim() <= kMaxAclDims && !has_negative_stride(self) &&
-                        !has_negative_stride(target) && smooth_l1_loss_api().valid();
+                        !has_negative_stride(target) && smooth_l1_loss_api().valid() &&
+                        is_native_float(binary_result_dtype(self, target));
     if (!native) {
         return cpu_fallback::Kernel<"smooth_l1_loss", sig::smooth_l1_loss>::call(
             self, target, reduction, beta);
     }
     const int index = index_of(self.device());
-    const DType dtype = self.dtype();
+    const DType dtype = binary_result_dtype(self, target);
+    const Tensor self_op = compute_operand(self, dtype);
+    const Tensor target_op = compute_operand(target, dtype);
+    if (!self_op.device().is_privateuse1() || !target_op.device().is_privateuse1()) {
+        return cpu_fallback::Kernel<"smooth_l1_loss", sig::smooth_l1_loss>::call(
+            self, target, reduction, beta);
+    }
     if (reduction == 0) {
-        Tensor loss = empty_on(self.sizes().vec(), dtype, index);
+        Tensor loss = empty_on(self_op.sizes().vec(), dtype, index);
         if (loss.numel() == 0) return loss;
         AclArgs args;
-        const AclTensorRef selfr = args.tensor(self);
-        const AclTensorRef targetr = args.tensor(target);
+        const AclTensorRef selfr = args.tensor(self_op);
+        const AclTensorRef targetr = args.tensor(target_op);
         const AclTensorRef lossr = args.tensor(loss);
         smooth_l1_loss_api().run(index, selfr, targetr, reduction,
                                  static_cast<float>(beta), lossr);
@@ -54,8 +61,8 @@ Tensor smooth_l1_loss_kernel(const Tensor& self, const Tensor& target, int64_t r
     // mean/sum produce a 0-d result; the operator describes it as such.
     Tensor loss = empty_on({}, dtype, index);
     AclArgs args;
-    const AclTensorRef selfr = args.tensor(self);
-    const AclTensorRef targetr = args.tensor(target);
+    const AclTensorRef selfr = args.tensor(self_op);
+    const AclTensorRef targetr = args.tensor(target_op);
     const AclTensorRef lossr = args.tensor_0d(loss);
     smooth_l1_loss_api().run(index, selfr, targetr, reduction, static_cast<float>(beta), lossr);
     return loss;
@@ -70,6 +77,28 @@ bool loss_pair(const Tensor& self, const Tensor& target) {
            self.dtype() == target.dtype() && is_native_float(self.dtype()) &&
            self.dim() <= kMaxAclDims && target.dim() <= kMaxAclDims &&
            !has_negative_stride(self) && !has_negative_stride(target);
+}
+
+// A pair the device can read together.  The operator takes one type, so an
+// integer target -- which every loss schema allows -- promotes to the floating
+// type the loss is reported in, exactly as the front end promotes it.
+struct LossOperands {
+    DType dtype;
+    Tensor self;
+    Tensor target;
+};
+
+std::optional<LossOperands> loss_operands(const Tensor& self, const Tensor& target) {
+    if (!self.device().is_privateuse1() || !target.device().is_privateuse1()) return std::nullopt;
+    if (self.dim() > kMaxAclDims || target.dim() > kMaxAclDims) return std::nullopt;
+    if (has_negative_stride(self) || has_negative_stride(target)) return std::nullopt;
+    const DType dtype = binary_result_dtype(self, target);
+    if (!is_native_float(dtype)) return std::nullopt;
+    LossOperands operands{dtype, compute_operand(self, dtype), compute_operand(target, dtype)};
+    if (!operands.self.device().is_privateuse1() || !operands.target.device().is_privateuse1()) {
+        return std::nullopt;
+    }
+    return operands;
 }
 
 // An optional companion plane (a weight) that the device can read.
@@ -92,21 +121,32 @@ Tensor loss_plane(const Tensor& self, const Tensor& target, DType dtype, int ind
 
 Tensor l1_loss_kernel(const Tensor& self, const Tensor& target, int64_t reduction) {
     static const OpApi api("aclnnL1Loss");
-    if (!loss_pair(self, target) || !loss_reduction(reduction) || !api.valid()) {
+    // An integer target is read as a value, not as a label: it promotes to the
+    // floating type the loss is reported in, exactly as the front end does.
+    const bool mixed = self.device().is_privateuse1() && target.device().is_privateuse1() &&
+                       self.dim() <= kMaxAclDims && target.dim() <= kMaxAclDims &&
+                       !has_negative_stride(self) && !has_negative_stride(target) &&
+                       is_native_float(binary_result_dtype(self, target));
+    if (!mixed || !loss_reduction(reduction) || !api.valid()) {
         return cpu_fallback::Kernel<"l1_loss", sig::l1_loss>::call(self, target, reduction);
     }
     const int index = index_of(self.device());
-    const DType dtype = self.dtype();
+    const DType dtype = binary_result_dtype(self, target);
+    const Tensor self_op = compute_operand(self, dtype);
+    const Tensor target_op = compute_operand(target, dtype);
+    if (!self_op.device().is_privateuse1() || !target_op.device().is_privateuse1()) {
+        return cpu_fallback::Kernel<"l1_loss", sig::l1_loss>::call(self, target, reduction);
+    }
     const std::vector<int64_t> shape =
-        broadcast_shapes(self.sizes().vec(), target.sizes().vec());
+        broadcast_shapes(self_op.sizes().vec(), target_op.sizes().vec());
     if (shape.empty() || shape.size() > kMaxAclDims) {
         return cpu_fallback::Kernel<"l1_loss", sig::l1_loss>::call(self, target, reduction);
     }
-    Tensor out = loss_plane(self, target, dtype, index, reduction, true);
+    Tensor out = loss_plane(self_op, target_op, dtype, index, reduction, true);
     if (reduction == 0 && out.numel() == 0) return out;
     AclArgs args;
-    const AclTensorRef sr = args.tensor(self);
-    const AclTensorRef tr = args.tensor(target);
+    const AclTensorRef sr = args.tensor(self_op);
+    const AclTensorRef tr = args.tensor(target_op);
     const AclTensorRef outr = reduction == 0 ? args.tensor(out) : args.tensor_0d(out);
     api.run(index, sr, tr, reduction, outr);
     return out;
@@ -114,23 +154,24 @@ Tensor l1_loss_kernel(const Tensor& self, const Tensor& target, int64_t reductio
 
 Tensor soft_margin_loss_kernel(const Tensor& self, const Tensor& target, int64_t reduction) {
     static const OpApi api("aclnnSoftMarginLoss");
-    if (!loss_pair(self, target) || !loss_reduction(reduction) || !api.valid()) {
+    const std::optional<LossOperands> operands = loss_operands(self, target);
+    if (!operands || !loss_reduction(reduction) || !api.valid()) {
         return cpu_fallback::Kernel<"soft_margin_loss", sig::soft_margin_loss>::call(
             self, target, reduction);
     }
+    const auto& [dtype, self_op, target_op] = operands.value();
     const int index = index_of(self.device());
-    const DType dtype = self.dtype();
     const std::vector<int64_t> shape =
-        broadcast_shapes(self.sizes().vec(), target.sizes().vec());
+        broadcast_shapes(self_op.sizes().vec(), target_op.sizes().vec());
     if (shape.empty() || shape.size() > kMaxAclDims) {
         return cpu_fallback::Kernel<"soft_margin_loss", sig::soft_margin_loss>::call(
             self, target, reduction);
     }
-    Tensor out = loss_plane(self, target, dtype, index, reduction, true);
+    Tensor out = loss_plane(self_op, target_op, dtype, index, reduction, true);
     if (reduction == 0 && out.numel() == 0) return out;
     AclArgs args;
-    const AclTensorRef sr = args.tensor(self);
-    const AclTensorRef tr = args.tensor(target);
+    const AclTensorRef sr = args.tensor(self_op);
+    const AclTensorRef tr = args.tensor(target_op);
     const AclTensorRef outr = reduction == 0 ? args.tensor(out) : args.tensor_0d(out);
     api.run(index, sr, tr, reduction, outr);
     return out;
@@ -139,23 +180,24 @@ Tensor soft_margin_loss_kernel(const Tensor& self, const Tensor& target, int64_t
 Tensor kl_div_kernel(const Tensor& self, const Tensor& target, int64_t reduction,
                      bool log_target) {
     static const OpApi api("aclnnKlDiv");
-    if (!loss_pair(self, target) || !loss_reduction(reduction) || !api.valid()) {
+    const std::optional<LossOperands> operands = loss_operands(self, target);
+    if (!operands || !loss_reduction(reduction) || !api.valid()) {
         return cpu_fallback::Kernel<"kl_div", sig::kl_div>::call(self, target, reduction,
                                                                  log_target);
     }
+    const auto& [dtype, self_op, target_op] = operands.value();
     const int index = index_of(self.device());
-    const DType dtype = self.dtype();
     const std::vector<int64_t> shape =
-        broadcast_shapes(self.sizes().vec(), target.sizes().vec());
+        broadcast_shapes(self_op.sizes().vec(), target_op.sizes().vec());
     if (shape.empty() || shape.size() > kMaxAclDims) {
         return cpu_fallback::Kernel<"kl_div", sig::kl_div>::call(self, target, reduction,
                                                                  log_target);
     }
-    Tensor out = loss_plane(self, target, dtype, index, reduction, true);
+    Tensor out = loss_plane(self_op, target_op, dtype, index, reduction, true);
     if (reduction == 0 && out.numel() == 0) return out;
     AclArgs args;
-    const AclTensorRef sr = args.tensor(self);
-    const AclTensorRef tr = args.tensor(target);
+    const AclTensorRef sr = args.tensor(self_op);
+    const AclTensorRef tr = args.tensor(target_op);
     const AclTensorRef outr = reduction == 0 ? args.tensor(out) : args.tensor_0d(out);
     api.run(index, sr, tr, reduction, log_target, outr);
     return out;
@@ -463,12 +505,17 @@ Tensor margin_ranking_loss_kernel(const Tensor& input1, const Tensor& input2,
         return cpu_fallback::Kernel<"margin_ranking_loss", sig::margin_ranking_loss>::call(
             input1, input2, target, margin, reduction);
     };
-    if (!loss_pair(input1, input2) || !loss_pair(input1, target) ||
-        !loss_reduction(reduction) || input1.sizes().vec() != input2.sizes().vec() ||
+    // A target of whole numbers is a value here, not a label: it promotes to
+    // the floating type the loss is reported in, as the front end does.
+    const std::optional<LossOperands> pair = loss_operands(input1, target);
+    if (!pair || !loss_reduction(reduction) ||
+        input1.sizes().vec() != input2.sizes().vec() ||
         input1.sizes().vec() != target.sizes().vec() || input1.numel() == 0) {
         return host();
     }
-    const Tensor shifted = input2.sub(input1).mul(target).add(Scalar(margin));
+    const Tensor other = compute_operand(input2, pair->dtype);
+    if (!other.device().is_privateuse1()) return host();
+    const Tensor shifted = other.sub(pair->self).mul(pair->target).add(Scalar(margin));
     const Tensor loss = Tensor::where(shifted.lt(Scalar(0.0)), Scalar(0.0), shifted);
     if (!loss.device().is_privateuse1()) return host();
     const Tensor out = reduce_plane(loss, reduction);
@@ -483,15 +530,19 @@ Tensor hinge_embedding_loss_kernel(const Tensor& input, const Tensor& target, do
         return cpu_fallback::Kernel<"hinge_embedding_loss", sig::hinge_embedding_loss>::call(
             input, target, margin, reduction);
     };
-    if (!loss_pair(input, target) || !loss_reduction(reduction) ||
+    // The target carries the +1/-1 marks, so a whole-number target promotes.
+    const std::optional<LossOperands> pair = loss_operands(input, target);
+    if (!pair || !loss_reduction(reduction) ||
         input.sizes().vec() != target.sizes().vec() || input.numel() == 0) {
         return host();
     }
-    const Tensor zero = input.mul(Scalar(0.0));
-    const Tensor slack = input.neg().add(Scalar(margin));
+    const Tensor self = pair->self;
+    const Tensor t = pair->target;
+    const Tensor zero = self.mul(Scalar(0.0));
+    const Tensor slack = self.neg().add(Scalar(margin));
     const Tensor clamped = Tensor::where(slack.lt(Scalar(0.0)), Scalar(0.0), slack);
-    const Tensor margin_part = Tensor::where(target.ne(Scalar(1.0)), clamped, zero);
-    const Tensor self_part = Tensor::where(target.ne(Scalar(-1.0)), input, zero);
+    const Tensor margin_part = Tensor::where(t.ne(Scalar(1.0)), clamped, zero);
+    const Tensor self_part = Tensor::where(t.ne(Scalar(-1.0)), self, zero);
     const Tensor loss = margin_part.add(self_part);
     if (!loss.device().is_privateuse1()) return host();
     const Tensor out = reduce_plane(loss, reduction);
@@ -593,22 +644,26 @@ Tensor poisson_nll_loss_kernel(const Tensor& input, const Tensor& target, bool l
         return cpu_fallback::Kernel<"poisson_nll_loss", sig::poisson_nll_loss>::call(
             input, target, log_input, full, eps, reduction);
     };
-    if (!loss_pair(input, target) || !loss_reduction(reduction) ||
+    // Counts arrive as whole numbers and are read as values.
+    const std::optional<LossOperands> pair = loss_operands(input, target);
+    if (!pair || !loss_reduction(reduction) ||
         input.sizes().vec() != target.sizes().vec() || input.numel() == 0) {
         return host();
     }
+    const Tensor t = pair->target;
+    const Tensor x = pair->self;
     Tensor loss = log_input
-                      ? input.exp().sub(target.mul(input))
-                      : input.sub(target.mul(input.add(Scalar(eps)).log()));
+                      ? x.exp().sub(t.mul(x))
+                      : x.sub(t.mul(x.add(Scalar(eps)).log()));
     if (!loss.device().is_privateuse1()) return host();
     if (full) {
-        const Tensor positive = target.gt(Scalar(1.0));
-        const Tensor safe = Tensor::where(positive, target, Tensor::ones_like(target));
+        const Tensor positive = t.gt(Scalar(1.0));
+        const Tensor safe = Tensor::where(positive, t, Tensor::ones_like(t));
         const Tensor stirling =
-            Tensor::xlogy(target, safe)
+            Tensor::xlogy(t, safe)
                 .sub(safe)
                 .add(safe.mul(Scalar(6.28318530717958647692)).log().mul(Scalar(0.5)))
-                .mul(cast_on_device(positive, input.dtype()));
+                .mul(cast_on_device(positive, x.dtype()));
         loss = loss.add(stirling);
         if (!loss.device().is_privateuse1()) return host();
     }
@@ -627,15 +682,18 @@ Tensor poisson_nll_loss_backward_kernel(const Tensor& grad_output, const Tensor&
             grad_output, input, target, log_input, full, eps, reduction);
     };
     (void)full;
-    if (!loss_pair(input, target) || !loss_reduction(reduction) ||
+    const std::optional<LossOperands> pair = loss_operands(input, target);
+    if (!pair || !loss_reduction(reduction) ||
         input.sizes().vec() != target.sizes().vec() || input.numel() == 0 ||
         !grad_output.device().is_privateuse1() || grad_output.dtype() != input.dtype() ||
         grad_output.dim() > kMaxAclDims || has_negative_stride(grad_output)) {
         return host();
     }
+    const Tensor t = pair->target;
+    const Tensor x = pair->self;
     const Tensor slope = log_input
-                             ? input.exp().sub(target)
-                             : target.div(input.add(Scalar(eps))).neg().add(Scalar(1.0));
+                             ? x.exp().sub(t)
+                             : t.div(x.add(Scalar(eps))).neg().add(Scalar(1.0));
     Tensor g = slope.mul(grad_output);
     if (reduction == 1) g = g.div(Scalar(static_cast<double>(input.numel())));
     return g.device().is_privateuse1() ? g : host();
