@@ -214,6 +214,8 @@ AclArgs::~AclArgs() {
     for (aclScalar* scalar : scalars_) aclDestroyScalar(scalar);
     for (aclIntArray* array : arrays_) aclDestroyIntArray(array);
     for (aclBoolArray* array : bool_arrays_) aclDestroyBoolArray(array);
+    // A list owns the element descriptors it was built from, so they are not
+    // in ``tensors_`` and are released with the list.
     for (aclTensorList* list : tensor_lists_) aclDestroyTensorList(list);
 }
 
@@ -244,6 +246,12 @@ AclTensorRef AclArgs::tensor_0d(const Tensor& t) {
 }
 
 AclTensorRef AclArgs::tensor_format(const Tensor& t, aclFormat format) {
+    AclTensorRef view = make_tensor(t, format);
+    tensors_.push_back(view.ptr);
+    return view;
+}
+
+AclTensorRef AclArgs::make_tensor(const Tensor& t, aclFormat format) {
     TP_CHECK(t.device().is_privateuse1(), "aclnn operand is not a device tensor");
     TP_CHECK(t.dim() <= kMaxAclDims, "rank ", t.dim(), " exceeds the acl tensor limit");
     aclDataType data_type = ACL_DT_UNDEFINED;
@@ -275,7 +283,6 @@ AclTensorRef AclArgs::tensor_format(const Tensor& t, aclFormat format) {
         static_cast<int64_t>(t.impl()->storage_offset()), format, &storage_elems, 1,
         const_cast<void*>(storage.data()));
     TP_CHECK(created != nullptr, "aclCreateTensor failed for ", t.dtype(), " rank ", t.dim());
-    tensors_.push_back(created);
     AclTensorRef view;
     view.ptr = created;
     view.storage = const_cast<void*>(storage.data());
@@ -412,8 +419,11 @@ AclTensorListRef AclArgs::tensor_list(const std::vector<Tensor>& tensors) {
     views.reserve(tensors.size());
     std::vector<aclTensor*> elements;
     elements.reserve(tensors.size());
+    // The list takes ownership of these descriptors; they are released by
+    // ``aclDestroyTensorList`` and must not be registered for a separate
+    // release here.
     for (const Tensor& t : tensors) {
-        views.push_back(tensor(t));
+        views.push_back(make_tensor(t, ACL_FORMAT_ND));
         elements.push_back(views.back().ptr);
     }
     aclTensorList* created = aclCreateTensorList(elements.data(), elements.size());
@@ -445,7 +455,8 @@ OpApi::OpApi(const char* name) : name_(name) {
     execute_ = op_api_symbol(name);
     const detail::ExecCacheApi& cache = detail::exec_cache_api();
     cacheable_ = cache.get != nullptr && cache.init != nullptr && cache.set_key != nullptr &&
-                 (cache.usable == nullptr || cache.usable(name));
+                 (cache.usable == nullptr || cache.usable(name)) &&
+                 std::getenv("TP_NPU_NO_EXEC_CACHE") == nullptr;
 }
 
 } // namespace npu

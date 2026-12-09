@@ -153,6 +153,9 @@ public:
     AclTensorListRef tensor_list(const std::vector<Tensor>& tensors);
 
 private:
+    // Builds the descriptor without transferring ownership to this object.
+    AclTensorRef make_tensor(const Tensor& t, aclFormat format);
+
     std::vector<aclTensor*> tensors_;
     std::vector<aclScalar*> scalars_;
     std::vector<aclIntArray*> arrays_;
