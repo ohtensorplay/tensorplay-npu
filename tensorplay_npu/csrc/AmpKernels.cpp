@@ -3,9 +3,9 @@
 // The update is a scalar state machine driven by the overflows flag: on an
 // overflow the scale backs off and the growth tracker resets; otherwise the
 // tracker advances and, once it reaches the interval, the scale grows and the
-// tracker resets again.  The flag and the tracker are single elements, so
-// their values decide the branch on the host while the buffers themselves stay
-// on the device and are written back in place.
+// tracker resets again.  The flag and the tracker are single elements, so the
+// whole step runs as one fused launch that reads and rewrites both state
+// buffers in place, with no host round trip.
 
 #include <cstdint>
 #include <vector>
@@ -31,28 +31,23 @@ bool amp_scalar(const Tensor& t, DType dtype) {
 Tensor& amp_update_scale_kernel(Tensor& self, Tensor& growth_tracker,
                                 const Tensor& found_inf, double growth_factor,
                                 double backoff_factor, int64_t growth_interval) {
-    if (!amp_scalar(self, DType::Float32) || !amp_scalar(growth_tracker, DType::Int32) ||
-        !amp_scalar(found_inf, DType::Float32)) {
+    static const OpApi api("aclnnAmpUpdateScale");
+    if (!api.valid() || !amp_scalar(self, DType::Float32) ||
+        !amp_scalar(growth_tracker, DType::Int32) || !amp_scalar(found_inf, DType::Float32)) {
         return cpu_fallback::Kernel<"_amp_update_scale_", sig::_amp_update_scale_>::call(
             self, growth_tracker, found_inf, growth_factor, backoff_factor,
             growth_interval);
     }
-    const float scale = self.to(Device(DeviceType::CPU)).item().toDouble();
-    const int64_t tracker = growth_tracker.to(Device(DeviceType::CPU)).item().to<int64_t>();
-    int64_t next_tracker = tracker;
-    float next_scale = scale;
-    if (found_inf.to(Device(DeviceType::CPU)).item().toDouble() > 0.0) {
-        next_scale = static_cast<float>(static_cast<double>(scale) * backoff_factor);
-        next_tracker = 0;
-    } else {
-        next_tracker += 1;
-        if (next_tracker == growth_interval) {
-            next_scale = static_cast<float>(static_cast<double>(scale) * growth_factor);
-            next_tracker = 0;
-        }
-    }
-    self.fill_(Scalar(static_cast<double>(next_scale)));
-    growth_tracker.fill_(Scalar(next_tracker));
+    // The fused update reads the two state scalars and writes the new values
+    // back into the same buffers: both are single elements, so aliasing the
+    // output with the state is safe and keeps the whole step on the device.
+    const int index = index_of(self.device());
+    AclArgs args;
+    const AclTensorRef scale = args.tensor(self);
+    const AclTensorRef tracker = args.tensor(growth_tracker);
+    const AclTensorRef overflow = args.tensor(found_inf);
+    api.run(index, scale, tracker, overflow, growth_factor, backoff_factor,
+            growth_interval, scale, tracker);
     return self;
 }
 
