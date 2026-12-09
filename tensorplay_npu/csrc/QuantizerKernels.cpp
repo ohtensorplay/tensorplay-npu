@@ -16,6 +16,7 @@
 #include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "DType.h"
+#include "QuantParams.h"
 #include "Quantizer.h"
 #include "TpxOps.h"
 #include "tensorplay/ops/KernelSignatures.h"
@@ -251,52 +252,41 @@ Tensor empty_quantized_kernel(const std::vector<int64_t>& size, const Tensor& qt
 
 // -- dynamic quantization --------------------------------------------------
 
-// Scale and zero point that cover ``[x_min, x_max]`` on the integer grid.
-// The range is widened to include zero so the origin is exactly representable,
-// and a floor on the scale keeps the grid out of the subnormal range.
-void dynamic_qparams(double x_min, double x_max, bool reduce_range, int64_t qmin,
-                     int64_t qmax, double* scale, int64_t* zero_point) {
+// Scale and zero point that cover ``[x_min, x_max]`` on the integer grid: the
+// shared affine derivation with the range narrowed to the requested window.
+AffineParams dynamic_qparams(double x_min, double x_max, bool reduce_range,
+                             int64_t qmin, int64_t qmax) {
     if (reduce_range) {
         qmin /= 2;
         qmax /= 2;
     }
-    double lo = std::min(x_min, 0.0);
-    double hi = std::max(x_max, 0.0);
-    double sc = (hi - lo) / static_cast<double>(qmax - qmin);
-    if (static_cast<float>(sc) == 0.0f || std::isinf(1.0f / static_cast<float>(sc))) {
-        sc = 0.1;
+    return choose_affine_params(x_min, x_max, qmin, qmax, /*symmetric=*/false);
+}
+
+// The affine parameters for a whole-tensor observer: the extremes come from the
+// device reduction, the grid from the shared derivation over the [0, 255]
+// window (halved when the caller asks for the reduced range).
+std::tuple<double, int64_t> choose_qparams_per_tensor_kernel(const Tensor& self,
+                                                             bool reduce_range) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"_choose_qparams_per_tensor",
+                                    sig::_choose_qparams_per_tensor>::call(self,
+                                                                           reduce_range);
+    };
+    if (!self.device().is_privateuse1() || !isFloatingType(self.dtype()) ||
+        self.numel() == 0 || has_negative_stride(self)) {
+        return host();
     }
-    constexpr double kSmallScale = 6.1e-5;
-    if (sc < kSmallScale) {
-        const double original = sc;
-        sc = kSmallScale;
-        if (lo == 0.0) {
-            hi = kSmallScale * static_cast<double>(qmax - qmin);
-        } else if (hi == 0.0) {
-            lo = -kSmallScale * static_cast<double>(qmax - qmin);
-        } else {
-            const double amplifier = kSmallScale / original;
-            lo *= amplifier;
-            hi *= amplifier;
-        }
+    const auto range = self.aminmax({}, false);
+    if (!std::get<0>(range).device().is_privateuse1() ||
+        !std::get<1>(range).device().is_privateuse1()) {
+        return host();
     }
-    const double from_min = static_cast<double>(qmin) - lo / sc;
-    const double from_max = static_cast<double>(qmax) - hi / sc;
-    const double min_error =
-        std::abs(static_cast<double>(qmin)) - std::abs(lo / sc);
-    const double max_error =
-        std::abs(static_cast<double>(qmax)) - std::abs(hi / sc);
-    const double initial = min_error < max_error ? from_min : from_max;
-    int64_t zp;
-    if (initial < static_cast<double>(qmin)) {
-        zp = qmin;
-    } else if (initial > static_cast<double>(qmax)) {
-        zp = qmax;
-    } else {
-        zp = static_cast<int64_t>(std::nearbyint(initial));
-    }
-    *scale = sc;
-    *zero_point = zp;
+    const double x_min = std::get<0>(range).item().toDouble();
+    const double x_max = std::get<1>(range).item().toDouble();
+    const AffineParams qp = dynamic_qparams(x_min, x_max, reduce_range, /*qmin=*/0,
+                                            /*qmax=*/255);
+    return {qp.scale, qp.zero_point};
 }
 
 Tensor quantize_per_tensor_dynamic_kernel(const Tensor& self, DType dtype,
@@ -312,20 +302,19 @@ Tensor quantize_per_tensor_dynamic_kernel(const Tensor& self, DType dtype,
     }
     if (dtype == DType::Float16) return self.to(DType::Float16);
     if (dtype != DType::QInt8 && dtype != DType::QUInt8) return host();
-    Tensor flat = ops::reshape(self, {self.numel()});
-    const double x_min = tensorplay::detail::redispatch_amin_function(flat, {}, false)
-                             .item()
-                             .toDouble();
-    const double x_max = tensorplay::detail::redispatch_amax_function(flat, {}, false)
-                             .item()
-                             .toDouble();
+    const auto range = self.aminmax({}, false);
+    if (!std::get<0>(range).device().is_privateuse1() ||
+        !std::get<1>(range).device().is_privateuse1()) {
+        return host();
+    }
+    const double x_min = std::get<0>(range).item().toDouble();
+    const double x_max = std::get<1>(range).item().toDouble();
     const int64_t qmin = dtype == DType::QInt8 ? -128 : 0;
     const int64_t qmax = dtype == DType::QInt8 ? 127 : 255;
-    double scale = 1.0;
-    int64_t zero_point = 0;
-    dynamic_qparams(x_min, x_max, reduce_range, qmin, qmax, &scale, &zero_point);
-    return tensorplay::detail::redispatch_quantize_per_tensor_function(self, scale,
-                                                                       zero_point, dtype);
+    const AffineParams qp = dynamic_qparams(x_min, x_max, reduce_range, qmin, qmax);
+    return tensorplay::detail::redispatch_quantize_per_tensor_function(self, qp.scale,
+                                                                      qp.zero_point,
+                                                                      dtype);
 }
 
 }  // namespace
@@ -358,6 +347,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUQuantizerKernels) {
     m.impl("quantize_per_tensor_dynamic",
            static_cast<sig::quantize_per_tensor_dynamic*>(
                &quantize_per_tensor_dynamic_kernel));
+    m.impl("_choose_qparams_per_tensor",
+           static_cast<sig::_choose_qparams_per_tensor*>(
+               &choose_qparams_per_tensor_kernel));
 }
 
 }  // namespace npu
