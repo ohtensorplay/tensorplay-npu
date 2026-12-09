@@ -1008,12 +1008,12 @@ Tensor avg_pool2d_backward_kernel(const Tensor& grad_output, const Tensor& input
     Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
     if (dx.numel() == 0) return dx;
     AclArgs args;
-    const AclTensorRef dyr = args.tensor(dy);
-    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef dyr = args.tensor_format(dy, ACL_FORMAT_NCHW);
+    const AclTensorRef xr = args.tensor_format(x, ACL_FORMAT_NCHW);
     const AclIntArrayRef kr = args.ints({g.kH, g.kW});
     const AclIntArrayRef strr = args.ints({g.sH, g.sW});
     const AclIntArrayRef padr = args.ints({g.pH, g.pW});
-    const AclTensorRef dxr = args.tensor(dx);
+    const AclTensorRef dxr = args.tensor_format(dx, ACL_FORMAT_NCHW);
     api.run(index, dyr, xr, kr, strr, padr, ceil_mode, count_include_pad,
             divisor_override.value_or(0), 0, dxr);
     return dx;
