@@ -374,6 +374,10 @@ struct ExecCacheApi {
     aclOpExecutor* (*find)(const uint8_t*, size_t, uint64_t*) = nullptr;
     bool (*usable)(const char*) = nullptr;
     void (*add_tensor_addr)(void*) = nullptr;
+    // The operator library's per-thread scratch pool: phase 1 allocates its
+    // descriptors out of it, so the pool has to be open while a call runs.
+    int (*huge_mem_init)(void*, bool) = nullptr;
+    int (*huge_mem_uninit)(void*, bool) = nullptr;
 };
 
 const ExecCacheApi& exec_cache_api();
@@ -453,6 +457,9 @@ public:
         const bool cacheable =
             cacheable_ && cache.find != nullptr && cache.init != nullptr &&
             cache.set_key != nullptr && cache.add_tensor_addr != nullptr;
+        // The descriptor pool has to be open while phase 1 and 2 run; the
+        // operator library allocates its plan memory out of it.
+        if (cache.huge_mem_init != nullptr) cache.huge_mem_init(nullptr, false);
         uint64_t workspace_size = 0;
         aclOpExecutor* executor = nullptr;
         bool cache_live = false;
@@ -519,6 +526,7 @@ public:
         const aclnnStatus status =
             reinterpret_cast<Phase2>(execute_)(workspace, workspace_size, executor, stream);
         TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_, " failed: ", detail::acl_error());
+        if (cache.huge_mem_uninit != nullptr) cache.huge_mem_uninit(nullptr, false);
         if (trace) {
             detail::trace_now(&t_phase2);
             static thread_local int printed = 0;

@@ -115,6 +115,10 @@ const ExecCacheApi& exec_cache_api() {
         resolved.usable = reinterpret_cast<bool (*)(const char*)>(op_api_symbol("CanUsePTACache"));
         resolved.add_tensor_addr =
             reinterpret_cast<void (*)(void*)>(op_api_symbol("AddTensorAddrToCachedList"));
+        resolved.huge_mem_init =
+            reinterpret_cast<int (*)(void*, bool)>(op_api_symbol("InitHugeMemThreadLocal"));
+        resolved.huge_mem_uninit =
+            reinterpret_cast<int (*)(void*, bool)>(op_api_symbol("UnInitHugeMemThreadLocal"));
         return resolved;
     }();
     return api;
