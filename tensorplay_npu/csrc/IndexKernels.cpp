@@ -224,13 +224,32 @@ Tensor& cumsum__kernel(Tensor& self, int64_t dim, std::optional<DType> dtype) {
     if (!on_device(self) || self.numel() == 0 || scan_dtype(self, dtype) != self.dtype()) {
         return cpu_fallback::Kernel<"cumsum_", sig::cumsum_>::call(self, dim, dtype);
     }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) {
+        return cpu_fallback::Kernel<"cumsum_", sig::cumsum_>::call(self, dim, dtype);
+    }
+    // A scan reads every earlier element of the axis, so the result cannot
+    // land over the operand it is still reading: the dense result is laid back
+    // once the last prefix has been written.
     strided_copy(self, cumsum_kernel(self, dim, dtype));
     return self;
 }
 
 Tensor& cumprod__kernel(Tensor& self, int64_t dim, std::optional<DType> dtype) {
-    if (!on_device(self) || self.numel() == 0 || scan_dtype(self, dtype) != self.dtype()) {
+    static const OpApi api("aclnnInplaceCumprod");
+    if (!on_device(self) || self.numel() == 0 || scan_dtype(self, dtype) != self.dtype() ||
+        !api.valid() || has_negative_stride(self)) {
         return cpu_fallback::Kernel<"cumprod_", sig::cumprod_>::call(self, dim, dtype);
+    }
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    if (axis < 0 || axis >= self.dim()) {
+        return cpu_fallback::Kernel<"cumprod_", sig::cumprod_>::call(self, dim, dtype);
+    }
+    if (self.is_contiguous()) {
+        AclArgs args;
+        const AclTensorRef sr = args.tensor(self);
+        api.run(index_of(self.device()), sr, args.scalar(Scalar(axis), DType::Int32));
+        return self;
     }
     strided_copy(self, cumprod_kernel(self, dim, dtype));
     return self;
@@ -545,9 +564,12 @@ Tensor& scatter_reduce_two__kernel(Tensor& self, int64_t dim, const Tensor& inde
 
 Tensor gcd_kernel(const Tensor& self, const Tensor& other) {
     static const OpApi api("aclnnGcd");
+    // The operator works on whole numbers; the widest one is the type integer
+    // arithmetic arrives in, so it is part of the supported set.
     const bool native = on_device(self) && on_device(other) && api.valid() &&
                         self.dtype() == other.dtype() &&
-                        (self.dtype() == DType::Int32 || self.dtype() == DType::Int16);
+                        (self.dtype() == DType::Int8 || self.dtype() == DType::Int16 ||
+                         self.dtype() == DType::Int32 || self.dtype() == DType::Int64);
     if (!native) {
         return cpu_fallback::Kernel<"gcd", sig::gcd>::call(self, other);
     }
@@ -747,7 +769,8 @@ std::tuple<Tensor, Tensor> topk_kernel(const Tensor& self, int64_t k, int64_t di
 // operand broadcasts against it rather than the other way round.
 Tensor& gcd__kernel(Tensor& self, const Tensor& other) {
     const bool native = on_device(self) && on_device(other) && self.dtype() == other.dtype() &&
-                        (self.dtype() == DType::Int32 || self.dtype() == DType::Int16) &&
+                        (self.dtype() == DType::Int8 || self.dtype() == DType::Int16 ||
+                         self.dtype() == DType::Int32 || self.dtype() == DType::Int64) &&
                         broadcast_shapes(self.sizes().vec(), other.sizes().vec()) ==
                             self.sizes().vec();
     if (!native) {

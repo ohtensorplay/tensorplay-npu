@@ -443,7 +443,17 @@ Tensor isreal_kernel(const Tensor& self) {
     if (!self.device().is_privateuse1() || isComplexType(self.dtype())) {
         return cpu_fallback::Kernel<"isreal", sig::isreal>::call(self);
     }
-    return Tensor::ones(self.sizes().vec(), DType::Bool, self.device(), false);
+    // Every element of a real operand is real, so the answer is a plane of
+    // true written by one device pass instead of a host fill.
+    static const OpApi api("aclnnInplaceFillScalar");
+    const int index = index_of(self.device());
+    if (!api.valid()) return Tensor::ones(self.sizes().vec(), DType::Bool, self.device(), false);
+    Tensor out = empty_on(self.sizes().vec(), DType::Bool, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, outr, args.scalar(Scalar(true), DType::Bool));
+    return out;
 }
 
 // -- box_iou ----------------------------------------------------------------
