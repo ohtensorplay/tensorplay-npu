@@ -509,28 +509,78 @@ Tensor scatter_add_kernel(const Tensor& self, int64_t dim, const Tensor& index,
 
 // The plain writing forms compute the scattered result and lay it over the
 // operand, which keeps its storage and layout.
+// The writing forms name the operand as the destination, so one launch of the
+// library operator does the whole job: no result buffer, no copy back.
+bool scatter_target(const Tensor& self, const Tensor& index) {
+    return on_device(self) && self.is_contiguous() && on_device(index) &&
+           is_index_dtype(index.dtype()) && self.dim() == index.dim() && self.dim() > 0;
+}
+
+int64_t scatter_axis(const Tensor& self, int64_t dim) {
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    return (axis < 0 || axis >= self.dim()) ? -1 : axis;
+}
+
 Tensor& scatter_src__kernel(Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
     if (self.numel() == 0) return self;
-    Tensor out = scatter_src_kernel(self, dim, index, src);
-    strided_copy(self, out);
+    static const OpApi api("aclnnInplaceScatter");
+    const int64_t axis = scatter_axis(self, dim);
+    if (!api.valid() || axis < 0 || !scatter_target(self, index) || !on_device(src) ||
+        self.dtype() != src.dtype()) {
+        Tensor out = scatter_src_kernel(self, dim, index, src);
+        strided_copy(self, out);
+        return self;
+    }
+    const int i = index_of(self.device());
+    const Tensor idx = dense(index);
+    const Tensor source = dense(src);
+    AclArgs args;
+    const AclTensorRef br = args.tensor(self);
+    const AclTensorRef ir = args.tensor(idx);
+    const AclTensorRef sr = args.tensor(source);
+    api.run(i, br, axis, ir, sr, int64_t(0));
     return self;
 }
 
 Tensor& scatter_value__kernel(Tensor& self, int64_t dim, const Tensor& index,
                               const Scalar& value) {
     if (self.numel() == 0) return self;
-    Tensor out = scatter_value_kernel(self, dim, index, value);
-    strided_copy(self, out);
+    static const OpApi api("aclnnInplaceScatterValue");
+    const int64_t axis = scatter_axis(self, dim);
+    if (!api.valid() || axis < 0 || !scatter_target(self, index)) {
+        Tensor out = scatter_value_kernel(self, dim, index, value);
+        strided_copy(self, out);
+        return self;
+    }
+    const int i = index_of(self.device());
+    const Tensor idx = dense(index);
+    AclArgs args;
+    const AclTensorRef br = args.tensor(self);
+    const AclTensorRef ir = args.tensor(idx);
+    api.run(i, br, axis, ir, args.scalar(value, self.dtype()), int64_t(0));
     return self;
 }
 
-// The writing form accumulates through the out-of-place operator and writes
-// the sum back, so the operand keeps its storage and layout.
 Tensor& scatter_add__kernel(Tensor& self, int64_t dim, const Tensor& index,
                             const Tensor& src) {
     if (self.numel() == 0) return self;
-    Tensor out = scatter_add_kernel(self, dim, index, src);
-    strided_copy(self, out);
+    static const OpApi api("aclnnScatterAdd");
+    const int64_t axis = scatter_axis(self, dim);
+    if (!api.valid() || axis < 0 || !scatter_target(self, index) || !on_device(src) ||
+        self.dtype() != src.dtype()) {
+        Tensor out = scatter_add_kernel(self, dim, index, src);
+        strided_copy(self, out);
+        return self;
+    }
+    const int i = index_of(self.device());
+    const Tensor idx = dense(index);
+    const Tensor source = dense(src);
+    AclArgs args;
+    const AclTensorRef br = args.tensor(self);
+    const AclTensorRef ir = args.tensor(idx);
+    const AclTensorRef sr = args.tensor(source);
+    const AclTensorRef or_ = args.tensor(self);
+    api.run(i, br, axis, ir, sr, or_);
     return self;
 }
 
