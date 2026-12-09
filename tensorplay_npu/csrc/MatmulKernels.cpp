@@ -301,10 +301,43 @@ bool baddbmm_operands(const Tensor& self, const Tensor& batch1, const Tensor& ba
     return true;
 }
 
+// The operator reads three dimensions per operand, so a product whose batch
+// spans more leading axes is folded into one and restored afterwards.
+std::optional<Tensor> baddbmm_folded(const Tensor& self, const Tensor& batch1,
+                                     const Tensor& batch2, const Scalar& beta,
+                                     const Scalar& alpha) {
+    const int64_t nd = batch1.dim();
+    if (nd <= 2 || self.dim() != nd) return std::nullopt;
+    if (!batch1.is_contiguous() || !batch2.is_contiguous() || !self.is_contiguous()) {
+        return std::nullopt;
+    }
+    int64_t batch = 1;
+    for (int64_t i = 0; i + 2 < nd; ++i) batch *= batch1.size(i);
+    const int64_t rows = batch1.size(-2);
+    const int64_t inner = batch1.size(-1);
+    const int64_t cols = batch2.size(-1);
+    const int index = index_of(batch1.device());
+    Tensor out = empty_on({batch, rows, cols}, batch1.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self.reshape({batch, rows, cols}));
+    const AclTensorRef b1r = args.tensor(batch1.reshape({batch, rows, inner}));
+    const AclTensorRef b2r = args.tensor(batch2.reshape({batch, inner, cols}));
+    const AclTensorRef outr = args.tensor(out);
+    baddbmm_api().run(index, selfr, b1r, b2r, args.scalar(beta, batch1.dtype()),
+                      args.scalar(alpha, batch1.dtype()), outr, kKeepDtype);
+    return out.reshape(self.sizes().vec());
+}
+
 Tensor baddbmm_kernel(const Tensor& self, const Tensor& batch1, const Tensor& batch2,
                       const Scalar& beta, const Scalar& alpha) {
     std::vector<int64_t> shape;
     if (!baddbmm_operands(self, batch1, batch2, &shape)) {
+        return cpu_fallback::Kernel<"baddbmm", sig::baddbmm>::call(self, batch1, batch2, beta,
+                                                                  alpha);
+    }
+    if (batch1.dim() != 3) {
+        if (auto folded = baddbmm_folded(self, batch1, batch2, beta, alpha)) return *folded;
         return cpu_fallback::Kernel<"baddbmm", sig::baddbmm>::call(self, batch1, batch2, beta,
                                                                   alpha);
     }
@@ -326,6 +359,14 @@ Tensor& baddbmm__kernel(Tensor& self, const Tensor& batch1, const Tensor& batch2
     std::vector<int64_t> shape;
     if (!baddbmm_operands(self, batch1, batch2, &shape) ||
         self.sizes().vec() != shape || !self.is_contiguous()) {
+        return cpu_fallback::Kernel<"baddbmm_", sig::baddbmm_>::call(self, batch1, batch2, beta,
+                                                                    alpha);
+    }
+    if (batch1.dim() != 3) {
+        if (auto folded = baddbmm_folded(self, batch1, batch2, beta, alpha)) {
+            strided_copy(self, *folded);
+            return self;
+        }
         return cpu_fallback::Kernel<"baddbmm_", sig::baddbmm_>::call(self, batch1, batch2, beta,
                                                                     alpha);
     }

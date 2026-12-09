@@ -1383,34 +1383,38 @@ Tensor cross_entropy_loss_kernel(const Tensor& self, const Tensor& target,
     const DType dtype = self.dtype();
     // Reduction: 0=none, 1=mean, 2=sum.
     const char* reduction_str = reduction == 0 ? "none" : reduction == 1 ? "mean" : "sum";
-    const bool has_weight = weight.has_value() && weight->device().is_privateuse1();
     const int64_t nd = self.dim();
-    // Output shape: for "none", same as input without the class dim; for "mean"/"sum", scalar.
+    // The loss comes out as one entry per row, or as a single entry when the
+    // rows are reduced; the per-row log probabilities are a companion the
+    // operator always writes.
     std::vector<int64_t> out_shape;
     if (reduction == 0) {
-        // "none": shape is input shape with the class dimension removed.
-        // For 2D [N, C], output is [N]. For 4D [N, C, H, W], output is [N, H, W].
         const int64_t class_dim = nd >= 2 ? 1 : 0;
         for (int64_t i = 0; i < nd; ++i) {
             if (i != class_dim) out_shape.push_back(self.sizes()[static_cast<size_t>(i)]);
         }
+    } else {
+        out_shape.push_back(1);
     }
-    // For "mean"/"sum", out_shape is empty (scalar).
     Tensor loss = empty_on(out_shape, dtype, index);
-    if (loss.numel() == 0 && reduction != 0) {
-        // Scalar output for mean/sum.
-        loss = empty_on({}, dtype, index);
-    }
     if (loss.numel() == 0) return loss;
+    // The per-row log probabilities and the two auxiliary losses are written
+    // by the operator on every call, so their buffers are always provided.
+    Tensor log_prob = empty_on(self.sizes().vec(), dtype, index);
+    Tensor zloss = empty_on(out_shape, dtype, index);
+    Tensor lse = empty_on({self.sizes()[0]}, dtype, index);
     AclArgs args;
     const AclTensorRef xr = args.tensor(self);
     const AclTensorRef tr = args.tensor(target);
     const AclMaybeTensorRef wr = args.maybe_tensor(weight);
     const AclTensorRef lossr = args.tensor(loss);
+    const AclTensorRef prober = args.tensor(log_prob);
+    const AclTensorRef zlosr = args.tensor(zloss);
+    const AclTensorRef lser = args.tensor(lse);
     cross_entropy_loss_api().run(index, xr, tr, wr, const_cast<char*>(reduction_str),
                                  ignore_index, label_smoothing, 0.0, false, lossr,
-                                 AclTensorRef(), AclTensorRef(), AclTensorRef());
-    return loss;
+                                 prober, zlosr, lser);
+    return reduction == 0 ? loss : loss.reshape({});
 }
 
 // -- renorm ------------------------------------------------------------------

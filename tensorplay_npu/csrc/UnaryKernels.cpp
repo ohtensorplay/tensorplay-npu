@@ -243,6 +243,18 @@ TP_NPU_UNARY_INPLACE(reciprocal, "aclnnInplaceReciprocal", "aclnnReciprocal", re
 TP_NPU_UNARY_INPLACE(erfinv, "aclnnInplaceErfinv", "aclnnErfinv", erfinv)
 Tensor& square__kernel(Tensor& self) {
     if (!native_operand(self)) return cpu_fallback::Kernel<"square_", sig::square_>::call(self);
+    // The product is one elementwise pass: a contiguous operand reads and
+    // writes the same box through descriptors of their own.
+    static const OpApi api("aclnnMul");
+    if (self.is_contiguous() && api.valid()) {
+        if (self.numel() == 0) return self;
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(self);
+        const AclTensorRef yr = args.tensor(self);
+        const AclTensorRef orr = args.tensor(self);
+        api.run(index_of(self.device()), xr, yr, orr);
+        return self;
+    }
     const Tensor result = self.mul(self);
     strided_copy(self, result);
     return self;
@@ -288,12 +300,23 @@ Tensor& relu__kernel(Tensor& self) {
 }
 
 Tensor gelu_kernel(const Tensor& self, const std::string& approximate) {
-    static const OpApi api("aclnnGeluV2");
-    if (!native_operand(self) || !api.valid()) {
+    // The plain form has a dedicated single-pass entry; only the hyperbolic
+    // approximation needs the mode argument.
+    static const OpApi exact_api("aclnnGelu");
+    static const OpApi tanh_api("aclnnGeluV2");
+    if (!native_operand(self)) {
         return cpu_fallback::Kernel<"gelu", sig::gelu>::call(self, approximate);
     }
-    const int64_t mode = approximate == "tanh" ? 1 : 0;
-    return unary(self, api, mode);
+    if (approximate == "tanh") {
+        if (!tanh_api.valid()) {
+            return cpu_fallback::Kernel<"gelu", sig::gelu>::call(self, approximate);
+        }
+        return unary(self, tanh_api, static_cast<int64_t>(1));
+    }
+    if (!exact_api.valid()) {
+        return cpu_fallback::Kernel<"gelu", sig::gelu>::call(self, approximate);
+    }
+    return unary(self, exact_api);
 }
 
 Tensor threshold_backward_kernel(const Tensor& grad_output, const Tensor& self,
