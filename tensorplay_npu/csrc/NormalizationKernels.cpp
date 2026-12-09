@@ -826,6 +826,17 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_native_kernel(
     }
     const int index = index_of(input.device());
     if (!training) {
+        try {
+            auto answers = batch_norm_launch(input, weight, bias, running_mean, running_var,
+                                             training, momentum, eps);
+            const DType stats = batch_norm_stats_dtype(input.dtype());
+            answers = {std::move(std::get<0>(answers)), empty_on({0}, stats, index),
+                       empty_on({0}, stats, index)};
+            return answers;
+        } catch (...) {
+            // The fused inference kernel is unavailable on this toolkit; the
+            // elementwise decomposition below answers with basic launches.
+        }
         if (auto out = batch_norm_eval(input, weight, bias, running_mean, running_var, eps)) {
             const DType stats = batch_norm_stats_dtype(input.dtype());
             return {*out, empty_on({0}, stats, index), empty_on({0}, stats, index)};
@@ -855,6 +866,13 @@ Tensor batch_norm_kernel(const Tensor& input, const std::optional<Tensor>& weigh
             input, weight, bias, running_mean, running_var, training, momentum, eps);
     }
     if (!training) {
+        try {
+            return std::get<0>(batch_norm_launch(input, weight, bias, running_mean, running_var,
+                                                 training, momentum, eps));
+        } catch (...) {
+            // The fused inference kernel is unavailable on this toolkit; the
+            // elementwise decomposition below answers with basic launches.
+        }
         if (auto out = batch_norm_eval(input, weight, bias, running_mean, running_var, eps)) {
             return *out;
         }
