@@ -506,18 +506,20 @@ Tensor cov_kernel(const Tensor& self, int64_t correction,
         self.dim() > kMaxAclDims || has_negative_stride(self)) {
         return host();
     }
-    const int64_t n = self.size(0);
-    const int64_t fact = n - correction;
-    if (fact <= 0 || n == 0) return host();
-    Tensor x = self.dim() == 1 ? self.reshape({n, 1}) : self;
-    Tensor average = x.mean(0);
+    // Every row is one variable and each column one observation, so a vector
+    // is a single variable observed along its extent.
+    const int64_t observations = self.dim() == 1 ? self.size(0) : self.size(1);
+    const int64_t fact = observations - correction;
+    if (fact <= 0 || observations == 0) return host();
+    Tensor x = self.dim() == 1 ? self.reshape({1, observations}) : self;
+    Tensor average = x.mean(1);
     if (!average.device().is_privateuse1()) return host();
-    Tensor centered = x.sub(average.unsqueeze(0));
+    Tensor centered = x.sub(average.unsqueeze(1));
     if (!centered.device().is_privateuse1()) return host();
-    Tensor c = centered.transpose(0, 1)
-                   .matmul(centered)
+    Tensor c = centered.matmul(centered.transpose(0, 1))
                    .div(Scalar(static_cast<double>(fact)));
-    if (!c.device().is_privateuse1()) return host();
+    if (!centered.device().is_privateuse1()) return host();
+    if (self.dim() == 1) c = c.squeeze();
     return self.dim() == 1 ? c.squeeze() : c;
 }
 
