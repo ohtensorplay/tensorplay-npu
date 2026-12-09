@@ -96,6 +96,15 @@ const OpApi& deform_conv2d_api() {
     return api;
 }
 
+// The launch describes a planar four-axis operand, so the per-axis geometry it
+// takes carries one entry for each axis: the two batch axes are always dense
+// and unpadded, while the trailing pair comes from the operator arguments.
+std::vector<int64_t> planar_geometry(const std::vector<int64_t>& values) {
+    const int64_t h = values.empty() ? 1 : values[0];
+    const int64_t w = values.size() > 1 ? values[1] : h;
+    return {1, 1, h, w};
+}
+
 // Sampling positions are read per output element with bilinear weights the
 // offset tensor encodes.  That tensor carries the horizontal and vertical
 // shifts in its channel axis.  A separate mask would first have to be packed
@@ -142,17 +151,14 @@ Tensor deform_conv2d_kernel(const Tensor& input, const Tensor& weight, const Ten
     const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCHW);
     const AclTensorRef ofr = args.tensor_format(offset, ACL_FORMAT_NCHW);
     const AclMaybeTensorRef br = args.maybe_tensor(bias);
-    const AclIntArrayRef ksr = args.ints({kH, kW});
-    const AclIntArrayRef strr = args.ints(stride);
-    const AclIntArrayRef padr = args.ints(padding);
-    const AclIntArrayRef dilr = args.ints(dilation);
+    const AclIntArrayRef ksr = args.ints({1, 1, kH, kW});
+    const AclIntArrayRef strr = args.ints(planar_geometry(stride));
+    const AclIntArrayRef padr = args.ints(planar_geometry(padding));
+    const AclIntArrayRef dilr = args.ints(planar_geometry(dilation));
     const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
     const AclTensorRef defr = args.tensor_format(deformed, ACL_FORMAT_NCHW);
     deform_conv2d_api().run(index, ir, wr, ofr, br, ksr, strr, padr, dilr, groups, offset_groups,
                             false, outr, defr);
-    // The deformed view is a scratch output the launch only writes; keep it
-    // alive until the launch has read it back.
-    synchronize(index);
     return out;
 }
 
@@ -218,10 +224,10 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> deform_conv2d_backward_kernel
     const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCHW);
     const AclTensorRef ofr = args.tensor_format(offset, ACL_FORMAT_NCHW);
     const AclMaybeTensorRef br = args.maybe_tensor(bias);
-    const AclIntArrayRef ksr = args.ints({kH, kW});
-    const AclIntArrayRef strr = args.ints(stride);
-    const AclIntArrayRef padr = args.ints(padding);
-    const AclIntArrayRef dilr = args.ints(dilation);
+    const AclIntArrayRef ksr = args.ints({1, 1, kH, kW});
+    const AclIntArrayRef strr = args.ints(planar_geometry(stride));
+    const AclIntArrayRef padr = args.ints(planar_geometry(padding));
+    const AclIntArrayRef dilr = args.ints(planar_geometry(dilation));
     const AclTensorRef convr = args.tensor_format(conv, ACL_FORMAT_NCHW);
     const AclTensorRef ofor = args.tensor_format(offset_out, ACL_FORMAT_NCHW);
     const AclTensorRef gir = args.tensor_format(grad_input, ACL_FORMAT_NCHW);
@@ -232,9 +238,6 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> deform_conv2d_backward_kernel
                             groups, offset_groups, false, convr, ofor);
     deform_conv2d_backward_api().run(index, ir, gr, ofor, wr, ofr, ksr, strr, padr, dilr,
                                      groups, offset_groups, false, gir, gwr, gofr, gbr);
-    // The launch only writes the recomputed offsets and the four gradients;
-    // keep them alive until it has read them back.
-    synchronize(index);
     // The mask gradient has no operator-library answer and the call does not
     // ask for it here.
     const std::vector<int64_t> grad_mask_shape = {N, offset_groups * kH * kW, H_out, W_out};
@@ -575,7 +578,9 @@ Tensor conv_transpose1d_kernel(const Tensor& input, const Tensor& weight, const 
     }
     const int index = index_of(input.device());
     const int64_t N = input.sizes()[0];
-    const int64_t C_out = weight.sizes()[0];
+    // A transposed convolution stores the channels in the other order: the
+    // weight is [in_channels, out_channels / groups, ...].
+    const int64_t C_out = weight.sizes()[1] * groups;
     const int64_t kL = weight.sizes()[2];
     const int64_t L_in = input.sizes()[2];
     const int64_t sL = stride.empty() ? 1 : stride[0];
@@ -614,7 +619,7 @@ Tensor conv_transpose2d_kernel(const Tensor& input, const Tensor& weight, const 
     }
     const int index = index_of(input.device());
     const int64_t N = input.sizes()[0];
-    const int64_t C_out = weight.sizes()[0];
+    const int64_t C_out = weight.sizes()[1] * groups;
     const int64_t kH = weight.sizes()[2];
     const int64_t kW = weight.sizes()[3];
     const int64_t H_in = input.sizes()[2];
@@ -660,7 +665,7 @@ Tensor conv_transpose3d_kernel(const Tensor& input, const Tensor& weight, const 
     }
     const int index = index_of(input.device());
     const int64_t N = input.sizes()[0];
-    const int64_t C_out = weight.sizes()[0];
+    const int64_t C_out = weight.sizes()[1] * groups;
     const int64_t kD = weight.sizes()[2];
     const int64_t kH = weight.sizes()[3];
     const int64_t kW = weight.sizes()[4];
