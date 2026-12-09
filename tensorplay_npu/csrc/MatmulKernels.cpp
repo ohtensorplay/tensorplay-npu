@@ -1774,9 +1774,10 @@ Tensor linalg_tensorsolve_kernel(const Tensor& self, const Tensor& other,
 
 // -- chain products ----------------------------------------------------------
 
-// A left-to-right fold through the cube: each step is one dense product of the
-// running result with the next factor.  Anything that is not a stack of dense
-// 2-D native-floating-point device tensors goes to the host.
+// The chain product takes the cheapest pairwise order, the same dynamic
+// program multi_dot runs, so the intermediate extents stay small; each pair
+// multiplies through the cube.  Anything that is not a stack of dense 2-D
+// native-floating-point device tensors goes to the host.
 Tensor chain_matmul_kernel(const std::vector<Tensor>& matrices) {
     auto host = [&]() {
         return cpu_fallback::Kernel<"chain_matmul", sig::chain_matmul>::call(matrices);
@@ -1789,11 +1790,8 @@ Tensor chain_matmul_kernel(const std::vector<Tensor>& matrices) {
             return host();
         }
     }
-    Tensor out = matrices[0];
-    for (size_t i = 1; i < matrices.size(); ++i) {
-        out = mm_kernel(out, matrices[i]);
-        if (!out.device().is_privateuse1()) return host();
-    }
+    Tensor out = multi_dot_kernel(matrices);
+    if (!out.device().is_privateuse1()) return host();
     return out;
 }
 
