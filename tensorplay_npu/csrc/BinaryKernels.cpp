@@ -1340,8 +1340,10 @@ std::optional<Tensor> pair_self_ref(const Tensor& a, const Tensor& b, const OpAp
         return a;
     }
     // A strided destination is written through a dense buffer that lands
-    // afterwards.
+    // afterwards.  The buffer has to start as a copy of the operand: the
+    // self-ref entry point reads its first argument.
     const Tensor target = empty_on(shape, dtype, index);
+    strided_copy(target, a);
     api.run(index, args.tensor(target), br);
     strided_copy(a, target);
     return a;
@@ -1426,42 +1428,115 @@ Tensor& hypot__kernel(Tensor& self, const Tensor& other) {
 
 // -- lerp --------------------------------------------------------------------
 
-// ``self + weight * (end - self)``: the device subtracts, scales and adds; the
-// weight may be a constant or a broadcast tensor.
+// ``self + weight * (end - self)`` has a fused entry point of its own, so the
+// whole form is one launch rather than the subtract-scale-add chain the
+// arithmetic path would issue.  The weight may be a constant or a broadcast
+// tensor, and each has its own entry.
 Tensor lerp_scalar_kernel(const Tensor& self, const Tensor& end, const Scalar& weight) {
-    if (auto diff = binary(end, self, 1.0, BinOp::Sub, std::nullopt)) {
-        if (auto scaled = scalar_op(*diff, weight.toDouble(), 1.0, BinOp::Mul, std::nullopt)) {
-            if (auto sum = binary(self, *scaled, 1.0, BinOp::Add, std::nullopt)) return *sum;
-        }
+    static const OpApi api("aclnnLerps");
+    const bool native = self.device().is_privateuse1() && end.device().is_privateuse1() && api.valid() &&
+                        is_native_float(self.dtype()) && self.dtype() == end.dtype();
+    if (!native) {
+        return cpu_fallback::Kernel<"lerp", sig::lerp>::call(self, end, weight);
     }
-    return cpu_fallback::Kernel<"lerp", sig::lerp>::call(self, end, weight);
+    const int index = index_of(self.device());
+    const std::vector<int64_t> shape = broadcast_shapes(self.sizes().vec(), end.sizes().vec());
+    if (shape.empty() || shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"lerp", sig::lerp>::call(self, end, weight);
+    }
+    Tensor out = empty_on(shape, self.dtype(), index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    const AclTensorRef sr = args.tensor(self);
+    const AclTensorRef er = args.tensor(end);
+    const AclTensorRef orr = args.tensor(out);
+    api.run(index, sr, er, args.scalar(weight, self.dtype()), orr);
+    return out;
 }
 
 Tensor lerp_tensor_kernel(const Tensor& self, const Tensor& end, const Tensor& weight) {
-    if (auto diff = binary(end, self, 1.0, BinOp::Sub, std::nullopt)) {
-        if (auto scaled = binary(*diff, weight, 1.0, BinOp::Mul, std::nullopt)) {
-            if (auto sum = binary(self, *scaled, 1.0, BinOp::Add, std::nullopt)) return *sum;
-        }
+    static const OpApi api("aclnnLerp");
+    const DType common = binary_result_dtype(self, end);
+    const bool native = self.device().is_privateuse1() && end.device().is_privateuse1() &&
+                        weight.device().is_privateuse1() && api.valid() && is_native_float(common);
+    if (!native) {
+        return cpu_fallback::Kernel<"lerp.Tensor", sig::lerp__Tensor>::call(self, end, weight);
     }
-    return cpu_fallback::Kernel<"lerp.Tensor", sig::lerp__Tensor>::call(self, end, weight);
+    const int index = index_of(self.device());
+    const std::vector<int64_t> shape =
+        broadcast_shapes(broadcast_shapes(self.sizes().vec(), end.sizes().vec()),
+                         weight.sizes().vec());
+    if (shape.empty() || shape.size() > kMaxAclDims) {
+        return cpu_fallback::Kernel<"lerp.Tensor", sig::lerp__Tensor>::call(self, end, weight);
+    }
+    Tensor out = empty_on(shape, common, index);
+    if (out.numel() == 0) return out;
+    AclArgs args;
+    api.run(index, args.tensor(compute_operand(self, common)),
+            args.tensor(compute_operand(end, common)),
+            args.tensor(compute_operand(weight, common)), args.tensor(out));
+    return out;
 }
 
+// The writing forms take the destination as their first operand, so the whole
+// update happens in one pass over the operand.
 Tensor& lerp__scalar_kernel(Tensor& self, const Tensor& end, const Scalar& weight) {
-    const Tensor result = lerp_scalar_kernel(self, end, weight);
-    if (result.device().is_privateuse1() && result.dtype() == self.dtype() &&
-        result.sizes().vec() == self.sizes().vec()) {
-        strided_copy(self, result);
-        return self;
+    static const OpApi api("aclnnInplaceLerps");
+    static const OpApi plain("aclnnLerps");
+    const bool native = api.valid() && plain.valid() && is_native_float(self.dtype()) &&
+                        self.device().is_privateuse1() && end.device().is_privateuse1() &&
+                        self.dtype() == end.dtype() && !has_negative_stride(self);
+    if (native) {
+        const std::vector<int64_t> shape = broadcast_shapes(self.sizes().vec(), end.sizes().vec());
+        const bool inplace = shape == self.sizes().vec();
+        const int index = index_of(self.device());
+        if (inplace && self.numel() == 0) return self;
+        AclArgs args;
+        const AclTensorRef er = args.tensor(end);
+        const AclScalarRef w = args.scalar(weight, self.dtype());
+        if (inplace && self.is_contiguous()) {
+            api.run(index, args.tensor(self), er, w);
+            return self;
+        }
+        if (inplace) {
+            const Tensor target = empty_on(shape, self.dtype(), index);
+            plain.run(index, args.tensor(self), er, w, args.tensor(target));
+            strided_copy(self, target);
+            return self;
+        }
     }
     return cpu_fallback::Kernel<"lerp_.Scalar", sig::lerp___Scalar>::call(self, end, weight);
 }
 
 Tensor& lerp__tensor_kernel(Tensor& self, const Tensor& end, const Tensor& weight) {
-    const Tensor result = lerp_tensor_kernel(self, end, weight);
-    if (result.device().is_privateuse1() && result.dtype() == self.dtype() &&
-        result.sizes().vec() == self.sizes().vec()) {
-        strided_copy(self, result);
-        return self;
+    static const OpApi api("aclnnInplaceLerp");
+    static const OpApi plain("aclnnLerp");
+    const DType common = binary_result_dtype(self, end);
+    const bool native = api.valid() && plain.valid() && is_native_float(common) &&
+                        self.device().is_privateuse1() && end.device().is_privateuse1() &&
+                        weight.device().is_privateuse1() && common == self.dtype() &&
+                        !has_negative_stride(self);
+    if (native) {
+        const std::vector<int64_t> shape =
+            broadcast_shapes(broadcast_shapes(self.sizes().vec(), end.sizes().vec()),
+                             weight.sizes().vec());
+        const bool inplace = shape == self.sizes().vec();
+        const int index = index_of(self.device());
+        if (inplace && self.numel() == 0) return self;
+        if (inplace) {
+            AclArgs args;
+            const AclTensorRef er = args.tensor(compute_operand(end, common));
+            const AclTensorRef wr = args.tensor(compute_operand(weight, common));
+            if (self.is_contiguous()) {
+                api.run(index, args.tensor(self), er, wr);
+                return self;
+            }
+            const Tensor target = empty_on(shape, common, index);
+            plain.run(index, args.tensor(compute_operand(self, common)), er, wr,
+                      args.tensor(target));
+            strided_copy(self, target);
+            return self;
+        }
     }
     return cpu_fallback::Kernel<"lerp_.Tensor", sig::lerp___Tensor>::call(self, end, weight);
 }
@@ -1559,7 +1634,10 @@ std::optional<Tensor> triple_self_ref(const Tensor& a, const Tensor& tensor1,
         api.run(index, args.tensor(a), t1r, t2r, vr);
         return a;
     }
+    // The operator reads its first operand, so the dense buffer starts as a
+    // copy of the strided destination.
     const Tensor target = empty_on(shape, dtype, index);
+    strided_copy(target, a);
     api.run(index, args.tensor(target), t1r, t2r, vr);
     strided_copy(a, target);
     return a;
@@ -1734,12 +1812,14 @@ Tensor bitwise_or_scalar_tensor_kernel(const Scalar& self, const Tensor& other) 
                                 sig::bitwise_or__Scalar_Tensor>::call(self, other);
 }
 
-// The ``or`` entry has no writing form of its own: the result is computed
-// densely and laid back over the operand.
+// The ``or`` entry has a writing form of its own, so the operand is updated by
+// the one launch instead of a dense result laid back over it.
 Tensor& bitwise_or__tensor_kernel(Tensor& self, const Tensor& other) {
-    static const OpApi api("aclnnBitwiseOrTensor");
+    static const OpApi api("aclnnInplaceBitwiseOrTensor");
+    if (bitwise_tensor_inplace(self, other, api)) return self;
+    static const OpApi plain("aclnnBitwiseOrTensor");
     if (bitwise_operand(self) && bitwise_operand(other) && self.dtype() == other.dtype() &&
-        other.sizes().vec() == self.sizes().vec() && api.valid()) {
+        other.sizes().vec() == self.sizes().vec() && plain.valid()) {
         const int index = index_of(self.device());
         Tensor dense = empty_on(self.sizes().vec(), self.dtype(), index);
         if (dense.numel() == 0) return self;
@@ -1747,7 +1827,7 @@ Tensor& bitwise_or__tensor_kernel(Tensor& self, const Tensor& other) {
         const AclTensorRef sr = args.tensor(self);
         const AclTensorRef yr = args.tensor(other);
         const AclTensorRef dr = args.tensor(dense);
-        api.run(index, sr, yr, dr);
+        plain.run(index, sr, yr, dr);
         strided_copy(self, dense);
         return self;
     }
@@ -1756,15 +1836,17 @@ Tensor& bitwise_or__tensor_kernel(Tensor& self, const Tensor& other) {
 }
 
 Tensor& bitwise_or__scalar_kernel(Tensor& self, const Scalar& other) {
-    static const OpApi api("aclnnBitwiseOrScalar");
-    if (bitwise_operand(self) && bitwise_scalar_type(self, other) && api.valid()) {
+    static const OpApi api("aclnnInplaceBitwiseOrScalar");
+    if (bitwise_scalar_inplace(self, other, api)) return self;
+    static const OpApi plain("aclnnBitwiseOrScalar");
+    if (bitwise_operand(self) && bitwise_scalar_type(self, other) && plain.valid()) {
         const int index = index_of(self.device());
         Tensor dense = empty_on(self.sizes().vec(), self.dtype(), index);
         if (dense.numel() == 0) return self;
         AclArgs args;
         const AclTensorRef sr = args.tensor(self);
         const AclTensorRef dr = args.tensor(dense);
-        api.run(index, sr, args.scalar(other, self.dtype()), dr);
+        plain.run(index, sr, args.scalar(other, self.dtype()), dr);
         strided_copy(self, dense);
         return self;
     }
