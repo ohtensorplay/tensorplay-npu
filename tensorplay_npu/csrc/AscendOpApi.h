@@ -104,6 +104,15 @@ struct AclTensorListRef {
     operator aclTensorList*() const { return ptr; }
 };
 
+// A list of scalars (``aclScalarList``), for the foreach forms that carry
+// one constant per entry.
+struct AclScalarListRef {
+    aclScalarList* ptr = nullptr;
+    const AclScalarRef* scalars = nullptr;
+    int64_t size = 0;
+    operator aclScalarList*() const { return ptr; }
+};
+
 // An optional tensor argument: absent arguments hand the operator a null
 // pointer, which is how aclnn spells "not provided".
 struct AclMaybeTensorRef {
@@ -151,6 +160,8 @@ public:
     AclBoolArrayRef bools(const std::vector<bool>& values);
     // A variable-length tensor list, for operators that read `Tensor[]`.
     AclTensorListRef tensor_list(const std::vector<Tensor>& tensors);
+    // Constants of one element type, for operators that read `Scalar[]`.
+    AclScalarListRef scalar_list(const std::vector<Scalar>& values, DType dtype);
 
 private:
     // Builds the descriptor without transferring ownership to this object.
@@ -161,10 +172,12 @@ private:
     std::vector<aclIntArray*> arrays_;
     std::vector<aclBoolArray*> bool_arrays_;
     std::vector<aclTensorList*> tensor_lists_;
+    std::vector<aclScalarList*> scalar_lists_;
     std::vector<std::unique_ptr<bool[]>> bool_storage_;
     // Each list's element views live in their own heap vector so a later
     // descriptor does not move them.
     std::vector<std::unique_ptr<std::vector<AclTensorRef>>> list_storage_;
+    std::vector<std::unique_ptr<std::vector<AclScalarRef>>> scalar_list_storage_;
     // Owned copies of the int-array values.  The AclIntArrayRef keeps a
     // pointer for the executor-cache hash, so the buffer must outlive the
     // call even when the caller passed a temporary (``args.ints({0, 0})``).
@@ -200,6 +213,10 @@ struct acl_arg<AclMaybeTensorRef> {
 template <>
 struct acl_arg<AclTensorListRef> {
     using type = aclTensorList*;
+};
+template <>
+struct acl_arg<AclScalarListRef> {
+    using type = aclScalarList*;
 };
 template <>
 struct acl_arg<AclMaybeScalarRef> {
@@ -254,6 +271,11 @@ inline void hash_arg(uint64_t& h, const AclMaybeScalarRef& s) {
 inline void hash_arg(uint64_t& h, const AclTensorListRef& l) {
     hash_mix(h, static_cast<uint64_t>(l.size));
     for (int64_t i = 0; i < l.size; ++i) hash_arg(h, l.tensors[i]);
+}
+
+inline void hash_arg(uint64_t& h, const AclScalarListRef& l) {
+    hash_mix(h, static_cast<uint64_t>(l.size));
+    for (int64_t i = 0; i < l.size; ++i) hash_arg(h, l.scalars[i]);
 }
 
 inline void hash_arg(uint64_t& h, int64_t v) { hash_mix(h, static_cast<uint64_t>(v)); }
@@ -347,13 +369,16 @@ public:
         if (trace) detail::trace_now(&t_start);
         DeviceGuard guard(index);
         aclrtStream stream = npu::stream(index);
-        uint64_t key = 0xcbf29ce484222325ull;
-        for (const char* p = name_; *p != '\0'; ++p) {
-            detail::hash_mix(key, static_cast<unsigned char>(*p));
+        uint64_t key = 0;
+        if (cacheable_ || trace) {
+            key = 0xcbf29ce484222325ull;
+            for (const char* p = name_; *p != '\0'; ++p) {
+                detail::hash_mix(key, static_cast<unsigned char>(*p));
+            }
+            (detail::hash_arg(key, args), ...);
+            detail::hash_mix(key, static_cast<uint64_t>(index));
+            detail::hash_mix(key, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stream)));
         }
-        (detail::hash_arg(key, args), ...);
-        detail::hash_mix(key, static_cast<uint64_t>(index));
-        detail::hash_mix(key, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stream)));
         if (trace) detail::trace_now(&t_hash);
 
         const detail::ExecCacheApi& cache = detail::exec_cache_api();
@@ -374,10 +399,21 @@ public:
         struct Release {
             const detail::ExecCacheApi* cache;
             bool live;
+            bool traced;
             ~Release() {
-                if (live) cache->uninit();
+                if (!live) return;
+                if (!traced) {
+                    cache->uninit();
+                    return;
+                }
+                timespec before{}, after{};
+                detail::trace_now(&before);
+                cache->uninit();
+                detail::trace_now(&after);
+                std::fprintf(stderr, "[TPTRACE]   uninit                   %.2fus\n",
+                             detail::trace_us(before, after));
             }
-        } release{&cache, cache_live};
+        } release{&cache, cache_live, trace};
 
         if (executor == nullptr) {
             using Phase1 = aclnnStatus (*)(typename detail::acl_arg<A>::type..., uint64_t*,
@@ -408,13 +444,17 @@ public:
         if (trace) {
             detail::trace_now(&t_phase2);
             static thread_local int printed = 0;
-            if (printed < 40) {
+            static const int limit = [] {
+                const char* env = std::getenv("TP_NPU_TRACE_LIMIT");
+                return env != nullptr ? std::atoi(env) : 40;
+            }();
+            if (printed < limit) {
                 std::fprintf(
                     stderr,
-                    "[TPTRACE] %-22s key=%016llx cacheable=%d hit=%d hash=%.2fus cache=%.2fus "
-                    "phase1=%.2fus phase2=%.2fus total=%.2fus\n",
-                    name_, static_cast<unsigned long long>(key), cacheable ? 1 : 0,
-                    cache_hit ? 1 : 0,
+                    "[TPTRACE] %-22s ws=%p/%llu key=%016llx cacheable=%d hit=%d hash=%.2fus "
+                    "cache=%.2fus phase1=%.2fus phase2=%.2fus total=%.2fus\n",
+                    name_, workspace, static_cast<unsigned long long>(workspace_size),
+                    static_cast<unsigned long long>(key), cacheable ? 1 : 0, cache_hit ? 1 : 0,
                     detail::trace_us(t_start, t_hash), detail::trace_us(t_hash, t_cache),
                     detail::trace_us(t_cache, t_phase1), detail::trace_us(t_phase1, t_phase2),
                     detail::trace_us(t_start, t_phase2));

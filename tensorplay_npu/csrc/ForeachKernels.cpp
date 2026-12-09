@@ -67,6 +67,219 @@ void zip_inplace(TensorList self, const TensorList& other, Fn fn) {
     for (size_t i = 0; i < self.size(); ++i) fn(self[i], other[i]);
 }
 
+// -- fused list launches -----------------------------------------------------
+//
+// The toolkit's foreach entry points take the whole list in one launch.  They
+// need every entry on the device in one common floating element type without
+// negative strides; a list that does not qualify keeps the per-tensor loop.
+// The writing forms reuse the reading operator with the operand list as its
+// own output, which is what the reference backend does for the same entries.
+
+bool fused_list_ok(const TensorList& self) {
+    if (self.empty()) return false;
+    const DType dtype = self.front().dtype();
+    if (!is_native_float(dtype)) return false;
+    for (const Tensor& t : self) {
+        if (!t.device().is_privateuse1() || t.dtype() != dtype || t.dim() > kMaxAclDims ||
+            t.numel() == 0 || has_negative_stride(t)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool fused_lists_ok(const TensorList& self, const TensorList& other) {
+    return fused_list_ok(self) && other.size() == self.size() && fused_list_ok(other) &&
+           other.front().dtype() == self.front().dtype();
+}
+
+TensorList fresh_results(const TensorList& self) {
+    TensorList out;
+    out.reserve(self.size());
+    for (const Tensor& t : self)
+        out.push_back(empty_on(t.sizes().vec(), t.dtype(), index_of(t.device())));
+    return out;
+}
+
+// out = api(x)
+TensorList fused_unary(const OpApi& api, const TensorList& self) {
+    TensorList out = fresh_results(self);
+    AclArgs args;
+    const AclTensorListRef xr = args.tensor_list(self);
+    const AclTensorListRef results = args.tensor_list(out);
+    api.run(index_of(self.front().device()), xr, results);
+    return out;
+}
+
+// x = api(x, out=x)
+void fused_unary_(const OpApi& api, TensorList self) {
+    AclArgs args;
+    const AclTensorListRef xr = args.tensor_list(self);
+    const AclTensorListRef results = args.tensor_list(self);
+    api.run(index_of(self.front().device()), xr, results);
+}
+
+// out = api(x, scalar)
+TensorList fused_scalar(const OpApi& api, const TensorList& self, const Scalar& value) {
+    TensorList out = fresh_results(self);
+    AclArgs args;
+    const AclTensorListRef xr = args.tensor_list(self);
+    const AclScalarRef vr = args.scalar(value, self.front().dtype());
+    const AclTensorListRef results = args.tensor_list(out);
+    api.run(index_of(self.front().device()), xr, vr, results);
+    return out;
+}
+
+// x = api(x, scalar, out=x)
+void fused_scalar_(const OpApi& api, TensorList self, const Scalar& value) {
+    AclArgs args;
+    const AclTensorListRef xr = args.tensor_list(self);
+    const AclScalarRef vr = args.scalar(value, self.front().dtype());
+    const AclTensorListRef results = args.tensor_list(self);
+    api.run(index_of(self.front().device()), xr, vr, results);
+}
+
+// out = api(x, scalars)
+TensorList fused_scalar_list(const OpApi& api, const TensorList& self,
+                             const std::vector<Scalar>& values) {
+    TensorList out = fresh_results(self);
+    AclArgs args;
+    const AclTensorListRef xr = args.tensor_list(self);
+    const AclScalarListRef vr = args.scalar_list(values, self.front().dtype());
+    const AclTensorListRef results = args.tensor_list(out);
+    api.run(index_of(self.front().device()), xr, vr, results);
+    return out;
+}
+
+// x = api(x, scalars, out=x)
+void fused_scalar_list_(const OpApi& api, TensorList self, const std::vector<Scalar>& values) {
+    AclArgs args;
+    const AclTensorListRef xr = args.tensor_list(self);
+    const AclScalarListRef vr = args.scalar_list(values, self.front().dtype());
+    const AclTensorListRef results = args.tensor_list(self);
+    api.run(index_of(self.front().device()), xr, vr, results);
+}
+
+// out = api(x, other)
+TensorList fused_binary(const OpApi& api, const TensorList& self, const TensorList& other) {
+    TensorList out = fresh_results(self);
+    AclArgs args;
+    const AclTensorListRef xr = args.tensor_list(self);
+    const AclTensorListRef yr = args.tensor_list(other);
+    const AclTensorListRef results = args.tensor_list(out);
+    api.run(index_of(self.front().device()), xr, yr, results);
+    return out;
+}
+
+// x = api(x, other, out=x)
+void fused_binary_(const OpApi& api, TensorList self, const TensorList& other) {
+    AclArgs args;
+    const AclTensorListRef xr = args.tensor_list(self);
+    const AclTensorListRef yr = args.tensor_list(other);
+    const AclTensorListRef results = args.tensor_list(self);
+    api.run(index_of(self.front().device()), xr, yr, results);
+}
+
+// out = api(x, other, alpha)  -- alpha the scalar form of add/sub/lerp
+TensorList fused_binary_scalar(const OpApi& api, const TensorList& self, const TensorList& other,
+                               const Scalar& value) {
+    TensorList out = fresh_results(self);
+    AclArgs args;
+    const AclTensorListRef xr = args.tensor_list(self);
+    const AclTensorListRef yr = args.tensor_list(other);
+    const AclScalarRef vr = args.scalar(value, self.front().dtype());
+    const AclTensorListRef results = args.tensor_list(out);
+    api.run(index_of(self.front().device()), xr, yr, vr, results);
+    return out;
+}
+
+// x = api(x, other, alpha, out=x)
+void fused_binary_scalar_(const OpApi& api, TensorList self, const TensorList& other,
+                          const Scalar& value) {
+    AclArgs args;
+    const AclTensorListRef xr = args.tensor_list(self);
+    const AclTensorListRef yr = args.tensor_list(other);
+    const AclScalarRef vr = args.scalar(value, self.front().dtype());
+    const AclTensorListRef results = args.tensor_list(self);
+    api.run(index_of(self.front().device()), xr, yr, vr, results);
+}
+
+// out = api(x1, x2, x3)
+TensorList fused_ternary(const OpApi& api, const TensorList& self, const TensorList& t1,
+                         const TensorList& t2) {
+    TensorList out = fresh_results(self);
+    AclArgs args;
+    const AclTensorListRef x1 = args.tensor_list(self);
+    const AclTensorListRef x2 = args.tensor_list(t1);
+    const AclTensorListRef x3 = args.tensor_list(t2);
+    const AclTensorListRef results = args.tensor_list(out);
+    api.run(index_of(self.front().device()), x1, x2, x3, results);
+    return out;
+}
+
+// x = api(x1, x2, x3, out=x1)
+void fused_ternary_(const OpApi& api, TensorList self, const TensorList& t1,
+                    const TensorList& t2) {
+    AclArgs args;
+    const AclTensorListRef x1 = args.tensor_list(self);
+    const AclTensorListRef x2 = args.tensor_list(t1);
+    const AclTensorListRef x3 = args.tensor_list(t2);
+    const AclTensorListRef results = args.tensor_list(self);
+    api.run(index_of(self.front().device()), x1, x2, x3, results);
+}
+
+// out = api(x1, x2, x3, scalar)
+TensorList fused_ternary_scalar(const OpApi& api, const TensorList& self, const TensorList& t1,
+                                const TensorList& t2, const Scalar& value) {
+    TensorList out = fresh_results(self);
+    AclArgs args;
+    const AclTensorListRef x1 = args.tensor_list(self);
+    const AclTensorListRef x2 = args.tensor_list(t1);
+    const AclTensorListRef x3 = args.tensor_list(t2);
+    const AclScalarRef vr = args.scalar(value, self.front().dtype());
+    const AclTensorListRef results = args.tensor_list(out);
+    api.run(index_of(self.front().device()), x1, x2, x3, vr, results);
+    return out;
+}
+
+// x = api(x1, x2, x3, scalar, out=x1)
+void fused_ternary_scalar_(const OpApi& api, TensorList self, const TensorList& t1,
+                           const TensorList& t2, const Scalar& value) {
+    AclArgs args;
+    const AclTensorListRef x1 = args.tensor_list(self);
+    const AclTensorListRef x2 = args.tensor_list(t1);
+    const AclTensorListRef x3 = args.tensor_list(t2);
+    const AclScalarRef vr = args.scalar(value, self.front().dtype());
+    const AclTensorListRef results = args.tensor_list(self);
+    api.run(index_of(self.front().device()), x1, x2, x3, vr, results);
+}
+
+// out = api(x1, x2, x3, coefficients)  -- coefficients a device tensor
+TensorList fused_ternary_tensor(const OpApi& api, const TensorList& self, const TensorList& t1,
+                                const TensorList& t2, const Tensor& coefficients) {
+    TensorList out = fresh_results(self);
+    AclArgs args;
+    const AclTensorListRef x1 = args.tensor_list(self);
+    const AclTensorListRef x2 = args.tensor_list(t1);
+    const AclTensorListRef x3 = args.tensor_list(t2);
+    const AclTensorRef vr = args.tensor(coefficients);
+    const AclTensorListRef results = args.tensor_list(out);
+    api.run(index_of(self.front().device()), x1, x2, x3, vr, results);
+    return out;
+}
+
+// x = api(x1, x2, x3, coefficients, out=x1)
+void fused_ternary_tensor_(const OpApi& api, TensorList self, const TensorList& t1,
+                           const TensorList& t2, const Tensor& coefficients) {
+    AclArgs args;
+    const AclTensorListRef x1 = args.tensor_list(self);
+    const AclTensorListRef x2 = args.tensor_list(t1);
+    const AclTensorListRef x3 = args.tensor_list(t2);
+    const AclTensorRef vr = args.tensor(coefficients);
+    const AclTensorListRef results = args.tensor_list(self);
+    api.run(index_of(self.front().device()), x1, x2, x3, vr, results);
+}
+
 // -- mixed-precision non-finite check and unscale -----------------------------
 
 // One launch scans every gradient, raises the shared flag when any of them
@@ -114,25 +327,43 @@ void amp_non_finite_check_and_unscale(TensorList self, Tensor& found_inf,
 // -- add ---------------------------------------------------------------------
 
 TensorList foreach_add_scalar(const TensorList& self, const Scalar& scalar) {
+    static const OpApi api("aclnnForeachAddScalarV2");
+    if (fused_list_ok(self) && api.valid()) return fused_scalar(api, self, scalar);
     return map_list(self, [&](const Tensor& t) { return t.add(scalar); });
 }
 
 void foreach_add_scalar_(TensorList self, const Scalar& scalar) {
+    static const OpApi api("aclnnForeachAddScalarV2");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_scalar_(api, self, scalar);
+        return;
+    }
     each_inplace(self, [&](Tensor& t) { t.add_(scalar); });
 }
 
 TensorList foreach_add_list(const TensorList& self, const TensorList& other,
                             const Scalar& alpha) {
+    static const OpApi api("aclnnForeachAddListV2");
+    if (fused_lists_ok(self, other) && api.valid()) {
+        return fused_binary_scalar(api, self, other, alpha);
+    }
     return zip_list(self, other,
                     [&](const Tensor& a, const Tensor& b) { return a.add(b, alpha); });
 }
 
 void foreach_add_list_(TensorList self, const TensorList& other, const Scalar& alpha) {
+    static const OpApi api("aclnnForeachAddListV2");
+    if (fused_lists_ok(self, other) && api.valid()) {
+        fused_binary_scalar_(api, self, other, alpha);
+        return;
+    }
     zip_inplace(self, other, [&](Tensor& a, const Tensor& b) { a.add_(b, alpha); });
 }
 
 TensorList foreach_add_scalar_list(const TensorList& self, const std::vector<Scalar>& scalars) {
+    static const OpApi api("aclnnForeachAddScalarList");
     TP_CHECK(self.size() == scalars.size(), "foreach: the list and the constants must match");
+    if (fused_list_ok(self) && api.valid()) return fused_scalar_list(api, self, scalars);
     TensorList out;
     out.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) out.push_back(self[i].add(scalars[i]));
@@ -140,7 +371,12 @@ TensorList foreach_add_scalar_list(const TensorList& self, const std::vector<Sca
 }
 
 void foreach_add_scalar_list_(TensorList self, const std::vector<Scalar>& scalars) {
+    static const OpApi api("aclnnForeachAddScalarList");
     TP_CHECK(self.size() == scalars.size(), "foreach: the list and the constants must match");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_scalar_list_(api, self, scalars);
+        return;
+    }
     for (size_t i = 0; i < self.size(); ++i) self[i].add_(scalars[i]);
 }
 
@@ -156,25 +392,43 @@ void foreach_add_tensor_(TensorList self, const Tensor& other, const Scalar& alp
 // -- sub ---------------------------------------------------------------------
 
 TensorList foreach_sub_scalar(const TensorList& self, const Scalar& scalar) {
+    static const OpApi api("aclnnForeachSubScalarV2");
+    if (fused_list_ok(self) && api.valid()) return fused_scalar(api, self, scalar);
     return map_list(self, [&](const Tensor& t) { return t.sub(scalar); });
 }
 
 void foreach_sub_scalar_(TensorList self, const Scalar& scalar) {
+    static const OpApi api("aclnnForeachSubScalarV2");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_scalar_(api, self, scalar);
+        return;
+    }
     each_inplace(self, [&](Tensor& t) { t.sub_(scalar); });
 }
 
 TensorList foreach_sub_list(const TensorList& self, const TensorList& other,
                             const Scalar& alpha) {
+    static const OpApi api("aclnnForeachSubListV2");
+    if (fused_lists_ok(self, other) && api.valid()) {
+        return fused_binary_scalar(api, self, other, alpha);
+    }
     return zip_list(self, other,
                     [&](const Tensor& a, const Tensor& b) { return a.sub(b, alpha); });
 }
 
 void foreach_sub_list_(TensorList self, const TensorList& other, const Scalar& alpha) {
+    static const OpApi api("aclnnForeachSubListV2");
+    if (fused_lists_ok(self, other) && api.valid()) {
+        fused_binary_scalar_(api, self, other, alpha);
+        return;
+    }
     zip_inplace(self, other, [&](Tensor& a, const Tensor& b) { a.sub_(b, alpha); });
 }
 
 TensorList foreach_sub_scalar_list(const TensorList& self, const std::vector<Scalar>& scalars) {
+    static const OpApi api("aclnnForeachSubScalarList");
     TP_CHECK(self.size() == scalars.size(), "foreach: the list and the constants must match");
+    if (fused_list_ok(self) && api.valid()) return fused_scalar_list(api, self, scalars);
     TensorList out;
     out.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) out.push_back(self[i].sub(scalars[i]));
@@ -182,7 +436,12 @@ TensorList foreach_sub_scalar_list(const TensorList& self, const std::vector<Sca
 }
 
 void foreach_sub_scalar_list_(TensorList self, const std::vector<Scalar>& scalars) {
+    static const OpApi api("aclnnForeachSubScalarList");
     TP_CHECK(self.size() == scalars.size(), "foreach: the list and the constants must match");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_scalar_list_(api, self, scalars);
+        return;
+    }
     for (size_t i = 0; i < self.size(); ++i) self[i].sub_(scalars[i]);
 }
 
@@ -198,23 +457,39 @@ void foreach_sub_tensor_(TensorList self, const Tensor& other, const Scalar& alp
 // -- mul ---------------------------------------------------------------------
 
 TensorList foreach_mul_scalar(const TensorList& self, const Scalar& scalar) {
+    static const OpApi api("aclnnForeachMulScalarV2");
+    if (fused_list_ok(self) && api.valid()) return fused_scalar(api, self, scalar);
     return map_list(self, [&](const Tensor& t) { return t.mul(scalar); });
 }
 
 void foreach_mul_scalar_(TensorList self, const Scalar& scalar) {
+    static const OpApi api("aclnnForeachMulScalarV2");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_scalar_(api, self, scalar);
+        return;
+    }
     each_inplace(self, [&](Tensor& t) { t.mul_(scalar); });
 }
 
 TensorList foreach_mul_list(const TensorList& self, const TensorList& other) {
+    static const OpApi api("aclnnForeachMulList");
+    if (fused_lists_ok(self, other) && api.valid()) return fused_binary(api, self, other);
     return zip_list(self, other, [](const Tensor& a, const Tensor& b) { return a.mul(b); });
 }
 
 void foreach_mul_list_(TensorList self, const TensorList& other) {
+    static const OpApi api("aclnnForeachMulList");
+    if (fused_lists_ok(self, other) && api.valid()) {
+        fused_binary_(api, self, other);
+        return;
+    }
     zip_inplace(self, other, [](Tensor& a, const Tensor& b) { a.mul_(b); });
 }
 
 TensorList foreach_mul_scalar_list(const TensorList& self, const std::vector<Scalar>& scalars) {
+    static const OpApi api("aclnnForeachMulScalarList");
     TP_CHECK(self.size() == scalars.size(), "foreach: the list and the constants must match");
+    if (fused_list_ok(self) && api.valid()) return fused_scalar_list(api, self, scalars);
     TensorList out;
     out.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) out.push_back(self[i].mul(scalars[i]));
@@ -222,7 +497,12 @@ TensorList foreach_mul_scalar_list(const TensorList& self, const std::vector<Sca
 }
 
 void foreach_mul_scalar_list_(TensorList self, const std::vector<Scalar>& scalars) {
+    static const OpApi api("aclnnForeachMulScalarList");
     TP_CHECK(self.size() == scalars.size(), "foreach: the list and the constants must match");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_scalar_list_(api, self, scalars);
+        return;
+    }
     for (size_t i = 0; i < self.size(); ++i) self[i].mul_(scalars[i]);
 }
 
@@ -237,23 +517,39 @@ void foreach_mul_tensor_(TensorList self, const Tensor& other) {
 // -- div ---------------------------------------------------------------------
 
 TensorList foreach_div_scalar(const TensorList& self, const Scalar& scalar) {
+    static const OpApi api("aclnnForeachDivScalarV2");
+    if (fused_list_ok(self) && api.valid()) return fused_scalar(api, self, scalar);
     return map_list(self, [&](const Tensor& t) { return t.div(scalar); });
 }
 
 void foreach_div_scalar_(TensorList self, const Scalar& scalar) {
+    static const OpApi api("aclnnForeachDivScalarV2");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_scalar_(api, self, scalar);
+        return;
+    }
     each_inplace(self, [&](Tensor& t) { t.div_(scalar); });
 }
 
 TensorList foreach_div_list(const TensorList& self, const TensorList& other) {
+    static const OpApi api("aclnnForeachDivList");
+    if (fused_lists_ok(self, other) && api.valid()) return fused_binary(api, self, other);
     return zip_list(self, other, [](const Tensor& a, const Tensor& b) { return a.div(b); });
 }
 
 void foreach_div_list_(TensorList self, const TensorList& other) {
+    static const OpApi api("aclnnForeachDivList");
+    if (fused_lists_ok(self, other) && api.valid()) {
+        fused_binary_(api, self, other);
+        return;
+    }
     zip_inplace(self, other, [](Tensor& a, const Tensor& b) { a.div_(b); });
 }
 
 TensorList foreach_div_scalar_list(const TensorList& self, const std::vector<Scalar>& scalars) {
+    static const OpApi api("aclnnForeachDivScalarList");
     TP_CHECK(self.size() == scalars.size(), "foreach: the list and the constants must match");
+    if (fused_list_ok(self) && api.valid()) return fused_scalar_list(api, self, scalars);
     TensorList out;
     out.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) out.push_back(self[i].div(scalars[i]));
@@ -261,7 +557,12 @@ TensorList foreach_div_scalar_list(const TensorList& self, const std::vector<Sca
 }
 
 void foreach_div_scalar_list_(TensorList self, const std::vector<Scalar>& scalars) {
+    static const OpApi api("aclnnForeachDivScalarList");
     TP_CHECK(self.size() == scalars.size(), "foreach: the list and the constants must match");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_scalar_list_(api, self, scalars);
+        return;
+    }
     for (size_t i = 0; i < self.size(); ++i) self[i].div_(scalars[i]);
 }
 
@@ -290,8 +591,12 @@ std::vector<Scalar> unpack_scalars(const Tensor& scalars, size_t count) {
 
 TensorList foreach_addcmul_scalar(const TensorList& self, const TensorList& tensor1,
                                   const TensorList& tensor2, const Scalar& value) {
+    static const OpApi api("aclnnForeachAddcmulScalarV2");
     check_pair(self, tensor1);
     check_pair(self, tensor2);
+    if (fused_lists_ok(self, tensor1) && fused_lists_ok(self, tensor2) && api.valid()) {
+        return fused_ternary_scalar(api, self, tensor1, tensor2, value);
+    }
     TensorList out;
     out.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i)
@@ -301,8 +606,13 @@ TensorList foreach_addcmul_scalar(const TensorList& self, const TensorList& tens
 
 void foreach_addcmul_scalar_(TensorList self, const TensorList& tensor1,
                              const TensorList& tensor2, const Scalar& value) {
+    static const OpApi api("aclnnForeachAddcmulScalarV2");
     check_pair(self, tensor1);
     check_pair(self, tensor2);
+    if (fused_lists_ok(self, tensor1) && fused_lists_ok(self, tensor2) && api.valid()) {
+        fused_ternary_scalar_(api, self, tensor1, tensor2, value);
+        return;
+    }
     for (size_t i = 0; i < self.size(); ++i) self[i].addcmul_(tensor1[i], tensor2[i], value);
 }
 
@@ -330,19 +640,38 @@ void foreach_addcmul_scalar_list_(TensorList self, const TensorList& tensor1,
 
 TensorList foreach_addcmul_tensor(const TensorList& self, const TensorList& tensor1,
                                   const TensorList& tensor2, const Tensor& scalars) {
+    static const OpApi api("aclnnForeachAddcmulList");
+    const bool fused = fused_lists_ok(self, tensor1) && fused_lists_ok(self, tensor2) &&
+                       scalars.device().is_privateuse1() && scalars.numel() > 0 &&
+                       is_native_float(scalars.dtype()) && !has_negative_stride(scalars) &&
+                       api.valid();
+    if (fused) return fused_ternary_tensor(api, self, tensor1, tensor2, scalars);
     return foreach_addcmul_scalar_list(self, tensor1, tensor2,
                                        unpack_scalars(scalars, self.size()));
 }
 
 void foreach_addcmul_tensor_(TensorList self, const TensorList& tensor1,
                              const TensorList& tensor2, const Tensor& scalars) {
+    static const OpApi api("aclnnForeachAddcmulList");
+    const bool fused = fused_lists_ok(self, tensor1) && fused_lists_ok(self, tensor2) &&
+                       scalars.device().is_privateuse1() && scalars.numel() > 0 &&
+                       is_native_float(scalars.dtype()) && !has_negative_stride(scalars) &&
+                       api.valid();
+    if (fused) {
+        fused_ternary_tensor_(api, self, tensor1, tensor2, scalars);
+        return;
+    }
     foreach_addcmul_scalar_list_(self, tensor1, tensor2, unpack_scalars(scalars, self.size()));
 }
 
 TensorList foreach_addcdiv_scalar(const TensorList& self, const TensorList& tensor1,
                                   const TensorList& tensor2, const Scalar& value) {
+    static const OpApi api("aclnnForeachAddcdivScalarV2");
     check_pair(self, tensor1);
     check_pair(self, tensor2);
+    if (fused_lists_ok(self, tensor1) && fused_lists_ok(self, tensor2) && api.valid()) {
+        return fused_ternary_scalar(api, self, tensor1, tensor2, value);
+    }
     TensorList out;
     out.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i)
@@ -352,8 +681,13 @@ TensorList foreach_addcdiv_scalar(const TensorList& self, const TensorList& tens
 
 void foreach_addcdiv_scalar_(TensorList self, const TensorList& tensor1,
                              const TensorList& tensor2, const Scalar& value) {
+    static const OpApi api("aclnnForeachAddcdivScalarV2");
     check_pair(self, tensor1);
     check_pair(self, tensor2);
+    if (fused_lists_ok(self, tensor1) && fused_lists_ok(self, tensor2) && api.valid()) {
+        fused_ternary_scalar_(api, self, tensor1, tensor2, value);
+        return;
+    }
     for (size_t i = 0; i < self.size(); ++i) self[i].addcdiv_(tensor1[i], tensor2[i], value);
 }
 
@@ -381,115 +715,188 @@ void foreach_addcdiv_scalar_list_(TensorList self, const TensorList& tensor1,
 
 TensorList foreach_addcdiv_tensor(const TensorList& self, const TensorList& tensor1,
                                   const TensorList& tensor2, const Tensor& scalars) {
+    static const OpApi api("aclnnForeachAddcdivList");
+    const bool fused = fused_lists_ok(self, tensor1) && fused_lists_ok(self, tensor2) &&
+                       scalars.device().is_privateuse1() && scalars.numel() > 0 &&
+                       is_native_float(scalars.dtype()) && !has_negative_stride(scalars) &&
+                       api.valid();
+    if (fused) return fused_ternary_tensor(api, self, tensor1, tensor2, scalars);
     return foreach_addcdiv_scalar_list(self, tensor1, tensor2,
                                        unpack_scalars(scalars, self.size()));
 }
 
 void foreach_addcdiv_tensor_(TensorList self, const TensorList& tensor1,
                              const TensorList& tensor2, const Tensor& scalars) {
+    static const OpApi api("aclnnForeachAddcdivList");
+    const bool fused = fused_lists_ok(self, tensor1) && fused_lists_ok(self, tensor2) &&
+                       scalars.device().is_privateuse1() && scalars.numel() > 0 &&
+                       is_native_float(scalars.dtype()) && !has_negative_stride(scalars) &&
+                       api.valid();
+    if (fused) {
+        fused_ternary_tensor_(api, self, tensor1, tensor2, scalars);
+        return;
+    }
     foreach_addcdiv_scalar_list_(self, tensor1, tensor2, unpack_scalars(scalars, self.size()));
 }
 
 // -- unary -------------------------------------------------------------------
 
 TensorList foreach_sqrt(const TensorList& self) {
+    static const OpApi api("aclnnForeachSqrt");
+    if (fused_list_ok(self) && api.valid()) return fused_unary(api, self);
     return map_list(self, [](const Tensor& t) { return t.sqrt(); });
 }
 
 void foreach_sqrt_(TensorList self) {
+    static const OpApi api("aclnnForeachSqrt");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_unary_(api, self);
+        return;
+    }
     each_inplace(self, [](Tensor& t) { t.sqrt_(); });
 }
 
 TensorList foreach_neg(const TensorList& self) {
+    static const OpApi api("aclnnForeachNeg");
+    if (fused_list_ok(self) && api.valid()) return fused_unary(api, self);
     return map_list(self, [](const Tensor& t) { return t.neg(); });
 }
 
 void foreach_neg_(TensorList self) {
+    static const OpApi api("aclnnForeachNeg");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_unary_(api, self);
+        return;
+    }
     each_inplace(self, [](Tensor& t) { t.neg_(); });
 }
 
 void foreach_zero_(TensorList self) {
+    static const OpApi api("aclnnForeachZeroInplace");
+    if (fused_list_ok(self) && api.valid()) {
+        AclArgs args;
+        const AclTensorListRef xr = args.tensor_list(self);
+        api.run(index_of(self.front().device()), xr);
+        return;
+    }
     each_inplace(self, [](Tensor& t) { t.zero_(); });
 }
 
 // -- the unary group ---------------------------------------------------------
 
-#define TP_FOREACH_UNARY(name)                                                    \
+#define TP_FOREACH_UNARY(name, API)                                               \
     TensorList foreach_##name(const TensorList& self) {                            \
+        static const OpApi api(API);                                               \
+        if (fused_list_ok(self) && api.valid()) return fused_unary(api, self);     \
         return map_list(self, [](const Tensor& t) { return t.name(); });           \
     }                                                                              \
     void foreach_##name##_(TensorList self) {                                      \
+        static const OpApi api(API);                                               \
+        if (fused_list_ok(self) && api.valid()) {                                  \
+            fused_unary_(api, self);                                               \
+            return;                                                                \
+        }                                                                          \
         each_inplace(self, [](Tensor& t) { t.name##_(); });                        \
     }
 
-TP_FOREACH_UNARY(abs)
-TP_FOREACH_UNARY(acos)
-TP_FOREACH_UNARY(asin)
-TP_FOREACH_UNARY(atan)
-TP_FOREACH_UNARY(ceil)
-TP_FOREACH_UNARY(cos)
-TP_FOREACH_UNARY(cosh)
-TP_FOREACH_UNARY(erf)
-TP_FOREACH_UNARY(erfc)
-TP_FOREACH_UNARY(exp)
-TP_FOREACH_UNARY(expm1)
-TP_FOREACH_UNARY(floor)
-TP_FOREACH_UNARY(frac)
-TP_FOREACH_UNARY(lgamma)
-TP_FOREACH_UNARY(log)
-TP_FOREACH_UNARY(log1p)
-TP_FOREACH_UNARY(log10)
-TP_FOREACH_UNARY(log2)
-TP_FOREACH_UNARY(reciprocal)
-TP_FOREACH_UNARY(round)
-TP_FOREACH_UNARY(rsqrt)
-TP_FOREACH_UNARY(sigmoid)
-TP_FOREACH_UNARY(sign)
-TP_FOREACH_UNARY(sin)
-TP_FOREACH_UNARY(sinh)
-TP_FOREACH_UNARY(tan)
-TP_FOREACH_UNARY(tanh)
-TP_FOREACH_UNARY(trunc)
+TP_FOREACH_UNARY(abs, "aclnnForeachAbs")
+TP_FOREACH_UNARY(acos, "aclnnForeachAcos")
+TP_FOREACH_UNARY(asin, "aclnnForeachAsin")
+TP_FOREACH_UNARY(atan, "aclnnForeachAtan")
+TP_FOREACH_UNARY(ceil, "")
+TP_FOREACH_UNARY(cos, "aclnnForeachCos")
+TP_FOREACH_UNARY(cosh, "aclnnForeachCosh")
+TP_FOREACH_UNARY(erf, "aclnnForeachErf")
+TP_FOREACH_UNARY(erfc, "aclnnForeachErfc")
+TP_FOREACH_UNARY(exp, "aclnnForeachExp")
+TP_FOREACH_UNARY(expm1, "aclnnForeachExpm1")
+TP_FOREACH_UNARY(floor, "")
+TP_FOREACH_UNARY(frac, "")
+TP_FOREACH_UNARY(lgamma, "")
+TP_FOREACH_UNARY(log, "aclnnForeachLog")
+TP_FOREACH_UNARY(log1p, "aclnnForeachLog1p")
+TP_FOREACH_UNARY(log10, "aclnnForeachLog10")
+TP_FOREACH_UNARY(log2, "aclnnForeachLog2")
+TP_FOREACH_UNARY(reciprocal, "aclnnForeachReciprocal")
+TP_FOREACH_UNARY(round, "")
+TP_FOREACH_UNARY(rsqrt, "")
+TP_FOREACH_UNARY(sigmoid, "aclnnForeachSigmoid")
+TP_FOREACH_UNARY(sign, "aclnnForeachSign")
+TP_FOREACH_UNARY(sin, "aclnnForeachSin")
+TP_FOREACH_UNARY(sinh, "aclnnForeachSinh")
+TP_FOREACH_UNARY(tan, "aclnnForeachTan")
+TP_FOREACH_UNARY(tanh, "aclnnForeachTanh")
+TP_FOREACH_UNARY(trunc, "")
 
 #undef TP_FOREACH_UNARY
 
 // -- maximum / minimum -------------------------------------------------------
 
 TensorList foreach_maximum_scalar(const TensorList& self, const Scalar& scalar) {
+    static const OpApi api("aclnnForeachMaximumScalarV2");
+    if (fused_list_ok(self) && api.valid()) return fused_scalar(api, self, scalar);
     return map_list(self, [&](const Tensor& t) { return t.clamp_min(scalar); });
 }
 
 void foreach_maximum_scalar_(TensorList self, const Scalar& scalar) {
+    static const OpApi api("aclnnForeachMaximumScalarV2");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_scalar_(api, self, scalar);
+        return;
+    }
     each_inplace(self, [&](Tensor& t) { t.clamp_min_(scalar); });
 }
 
 TensorList foreach_minimum_scalar(const TensorList& self, const Scalar& scalar) {
+    static const OpApi api("aclnnForeachMinimumScalarV2");
+    if (fused_list_ok(self) && api.valid()) return fused_scalar(api, self, scalar);
     return map_list(self, [&](const Tensor& t) { return t.clamp_max(scalar); });
 }
 
 void foreach_minimum_scalar_(TensorList self, const Scalar& scalar) {
+    static const OpApi api("aclnnForeachMinimumScalarV2");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_scalar_(api, self, scalar);
+        return;
+    }
     each_inplace(self, [&](Tensor& t) { t.clamp_max_(scalar); });
 }
 
 TensorList foreach_maximum_list(const TensorList& self, const TensorList& other) {
+    static const OpApi api("aclnnForeachMaximumList");
+    if (fused_lists_ok(self, other) && api.valid()) return fused_binary(api, self, other);
     return zip_list(self, other, [](const Tensor& a, const Tensor& b) { return a.maximum(b); });
 }
 
 void foreach_maximum_list_(TensorList self, const TensorList& other) {
+    static const OpApi api("aclnnForeachMaximumList");
+    if (fused_lists_ok(self, other) && api.valid()) {
+        fused_binary_(api, self, other);
+        return;
+    }
     zip_inplace(self, other, [](Tensor& a, const Tensor& b) { a.copy_(a.maximum(b)); });
 }
 
 TensorList foreach_minimum_list(const TensorList& self, const TensorList& other) {
+    static const OpApi api("aclnnForeachMinimumList");
+    if (fused_lists_ok(self, other) && api.valid()) return fused_binary(api, self, other);
     return zip_list(self, other, [](const Tensor& a, const Tensor& b) { return a.minimum(b); });
 }
 
 void foreach_minimum_list_(TensorList self, const TensorList& other) {
+    static const OpApi api("aclnnForeachMinimumList");
+    if (fused_lists_ok(self, other) && api.valid()) {
+        fused_binary_(api, self, other);
+        return;
+    }
     zip_inplace(self, other, [](Tensor& a, const Tensor& b) { a.copy_(a.minimum(b)); });
 }
 
 TensorList foreach_maximum_scalar_list(const TensorList& self,
                                        const std::vector<Scalar>& scalars) {
+    static const OpApi api("aclnnForeachMaximumScalarList");
     TP_CHECK(self.size() == scalars.size(), "foreach: the list and the constants must match");
+    if (fused_list_ok(self) && api.valid()) return fused_scalar_list(api, self, scalars);
     TensorList out;
     out.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) out.push_back(self[i].clamp_min(scalars[i]));
@@ -497,13 +904,20 @@ TensorList foreach_maximum_scalar_list(const TensorList& self,
 }
 
 void foreach_maximum_scalar_list_(TensorList self, const std::vector<Scalar>& scalars) {
+    static const OpApi api("aclnnForeachMaximumScalarList");
     TP_CHECK(self.size() == scalars.size(), "foreach: the list and the constants must match");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_scalar_list_(api, self, scalars);
+        return;
+    }
     for (size_t i = 0; i < self.size(); ++i) self[i].clamp_min_(scalars[i]);
 }
 
 TensorList foreach_minimum_scalar_list(const TensorList& self,
                                        const std::vector<Scalar>& scalars) {
+    static const OpApi api("aclnnForeachMinimumScalarList");
     TP_CHECK(self.size() == scalars.size(), "foreach: the list and the constants must match");
+    if (fused_list_ok(self) && api.valid()) return fused_scalar_list(api, self, scalars);
     TensorList out;
     out.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) out.push_back(self[i].clamp_max(scalars[i]));
@@ -511,7 +925,12 @@ TensorList foreach_minimum_scalar_list(const TensorList& self,
 }
 
 void foreach_minimum_scalar_list_(TensorList self, const std::vector<Scalar>& scalars) {
+    static const OpApi api("aclnnForeachMinimumScalarList");
     TP_CHECK(self.size() == scalars.size(), "foreach: the list and the constants must match");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_scalar_list_(api, self, scalars);
+        return;
+    }
     for (size_t i = 0; i < self.size(); ++i) self[i].clamp_max_(scalars[i]);
 }
 
@@ -570,24 +989,40 @@ void foreach_clamp_max_scalar_list_(TensorList self, const std::vector<Scalar>& 
 // -- pow ---------------------------------------------------------------------
 
 TensorList foreach_pow_scalar(const TensorList& self, const Scalar& exponent) {
+    static const OpApi api("aclnnForeachPowScalarV2");
+    if (fused_list_ok(self) && api.valid()) return fused_scalar(api, self, exponent);
     return map_list(self, [&](const Tensor& t) { return t.pow(exponent); });
 }
 
 void foreach_pow_scalar_(TensorList self, const Scalar& exponent) {
+    static const OpApi api("aclnnForeachPowScalarV2");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_scalar_(api, self, exponent);
+        return;
+    }
     each_inplace(self, [&](Tensor& t) { t.pow_(exponent); });
 }
 
 TensorList foreach_pow_list(const TensorList& self, const TensorList& exponent) {
+    static const OpApi api("aclnnForeachPowList");
+    if (fused_lists_ok(self, exponent) && api.valid()) return fused_binary(api, self, exponent);
     return zip_list(self, exponent,
                     [](const Tensor& a, const Tensor& b) { return a.pow(b); });
 }
 
 void foreach_pow_list_(TensorList self, const TensorList& exponent) {
+    static const OpApi api("aclnnForeachPowList");
+    if (fused_lists_ok(self, exponent) && api.valid()) {
+        fused_binary_(api, self, exponent);
+        return;
+    }
     zip_inplace(self, exponent, [](Tensor& a, const Tensor& b) { a.pow_(b); });
 }
 
 TensorList foreach_pow_scalar_list(const TensorList& self, const std::vector<Scalar>& exponents) {
+    static const OpApi api("aclnnForeachPowScalarList");
     TP_CHECK(self.size() == exponents.size(), "foreach: the list and the constants must match");
+    if (fused_list_ok(self) && api.valid()) return fused_scalar_list(api, self, exponents);
     TensorList out;
     out.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) out.push_back(self[i].pow(exponents[i]));
@@ -595,14 +1030,28 @@ TensorList foreach_pow_scalar_list(const TensorList& self, const std::vector<Sca
 }
 
 void foreach_pow_scalar_list_(TensorList self, const std::vector<Scalar>& exponents) {
+    static const OpApi api("aclnnForeachPowScalarList");
     TP_CHECK(self.size() == exponents.size(), "foreach: the list and the constants must match");
+    if (fused_list_ok(self) && api.valid()) {
+        fused_scalar_list_(api, self, exponents);
+        return;
+    }
     for (size_t i = 0; i < self.size(); ++i) self[i].pow_(exponents[i]);
 }
 
-// One scalar base raised to a list of exponents: a null-shaped constant of
-// the exponent's own type and device stands in for the base, so the element
-// step is the plain two-tensor power of that device.
+// One scalar base raised to a list of exponents: the fused form takes the
+// base as a constant and the exponents as the list.
 TensorList foreach_pow_scalar_tensor(const Scalar& self, const TensorList& exponent) {
+    static const OpApi api("aclnnForeachPowScalarAndTensor");
+    if (fused_list_ok(exponent) && api.valid()) {
+        TensorList out = fresh_results(exponent);
+        AclArgs args;
+        const AclScalarRef vr = args.scalar(self, exponent.front().dtype());
+        const AclTensorListRef xr = args.tensor_list(exponent);
+        const AclTensorListRef results = args.tensor_list(out);
+        api.run(index_of(exponent.front().device()), vr, xr, results);
+        return out;
+    }
     return map_list(exponent, [&](const Tensor& value) {
         Tensor base = Tensor::full({}, self, value.dtype(), value.device());
         return base.pow(value);
@@ -613,7 +1062,11 @@ TensorList foreach_pow_scalar_tensor(const Scalar& self, const TensorList& expon
 
 TensorList foreach_lerp_scalar(const TensorList& self, const TensorList& tensors1,
                                const Scalar& weight) {
+    static const OpApi api("aclnnForeachLerpScalar");
     check_pair(self, tensors1);
+    if (fused_lists_ok(self, tensors1) && api.valid()) {
+        return fused_binary_scalar(api, self, tensors1, weight);
+    }
     TensorList out;
     out.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i) out.push_back(self[i].lerp(tensors1[i], weight));
@@ -621,14 +1074,23 @@ TensorList foreach_lerp_scalar(const TensorList& self, const TensorList& tensors
 }
 
 void foreach_lerp_scalar_(TensorList self, const TensorList& tensors1, const Scalar& weight) {
+    static const OpApi api("aclnnForeachLerpScalar");
     check_pair(self, tensors1);
+    if (fused_lists_ok(self, tensors1) && api.valid()) {
+        fused_binary_scalar_(api, self, tensors1, weight);
+        return;
+    }
     for (size_t i = 0; i < self.size(); ++i) self[i].lerp_(tensors1[i], weight);
 }
 
 TensorList foreach_lerp_list(const TensorList& self, const TensorList& tensors1,
                              const TensorList& weights) {
+    static const OpApi api("aclnnForeachLerpList");
     check_pair(self, tensors1);
     check_pair(self, weights);
+    if (fused_lists_ok(self, tensors1) && fused_lists_ok(self, weights) && api.valid()) {
+        return fused_ternary(api, self, tensors1, weights);
+    }
     TensorList out;
     out.reserve(self.size());
     for (size_t i = 0; i < self.size(); ++i)
@@ -637,8 +1099,13 @@ TensorList foreach_lerp_list(const TensorList& self, const TensorList& tensors1,
 }
 
 void foreach_lerp_list_(TensorList self, const TensorList& tensors1, const TensorList& weights) {
+    static const OpApi api("aclnnForeachLerpList");
     check_pair(self, tensors1);
     check_pair(self, weights);
+    if (fused_lists_ok(self, tensors1) && fused_lists_ok(self, weights) && api.valid()) {
+        fused_ternary_(api, self, tensors1, weights);
+        return;
+    }
     for (size_t i = 0; i < self.size(); ++i) self[i].lerp_(tensors1[i], weights[i]);
 }
 
@@ -665,6 +1132,21 @@ void foreach_lerp_scalar_list_(TensorList self, const TensorList& tensors1,
 // ``(sum |x|^ord)^(1/ord)``, its plain power sum drops the root.
 TensorList foreach_norm_scalar(const TensorList& self, const Scalar& ord,
                                std::optional<DType> dtype) {
+    static const OpApi api("aclnnForeachNorm");
+    if (fused_list_ok(self) && api.valid() &&
+        (!dtype.has_value() || dtype.value() == DType::Undefined ||
+         dtype.value() == self.front().dtype())) {
+        const int index = index_of(self.front().device());
+        TensorList out;
+        out.reserve(self.size());
+        for (const Tensor& t : self) out.push_back(empty_on({}, t.dtype(), index));
+        AclArgs args;
+        const AclTensorListRef xr = args.tensor_list(self);
+        const AclScalarRef vr = args.scalar(ord, self.front().dtype());
+        const AclTensorListRef results = args.tensor_list(out);
+        api.run(index, xr, vr, results);
+        return out;
+    }
     TensorList out;
     out.reserve(self.size());
     for (const Tensor& t : self)

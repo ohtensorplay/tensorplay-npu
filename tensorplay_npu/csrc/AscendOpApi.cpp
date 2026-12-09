@@ -217,7 +217,70 @@ AclArgs::~AclArgs() {
     // A list owns the element descriptors it was built from, so they are not
     // in ``tensors_`` and are released with the list.
     for (aclTensorList* list : tensor_lists_) aclDestroyTensorList(list);
+    for (aclScalarList* list : scalar_lists_) aclDestroyScalarList(list);
 }
+
+namespace {
+
+// ``value`` narrowed to ``dtype``, as the bytes an aclScalar carries.
+void narrow_scalar(const Scalar& value, DType dtype, unsigned char buffer[8]) {
+    switch (dtype) {
+        case DType::Float32: {
+            const float narrowed = value.to<float>();
+            std::memcpy(buffer, &narrowed, sizeof(narrowed));
+            return;
+        }
+        case DType::Float16: {
+            const Half narrowed(value.to<float>());
+            std::memcpy(buffer, &narrowed, sizeof(narrowed));
+            return;
+        }
+        case DType::BFloat16: {
+            const BFloat16 narrowed(value.to<float>());
+            std::memcpy(buffer, &narrowed, sizeof(narrowed));
+            return;
+        }
+        case DType::Float64: {
+            const double narrowed = value.to<double>();
+            std::memcpy(buffer, &narrowed, sizeof(narrowed));
+            return;
+        }
+        case DType::Int64: {
+            const int64_t narrowed = value.to<int64_t>();
+            std::memcpy(buffer, &narrowed, sizeof(narrowed));
+            return;
+        }
+        case DType::Int32: {
+            const int32_t narrowed = value.to<int32_t>();
+            std::memcpy(buffer, &narrowed, sizeof(narrowed));
+            return;
+        }
+        case DType::Int16: {
+            const int16_t narrowed = value.to<int16_t>();
+            std::memcpy(buffer, &narrowed, sizeof(narrowed));
+            return;
+        }
+        case DType::Int8: {
+            const int8_t narrowed = value.to<int8_t>();
+            std::memcpy(buffer, &narrowed, sizeof(narrowed));
+            return;
+        }
+        case DType::UInt8: {
+            const uint8_t narrowed = value.to<uint8_t>();
+            std::memcpy(buffer, &narrowed, sizeof(narrowed));
+            return;
+        }
+        case DType::Bool: {
+            const bool narrowed = value.to<bool>();
+            std::memcpy(buffer, &narrowed, sizeof(narrowed));
+            return;
+        }
+        default:
+            TP_CHECK(false, "no acl scalar element type for ", dtype);
+    }
+}
+
+} // namespace
 
 AclTensorRef AclArgs::tensor(const Tensor& t) {
     return tensor_format(t, ACL_FORMAT_ND);
@@ -317,60 +380,7 @@ AclScalarRef AclArgs::scalar(const Scalar& value, DType dtype) {
     aclDataType data_type = ACL_DT_UNDEFINED;
     TP_CHECK(acl_dtype_of(dtype, &data_type), "no acl element type for ", dtype);
     alignas(8) unsigned char buffer[8] = {};
-    switch (dtype) {
-        case DType::Float32: {
-            const float narrowed = value.to<float>();
-            std::memcpy(buffer, &narrowed, sizeof(narrowed));
-            break;
-        }
-        case DType::Float16: {
-            const Half narrowed(value.to<float>());
-            std::memcpy(buffer, &narrowed, sizeof(narrowed));
-            break;
-        }
-        case DType::BFloat16: {
-            const BFloat16 narrowed(value.to<float>());
-            std::memcpy(buffer, &narrowed, sizeof(narrowed));
-            break;
-        }
-        case DType::Float64: {
-            const double narrowed = value.to<double>();
-            std::memcpy(buffer, &narrowed, sizeof(narrowed));
-            break;
-        }
-        case DType::Int64: {
-            const int64_t narrowed = value.to<int64_t>();
-            std::memcpy(buffer, &narrowed, sizeof(narrowed));
-            break;
-        }
-        case DType::Int32: {
-            const int32_t narrowed = value.to<int32_t>();
-            std::memcpy(buffer, &narrowed, sizeof(narrowed));
-            break;
-        }
-        case DType::Int16: {
-            const int16_t narrowed = value.to<int16_t>();
-            std::memcpy(buffer, &narrowed, sizeof(narrowed));
-            break;
-        }
-        case DType::Int8: {
-            const int8_t narrowed = value.to<int8_t>();
-            std::memcpy(buffer, &narrowed, sizeof(narrowed));
-            break;
-        }
-        case DType::UInt8: {
-            const uint8_t narrowed = value.to<uint8_t>();
-            std::memcpy(buffer, &narrowed, sizeof(narrowed));
-            break;
-        }
-        case DType::Bool: {
-            const bool narrowed = value.to<bool>();
-            std::memcpy(buffer, &narrowed, sizeof(narrowed));
-            break;
-        }
-        default:
-            TP_CHECK(false, "no acl scalar element type for ", dtype);
-    }
+    narrow_scalar(value, dtype, buffer);
     aclScalar* created = aclCreateScalar(buffer, data_type);
     TP_CHECK(created != nullptr, "aclCreateScalar failed");
     scalars_.push_back(created);
@@ -379,6 +389,40 @@ AclScalarRef AclArgs::scalar(const Scalar& value, DType dtype) {
     std::memcpy(&view.bits, buffer, sizeof(view.bits));
     view.dtype = dtype;
     return view;
+}
+
+AclScalarListRef AclArgs::scalar_list(const std::vector<Scalar>& values, DType dtype) {
+    aclDataType data_type = ACL_DT_UNDEFINED;
+    TP_CHECK(acl_dtype_of(dtype, &data_type), "no acl element type for ", dtype);
+    scalar_list_storage_.push_back(std::unique_ptr<std::vector<AclScalarRef>>(
+        new std::vector<AclScalarRef>()));
+    std::vector<AclScalarRef>& views = *scalar_list_storage_.back();
+    views.reserve(values.size());
+    std::vector<aclScalar*> elements;
+    elements.reserve(values.size());
+    for (const Scalar& value : values) {
+        alignas(8) unsigned char buffer[8] = {};
+        narrow_scalar(value, dtype, buffer);
+        aclScalar* created = aclCreateScalar(buffer, data_type);
+        TP_CHECK(created != nullptr, "aclCreateScalar failed for a list entry");
+        AclScalarRef view;
+        view.ptr = created;
+        std::memcpy(&view.bits, buffer, sizeof(view.bits));
+        view.dtype = dtype;
+        views.push_back(view);
+        elements.push_back(created);
+    }
+    // The list takes ownership of the element descriptors; they are released
+    // by ``aclDestroyScalarList`` and are not registered for a separate
+    // release here.
+    aclScalarList* created = aclCreateScalarList(elements.data(), elements.size());
+    TP_CHECK(created != nullptr, "aclCreateScalarList failed");
+    scalar_lists_.push_back(created);
+    AclScalarListRef ref;
+    ref.ptr = created;
+    ref.scalars = views.data();
+    ref.size = static_cast<int64_t>(views.size());
+    return ref;
 }
 
 AclIntArrayRef AclArgs::ints(const std::vector<int64_t>& values) {
@@ -453,10 +497,16 @@ OpApi::OpApi(const char* name) : name_(name) {
     const std::string workspace_name = std::string(name) + "GetWorkspaceSize";
     get_workspace_ = op_api_symbol(workspace_name.c_str());
     execute_ = op_api_symbol(name);
+    // The toolkit's per-thread executor cache only saves a few microseconds
+    // per launch here, and it breaks down in mixed workloads: one launch of a
+    // new operator invalidates every entry, after which later launches pay
+    // the slower in-session phase one on every call and never re-cache
+    // (measured: a 3-4x launch cost regression for small tensors).  It is
+    // therefore opt-in, for diagnosing the cache itself.
     const detail::ExecCacheApi& cache = detail::exec_cache_api();
-    cacheable_ = cache.get != nullptr && cache.init != nullptr && cache.set_key != nullptr &&
-                 (cache.usable == nullptr || cache.usable(name)) &&
-                 std::getenv("TP_NPU_NO_EXEC_CACHE") == nullptr;
+    cacheable_ = std::getenv("TP_NPU_EXEC_CACHE") != nullptr && cache.get != nullptr &&
+                 cache.init != nullptr && cache.set_key != nullptr &&
+                 (cache.usable == nullptr || cache.usable(name));
 }
 
 } // namespace npu

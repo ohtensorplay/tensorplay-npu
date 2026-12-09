@@ -91,6 +91,14 @@ const OpApi& std_api() {
     static const OpApi api("aclnnStd");
     return api;
 }
+const OpApi& var_mean_api() {
+    static const OpApi api("aclnnVarMean");
+    return api;
+}
+const OpApi& std_mean_api() {
+    static const OpApi api("aclnnStdMeanCorrection");
+    return api;
+}
 const OpApi& aminmax_api() {
     static const OpApi api("aclnnAminmax");
     return api;
@@ -600,29 +608,80 @@ Tensor std_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, int64
     return var_std_kernel(self, dim, correction, keepdim, true);
 }
 
-// The paired entries answer both moments in one shape.  The deviation scan
-// only produces the second moment, so the mean is a reduction of its own;
-// an empty axis list folds every axis.
-std::tuple<Tensor, Tensor> var_mean_kernel(const Tensor& self, const std::vector<int64_t>& dim,
-                                           bool unbiased, bool keepdim) {
+// The paired entries answer both moments in one shape.  The toolkit has a
+// fused pair operator that writes the deviation and the mean from one pass;
+// without it the mean is a reduction of its own.  An empty axis list folds
+// every axis.
+std::tuple<Tensor, Tensor> moment_pair_kernel(const Tensor& self,
+                                              const std::vector<int64_t>& dim, bool unbiased,
+                                              bool keepdim, bool is_std) {
     std::vector<int64_t> axes = dim;
     if (axes.empty()) {
         for (int64_t i = 0; i < self.dim(); ++i) axes.push_back(i);
     }
-    Tensor mean = mean_dim_kernel(self, axes, keepdim, DType::Undefined);
-    Tensor var = var_std_kernel(self, dim, unbiased ? 1 : 0, keepdim, false);
-    return {var, mean};
+    const OpApi& api = is_std ? std_mean_api() : var_mean_api();
+    const DType out = reduce_out_dtype(self, DType::Undefined);
+    if (!native_reduce(self, out, api) || self.dim() == 0) {
+        const Tensor mean = mean_dim_kernel(self, axes, keepdim, DType::Undefined);
+        const Tensor moment = var_std_kernel(self, dim, unbiased ? 1 : 0, keepdim, is_std);
+        return {moment, mean};
+    }
+    const int index = index_of(self.device());
+    const int64_t nd = self.dim();
+    std::vector<bool> reduced_axis(static_cast<size_t>(nd), false);
+    for (int64_t d : dim) {
+        if (d < 0) d += nd;
+        TP_CHECK(d >= 0 && d < nd, "var_mean/std_mean: dimension ", d, " out of range for rank ",
+                 nd);
+        reduced_axis[static_cast<size_t>(d)] = true;
+    }
+    const bool global = dim.empty();
+    if (global) {
+        for (int64_t i = 0; i < nd; ++i) reduced_axis[static_cast<size_t>(i)] = true;
+    }
+    std::vector<int64_t> keep_shape = self.sizes().vec();
+    std::vector<int64_t> final_shape;
+    for (int64_t i = 0; i < nd; ++i) {
+        if (reduced_axis[static_cast<size_t>(i)]) {
+            keep_shape[static_cast<size_t>(i)] = 1;
+            if (keepdim) final_shape.push_back(1);
+        } else {
+            final_shape.push_back(self.sizes()[static_cast<size_t>(i)]);
+        }
+    }
+    Tensor moment = empty_on(keep_shape, out, index);
+    Tensor mean = empty_on(keep_shape, out, index);
+    if (moment.numel() == 0) {
+        return {keepdim ? moment : moment.view(final_shape),
+                keepdim ? mean : mean.view(final_shape)};
+    }
+    {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(self);
+        const AclIntArrayRef dimsr = args.ints(axes);
+        const AclTensorRef mr = args.tensor(moment);
+        const AclTensorRef yr = args.tensor(mean);
+        api.run(index, xr, dimsr, static_cast<int64_t>(unbiased ? 1 : 0), true, mr, yr);
+    }
+    if (global) {
+        moment = moment.view({});
+        mean = mean.view({});
+        if (!keepdim) return {moment, mean};
+        const std::vector<int64_t> ones(static_cast<size_t>(nd), 1);
+        return {moment.view(ones), mean.view(ones)};
+    }
+    return keepdim ? std::make_tuple(moment, mean)
+                   : std::make_tuple(moment.view(final_shape), mean.view(final_shape));
+}
+
+std::tuple<Tensor, Tensor> var_mean_kernel(const Tensor& self, const std::vector<int64_t>& dim,
+                                           bool unbiased, bool keepdim) {
+    return moment_pair_kernel(self, dim, unbiased, keepdim, false);
 }
 
 std::tuple<Tensor, Tensor> std_mean_kernel(const Tensor& self, const std::vector<int64_t>& dim,
                                            bool unbiased, bool keepdim) {
-    std::vector<int64_t> axes = dim;
-    if (axes.empty()) {
-        for (int64_t i = 0; i < self.dim(); ++i) axes.push_back(i);
-    }
-    Tensor mean = mean_dim_kernel(self, axes, keepdim, DType::Undefined);
-    Tensor std = var_std_kernel(self, dim, unbiased ? 1 : 0, keepdim, true);
-    return {std, mean};
+    return moment_pair_kernel(self, dim, unbiased, keepdim, true);
 }
 
 // -- amax / amin / aminmax / logsumexp --------------------------------------
