@@ -737,6 +737,54 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_launch(const Tensor& input,
     return {out, save_mean, save_invstd};
 }
 
+// The inference pass normalizes with the stored running statistics: the
+// inverse deviation is folded on device and one elementwise pass applies it.
+Tensor batch_norm_eval_kernel(const Tensor& input, const std::optional<Tensor>& weight,
+                              const std::optional<Tensor>& bias,
+                              const Tensor& running_mean, const Tensor& running_var,
+                              double eps) {
+    const int index = index_of(input.device());
+    const int64_t channels = input.sizes()[1];
+    static const OpApi adds("aclnnAdds");
+    static const OpApi rsqrt("aclnnRsqrt");
+    static const OpApi elemt("aclnnBatchNormElemt");
+    Tensor shifted = empty_on({channels}, running_var.dtype(), index);
+    Tensor invstd = empty_on({channels}, running_var.dtype(), index);
+    {
+        AclArgs args;
+        const AclTensorRef vr = args.tensor(running_var);
+        const AclScalarRef epsr = args.scalar(eps, running_var.dtype());
+        const AclScalarRef oner = args.scalar(1.0, running_var.dtype());
+        const AclTensorRef outr = args.tensor(shifted);
+        adds.run(index, vr, epsr, oner, outr);
+    }
+    {
+        AclArgs args;
+        const AclTensorRef sr = args.tensor(shifted);
+        const AclTensorRef ir = args.tensor(invstd);
+        rsqrt.run(index, sr, ir);
+    }
+    Tensor out = empty_on(input.sizes().vec(), input.dtype(), index);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(input);
+    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
+    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclMaybeTensorRef mr = args.maybe_tensor(running_mean);
+    const AclTensorRef ir = args.tensor(invstd);
+    const AclTensorRef orr = args.tensor(out);
+    elemt.run(index, xr, wr, br, mr, ir, eps, orr);
+    return out;
+}
+
+std::optional<Tensor> batch_norm_eval(const Tensor& input, const std::optional<Tensor>& weight,
+                                      const std::optional<Tensor>& bias,
+                                      const std::optional<Tensor>& running_mean,
+                                      const std::optional<Tensor>& running_var, double eps) {
+    static const OpApi elemt("aclnnBatchNormElemt");
+    if (!elemt.valid()) return std::nullopt;
+    return batch_norm_eval_kernel(input, weight, bias, *running_mean, *running_var, eps);
+}
+
 std::tuple<Tensor, Tensor, Tensor> batch_norm_native_kernel(
     const Tensor& input, const std::optional<Tensor>& weight, const std::optional<Tensor>& bias,
     const std::optional<Tensor>& running_mean, const std::optional<Tensor>& running_var,
@@ -746,6 +794,14 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_native_kernel(
             input, weight, bias, running_mean, running_var, training, momentum, eps);
     }
     const int index = index_of(input.device());
+    if (!training) {
+        if (auto out = batch_norm_eval(input, weight, bias, running_mean, running_var, eps)) {
+            const DType stats = batch_norm_stats_dtype(input.dtype());
+            return {*out, empty_on({0}, stats, index), empty_on({0}, stats, index)};
+        }
+        return cpu_fallback::Kernel<"native_batch_norm", sig::native_batch_norm>::call(
+            input, weight, bias, running_mean, running_var, training, momentum, eps);
+    }
     auto answers = batch_norm_launch(input, weight, bias, running_mean, running_var, training,
                                      momentum, eps);
     // Evaluation reports no saved statistics; the running values are the
@@ -764,6 +820,13 @@ Tensor batch_norm_kernel(const Tensor& input, const std::optional<Tensor>& weigh
                          const std::optional<Tensor>& running_var, bool training, double momentum,
                          double eps) {
     if (!batch_norm_operands(input, weight, bias, running_mean, running_var, training)) {
+        return cpu_fallback::Kernel<"batch_norm", sig::batch_norm>::call(
+            input, weight, bias, running_mean, running_var, training, momentum, eps);
+    }
+    if (!training) {
+        if (auto out = batch_norm_eval(input, weight, bias, running_mean, running_var, eps)) {
+            return *out;
+        }
         return cpu_fallback::Kernel<"batch_norm", sig::batch_norm>::call(
             input, weight, bias, running_mean, running_var, training, momentum, eps);
     }
