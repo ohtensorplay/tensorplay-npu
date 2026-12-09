@@ -157,3 +157,26 @@ def test_quantize_per_tensor_dynamic():
             assert tp.q_scale(got) == pytest.approx(tp.q_scale(want)), name
             assert tp.q_zero_point(got) == tp.q_zero_point(want), name
             close(tp.dequantize(got).cpu(), tp.dequantize(want), 1e-6, name)
+
+
+def test_choose_qparams_per_tensor():
+    x = rand(64, 32, seed=10) * 7
+    for reduce_range in (False, True):
+        got = tp._C._choose_qparams_per_tensor(x.to("npu"), reduce_range)
+        want = tp._C._choose_qparams_per_tensor(x, reduce_range)
+        name = f"choose qparams reduce={reduce_range}"
+        assert got[0] == want[0], (name, got[0], want[0])
+        assert got[1] == want[1], (name, got[1], want[1])
+
+
+def test_choose_qparams_per_tensor_degenerate():
+    # A window with zero width takes the unit-ish step, and offset windows are
+    # widened so the origin stays on the grid.
+    cases = [tp.zeros((8, 8), dtype=tp.float32),
+             tp.full((8, 8), 3.0, dtype=tp.float32),
+             tp.full((8, 8), -2.0, dtype=tp.float32)]
+    for host in cases:
+        got = tp._C._choose_qparams_per_tensor(host.to("npu"), False)
+        want = tp._C._choose_qparams_per_tensor(host, False)
+        assert got[0] == want[0], (got, want)
+        assert got[1] == want[1], (got, want)
