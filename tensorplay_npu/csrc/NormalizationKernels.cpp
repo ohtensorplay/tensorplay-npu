@@ -777,8 +777,9 @@ Tensor batch_norm_eval_kernel(const Tensor& input, const std::optional<Tensor>& 
         AclArgs args;
         const AclTensorRef xr = args.tensor(input);
         const AclTensorRef mr = args.tensor(mean);
+        const AclScalarRef oner = args.scalar(1.0, input.dtype());
         const AclTensorRef outr = args.tensor(out);
-        sub.run(index, xr, mr, outr);
+        sub.run(index, xr, mr, oner, outr);
     }
     {
         AclArgs args;
