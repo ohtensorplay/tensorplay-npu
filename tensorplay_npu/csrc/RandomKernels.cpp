@@ -1,6 +1,7 @@
 // Random operators through the Ascend operator library:
-// rand, randn, randint, randperm, multinomial, bernoulli, bernoulli.p,
-// bernoulli_, normal_, uniform_, random_, exponential_ and the dropout pair.
+// rand, randn, randint, randint_like, randperm, multinomial, bernoulli,
+// bernoulli.p, bernoulli_, normal_, uniform_, random_, exponential_, the
+// dropout family and its backward passes.
 
 #include <cmath>
 #include <optional>
@@ -113,6 +114,16 @@ Tensor randint_kernel(int64_t low, int64_t high, const std::vector<int64_t>& siz
     // aclnnInplaceRandom: (selfRef, from, to, seed, offset) — in-place.
     randint_api().run(index, outr, low, high, kDefaultSeed, kDefaultOffset);
     return out;
+}
+
+// The like-form draws over the reference tensor's geometry and takes its
+// dtype and device unless the caller overrides them.
+Tensor randint_like_kernel(const Tensor& self, int64_t low, int64_t high, DType dtype,
+                           ::std::optional<Device> device) {
+    const DType dt = dtype == DType::Undefined ? self.dtype() : dtype;
+    const ::std::optional<Device> dev =
+        device.has_value() ? device : ::std::optional<Device>(self.device());
+    return randint_kernel(low, high, self.sizes().vec(), dt, dev);
 }
 
 // -- randperm ----------------------------------------------------------------
@@ -454,6 +465,66 @@ Tensor native_dropout_double_backward_kernel(const Tensor& ggI, const Tensor& gr
     return out.device().is_privateuse1() ? out : host();
 }
 
+// -- alpha dropout ----------------------------------------------------------
+//
+// The kept lanes are pulled towards the negative saturation value, so the
+// value and its gradient are both affine maps of the same drawn mask.
+
+constexpr double kAlphaDropoutAlpha = 1.7580993408473766;
+
+double alpha_dropout_scale(double p) {
+    return 1.0 /
+           std::sqrt((kAlphaDropoutAlpha * kAlphaDropoutAlpha * p + 1.0) * (1.0 - p));
+}
+
+std::tuple<Tensor, Tensor> native_alpha_dropout_kernel(const Tensor& input, double p) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"native_alpha_dropout",
+                                    sig::native_alpha_dropout>::call(input, p);
+    };
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) ||
+        p < 0.0 || p >= 1.0 || !bernoulli_tensor_api().valid()) {
+        return host();
+    }
+    const int index = index_of(input.device());
+    const Tensor probs = Tensor::full(input.sizes().vec(), 1.0 - p, DType::Float32,
+                                      Device(DeviceType::PrivateUse1, index));
+    const Tensor mask = bernoulli_kernel(probs, std::nullopt);
+    if (!mask.device().is_privateuse1()) return host();
+    const double a = alpha_dropout_scale(p);
+    const Tensor out = mask.mul(input.mul(a).add(kAlphaDropoutAlpha * a))
+                           .add(kAlphaDropoutAlpha * a * (p - 1.0));
+    if (!out.device().is_privateuse1()) return host();
+    return {out, mask};
+}
+
+Tensor alpha_dropout_backward_kernel(const Tensor& grad, const Tensor& mask, double p) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"_alpha_dropout_backward",
+                                    sig::_alpha_dropout_backward>::call(grad, mask, p);
+    };
+    if (!grad.device().is_privateuse1() || !is_native_float(grad.dtype()) ||
+        !mask.device().is_privateuse1()) {
+        return host();
+    }
+    const Tensor out =
+        grad.mul(cast_on_device(mask, grad.dtype())).mul(Scalar(alpha_dropout_scale(p)));
+    return out.device().is_privateuse1() ? out : host();
+}
+
+Tensor feature_dropout_backward_kernel(const Tensor& grad, const Tensor& mask, double p) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"_feature_dropout_backward",
+                                    sig::_feature_dropout_backward>::call(grad, mask, p);
+    };
+    if (!grad.device().is_privateuse1() || !is_native_float(grad.dtype()) ||
+        !mask.device().is_privateuse1()) {
+        return host();
+    }
+    const Tensor out = grad.mul(cast_on_device(mask, grad.dtype())).div(1.0 - p);
+    return out.device().is_privateuse1() ? out : host();
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPURandomKernels) {
@@ -481,6 +552,13 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPURandomKernels) {
     m.impl("native_dropout_double_backward",
            static_cast<sig::native_dropout_double_backward*>(
                &native_dropout_double_backward_kernel));
+    m.impl("randint_like", static_cast<sig::randint_like*>(&randint_like_kernel));
+    m.impl("native_alpha_dropout",
+           static_cast<sig::native_alpha_dropout*>(&native_alpha_dropout_kernel));
+    m.impl("_alpha_dropout_backward",
+           static_cast<sig::_alpha_dropout_backward*>(&alpha_dropout_backward_kernel));
+    m.impl("_feature_dropout_backward",
+           static_cast<sig::_feature_dropout_backward*>(&feature_dropout_backward_kernel));
 }
 
 } // namespace npu
