@@ -332,6 +332,9 @@ inline void append_arg(std::string& buf, const AclMaybeScalarRef& s) {
 inline void append_arg(std::string& buf, int64_t v) {
     buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
 }
+inline void append_arg(std::string& buf, int v) {
+    buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
+}
 inline void append_arg(std::string& buf, uint64_t v) {
     buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
 }
