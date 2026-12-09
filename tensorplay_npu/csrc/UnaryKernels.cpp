@@ -104,8 +104,13 @@ TP_NPU_UNARY(exp2, "aclnnExp2", exp2)
 TP_NPU_UNARY(frac, "aclnnFrac", frac)
 TP_NPU_UNARY(reciprocal, "aclnnReciprocal", reciprocal)
 TP_NPU_UNARY(erfinv, "aclnnErfinv", erfinv)
+// The dedicated operator is missing on some devices (its workspace query
+// answers "not implemented"), and the product reads the same elementwise.
+Tensor square_kernel(const Tensor& self) {
+    if (!native_operand(self)) return cpu_fallback::Kernel<"square", sig::square>::call(self);
+    return self.mul(self);
+}
 // Squares, and the two logarithmic gamma spellings.
-TP_NPU_UNARY(square, "aclnnSquare", square)
 TP_NPU_UNARY(lgamma, "aclnnLgamma", lgamma)
 TP_NPU_UNARY(digamma, "aclnnDigamma", digamma)
 // ``sgn`` agrees with ``sign`` for real values, which is all the device takes.
@@ -185,6 +190,17 @@ Tensor entr_kernel(const Tensor& self) {
         if (!plain.valid()) {                                                     \
             return cpu_fallback::Kernel<#SYM "_", sig::SYM##_>::call(self);       \
         }                                                                         \
+        if (self.is_contiguous()) {                                               \
+            /* The reading form writes its result where it reads.  The two */   \
+            /* operands describe the same box through descriptors of their */    \
+            /* own, which keeps the call a single dense pass: an elementwise */  \
+            /* step reads its source before it writes that position. */          \
+            AclArgs args;                                                         \
+            const AclTensorRef input = args.tensor(self);                         \
+            const AclTensorRef result = args.tensor(self);                        \
+            plain.run(index_of(self.device()), input, result);                    \
+            return self;                                                          \
+        }                                                                         \
         const Tensor result = unary(self, plain);                                 \
         strided_copy(self, result);                                               \
         return self;                                                              \
@@ -225,7 +241,12 @@ TP_NPU_UNARY_INPLACE(exp2, "aclnnInplaceExp2", "aclnnExp2", exp2)
 TP_NPU_UNARY_INPLACE(frac, "aclnnInplaceFrac", "aclnnFrac", frac)
 TP_NPU_UNARY_INPLACE(reciprocal, "aclnnInplaceReciprocal", "aclnnReciprocal", reciprocal)
 TP_NPU_UNARY_INPLACE(erfinv, "aclnnInplaceErfinv", "aclnnErfinv", erfinv)
-TP_NPU_UNARY_INPLACE(square, "", "aclnnSquare", square)
+Tensor& square__kernel(Tensor& self) {
+    if (!native_operand(self)) return cpu_fallback::Kernel<"square_", sig::square_>::call(self);
+    const Tensor result = self.mul(self);
+    strided_copy(self, result);
+    return self;
+}
 TP_NPU_UNARY_INPLACE(lgamma, "", "aclnnLgamma", lgamma)
 TP_NPU_UNARY_INPLACE(digamma, "", "aclnnDigamma", digamma)
 TP_NPU_UNARY_INPLACE(sgn, "", "aclnnSign", sgn)
@@ -385,17 +406,39 @@ Tensor logit_kernel(const Tensor& self, const std::optional<Scalar>& eps) {
 
 // The activation and the logit have no writing operator in the library, so
 // they compute a fresh result and land it back over the operand.
+// Neither has a writing entry of its own, so a dense operand is updated by the
+// reading entry writing its result back over the operand's own storage.
 Tensor& gelu__kernel(Tensor& self, const std::string& approximate) {
-    if (!native_operand(self)) {
+    static const OpApi api("aclnnGeluV2");
+    if (!native_operand(self) || !api.valid()) {
         return cpu_fallback::Kernel<"gelu_", sig::gelu_>::call(self, approximate);
+    }
+    if (self.numel() == 0) return self;
+    if (self.is_contiguous()) {
+        const int64_t mode = approximate == "tanh" ? 1 : 0;
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        const AclTensorRef result = args.tensor(self);
+        api.run(index_of(self.device()), selfr, mode, result);
+        return self;
     }
     strided_copy(self, gelu_kernel(self, approximate));
     return self;
 }
 
 Tensor& logit__kernel(Tensor& self, const std::optional<Scalar>& eps) {
-    if (!native_operand(self)) {
+    static const OpApi api("aclnnLogit");
+    if (!native_operand(self) || !api.valid()) {
         return cpu_fallback::Kernel<"logit_", sig::logit_>::call(self, eps);
+    }
+    if (self.numel() == 0) return self;
+    if (self.is_contiguous()) {
+        const double eps_value = eps.has_value() ? eps->toDouble() : -1.0;
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        const AclTensorRef result = args.tensor(self);
+        api.run(index_of(self.device()), selfr, eps_value, result);
+        return self;
     }
     strided_copy(self, logit_kernel(self, eps));
     return self;
@@ -529,8 +572,7 @@ Tensor& deg2rad__kernel(Tensor& self) {
     if (!native_operand(self)) {
         return cpu_fallback::Kernel<"deg2rad_", sig::deg2rad_>::call(self);
     }
-    strided_copy(self, self.mul(Scalar(kRadiansPerDegree)));
-    return self;
+    return self.mul_(Scalar(kRadiansPerDegree));
 }
 
 Tensor rad2deg_kernel(const Tensor& self) {
@@ -544,8 +586,7 @@ Tensor& rad2deg__kernel(Tensor& self) {
     if (!native_operand(self)) {
         return cpu_fallback::Kernel<"rad2deg_", sig::rad2deg_>::call(self);
     }
-    strided_copy(self, self.mul(Scalar(kDegreesPerRadian)));
-    return self;
+    return self.mul_(Scalar(kDegreesPerRadian));
 }
 
 } // namespace

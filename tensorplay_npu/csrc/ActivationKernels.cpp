@@ -312,50 +312,11 @@ Tensor hardsigmoid_backward_kernel(const Tensor& grad_output, const Tensor& self
 // formula the host kernel evaluates is built from adds, clamp and mul:
 // x * clamp(x + 3, 0, 6) / 6.
 Tensor hardswish_kernel(const Tensor& self) {
-    static const OpApi adds_api("aclnnAdds");
-    static const OpApi clamp_api("aclnnClamp");
-    static const OpApi mul_api("aclnnMul");
-    static const OpApi muls_api("aclnnMuls");
-    if (!native_operand(self) || !adds_api.valid() || !clamp_api.valid() || !mul_api.valid() ||
-        !muls_api.valid()) {
+    static const OpApi api("aclnnHardswish");
+    if (!native_operand(self) || !api.valid()) {
         return cpu_fallback::Kernel<"hardswish", sig::hardswish>::call(self);
     }
-    const int index = index_of(self.device());
-    const Tensor x = dense(self);
-    const DType dtype = x.dtype();
-    const Scalar one(1), zero(0), three(3), six(6);
-    const Scalar sixth(1.0 / 6.0);
-    Tensor shifted = empty_on(x.sizes().vec(), dtype, index);
-    Tensor clamped = empty_on(x.sizes().vec(), dtype, index);
-    Tensor product = empty_on(x.sizes().vec(), dtype, index);
-    Tensor out = empty_on(x.sizes().vec(), dtype, index);
-    if (out.numel() == 0) return out;
-    {
-        AclArgs args;
-        const AclTensorRef xr = args.tensor(x);
-        const AclTensorRef sr = args.tensor(shifted);
-        adds_api.run(index, xr, args.scalar(three, dtype), args.scalar(one, dtype), sr);
-    }
-    {
-        AclArgs args;
-        const AclTensorRef sr = args.tensor(shifted);
-        const AclTensorRef cr = args.tensor(clamped);
-        clamp_api.run(index, sr, args.scalar(zero, dtype), args.scalar(six, dtype), cr);
-    }
-    {
-        AclArgs args;
-        const AclTensorRef xr = args.tensor(x);
-        const AclTensorRef cr = args.tensor(clamped);
-        const AclTensorRef pr = args.tensor(product);
-        mul_api.run(index, xr, cr, pr);
-    }
-    {
-        AclArgs args;
-        const AclTensorRef pr = args.tensor(product);
-        const AclTensorRef orr = args.tensor(out);
-        muls_api.run(index, pr, args.scalar(sixth, dtype), orr);
-    }
-    return out;
+    return unary_out(self, api);
 }
 
 Tensor hardswish_backward_kernel(const Tensor& grad_output, const Tensor& self) {
@@ -390,6 +351,48 @@ Tensor prelu_kernel(const Tensor& self, const Tensor& weight) {
     const AclTensorRef wr = args.tensor(w);
     const AclTensorRef outr = args.tensor(out);
     api.run(index, xr, wr, outr);
+    return out;
+}
+
+// The uncoupled slope form broadcasts its weight over the trailing axes of the
+// input rather than over a named channel axis, so a weight shaped (1, C, 1, 1)
+// — the usual shape on the way in — is the per-channel form once squeezed, and
+// any other broadcast shape runs as the two elementwise steps it stands for.
+Tensor prelu_broadcast_kernel(const Tensor& self, const Tensor& weight) {
+    static const OpApi api("aclnnPrelu");
+    const bool native = native_operand(self) && native_operand(weight) &&
+                        weight.dtype() == self.dtype();
+    auto host = [&] {
+        return cpu_fallback::Kernel<"_prelu_kernel", sig::_prelu_kernel>::call(self, weight);
+    };
+    if (!native) return host();
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    // The per-channel entry point takes a one-dimensional slope, which covers
+    // a matrix whose last axis is the channel axis and a slope already laid out
+    // along that axis.
+    const bool channel_form =
+        (self.dim() == 2 && weight.dim() == 1 && weight.numel() == self.sizes()[1]) ||
+        (self.dim() == 4 && weight.dim() == 4 && weight.sizes()[0] == 1 &&
+         weight.sizes()[2] == 1 && weight.sizes()[3] == 1 &&
+         weight.sizes()[1] == self.sizes()[1]);
+    if (channel_form && api.valid()) {
+        const Tensor slope = weight.dim() == 1
+                                 ? weight
+                                 : weight.reshape({weight.sizes()[1]}).contiguous();
+        Tensor out = empty_on(x.sizes().vec(), x.dtype(), index);
+        if (out.numel() == 0) return out;
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(x);
+        const AclTensorRef wr = args.tensor(slope);
+        const AclTensorRef outr = args.tensor(out);
+        api.run(index, xr, wr, outr);
+        return out;
+    }
+    const Tensor scaled = x.mul(weight);
+    if (!scaled.device().is_privateuse1()) return host();
+    const Tensor out = Tensor::where(x.gt(Scalar(0.0)), x, scaled);
+    if (!out.device().is_privateuse1()) return host();
     return out;
 }
 
@@ -656,58 +659,27 @@ Tensor tanhshrink_kernel(const Tensor& self) {
 
 // Split ``self`` in half along ``dim``; the result is a * sigmoid(b).
 Tensor glu_kernel(const Tensor& self, int64_t dim) {
-    static const OpApi slice_api("aclnnSlice");
-    static const OpApi sigmoid_api("aclnnSigmoid");
-    static const OpApi mul_api("aclnnMul");
-    if (!native_operand(self) || self.dim() == 0 || !slice_api.valid() || !sigmoid_api.valid() ||
-        !mul_api.valid()) {
+    static const OpApi api("aclnnGlu");
+    if (!native_operand(self) || self.dim() == 0 || !api.valid()) {
         return cpu_fallback::Kernel<"glu", sig::glu>::call(self, dim);
     }
     const int64_t nd = self.dim();
-    int64_t axis = dim < 0 ? dim + nd : dim;
-    if (axis < 0 || axis >= nd) {
+    const int64_t axis = dim < 0 ? dim + nd : dim;
+    const int64_t width =
+        axis < 0 || axis >= nd ? -1 : self.sizes()[static_cast<size_t>(axis)];
+    if (width < 0 || width % 2 != 0) {
         return cpu_fallback::Kernel<"glu", sig::glu>::call(self, dim);
     }
-    const int64_t width = self.sizes()[static_cast<size_t>(axis)];
-    if (width % 2 != 0) {
-        return cpu_fallback::Kernel<"glu", sig::glu>::call(self, dim);
-    }
-    const int64_t half = width / 2;
     const int index = index_of(self.device());
     const Tensor x = dense(self);
-    const DType dtype = x.dtype();
     std::vector<int64_t> out_shape = x.sizes().vec();
-    out_shape[static_cast<size_t>(axis)] = half;
-    Tensor lhs = empty_on(out_shape, dtype, index);
-    Tensor rhs = empty_on(out_shape, dtype, index);
-    Tensor gate = empty_on(out_shape, dtype, index);
-    Tensor out = empty_on(out_shape, dtype, index);
+    out_shape[static_cast<size_t>(axis)] /= 2;
+    Tensor out = empty_on(out_shape, x.dtype(), index);
     if (out.numel() == 0) return out;
-    {
-        AclArgs args;
-        const AclTensorRef xr = args.tensor(x);
-        const AclTensorRef lr = args.tensor(lhs);
-        slice_api.run(index, xr, axis, int64_t(0), half, int64_t(1), lr);
-    }
-    {
-        AclArgs args;
-        const AclTensorRef xr = args.tensor(x);
-        const AclTensorRef rr = args.tensor(rhs);
-        slice_api.run(index, xr, axis, half, width, int64_t(1), rr);
-    }
-    {
-        AclArgs args;
-        const AclTensorRef rr = args.tensor(rhs);
-        const AclTensorRef gr = args.tensor(gate);
-        sigmoid_api.run(index, rr, gr);
-    }
-    {
-        AclArgs args;
-        const AclTensorRef lr = args.tensor(lhs);
-        const AclTensorRef gr = args.tensor(gate);
-        const AclTensorRef outr = args.tensor(out);
-        mul_api.run(index, lr, gr, outr);
-    }
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, axis, outr);
     return out;
 }
 
@@ -760,6 +732,15 @@ Tensor glu_backward_kernel(const Tensor& grad_output, const Tensor& self, int64_
         }                                                                         \
         if (!plain.valid()) {                                                     \
             return cpu_fallback::Kernel<#SYM "_", sig::SYM##_>::call(self);       \
+        }                                                                         \
+        /* The reading form writes its result where it reads, so a dense */      \
+        /* operand is updated by one pass over its own storage. */               \
+        if (self.is_contiguous()) {                                               \
+            AclArgs args;                                                         \
+            const AclTensorRef input = args.tensor(self);                         \
+            const AclTensorRef result = args.tensor(self);                        \
+            plain.run(index_of(self.device()), input, result);                    \
+            return self;                                                          \
         }                                                                         \
         const Tensor result = unary_out(self, plain);                             \
         strided_copy(self, result);                                               \
@@ -839,18 +820,33 @@ Tensor& hardtanh__kernel(Tensor& self, const Scalar& min_val, const Scalar& max_
 }
 
 Tensor& threshold__kernel(Tensor& self, const Scalar& threshold, const Scalar& value) {
-    if (!native_operand(self)) {
+    static const OpApi api("aclnnInplaceThreshold");
+    if (!native_operand(self) || !api.valid()) {
         return cpu_fallback::Kernel<"threshold_", sig::threshold_>::call(self, threshold, value);
     }
-    strided_copy(self, threshold_kernel(self, threshold, value));
+    if (self.numel() == 0) return self;
+    const DType dtype = self.dtype();
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    api.run(index_of(self.device()), selfr, args.scalar(threshold, dtype),
+            args.scalar(value, dtype));
     return self;
 }
 
+// The clamp has no writing entry of its own, so the reading form takes the
+// operand's own storage as its destination.
 Tensor& relu6__kernel(Tensor& self) {
-    if (!native_operand(self)) {
+    static const OpApi api("aclnnClamp");
+    if (!native_operand(self) || !api.valid()) {
         return cpu_fallback::Kernel<"relu6_", sig::relu6_>::call(self);
     }
-    strided_copy(self, relu6_kernel(self));
+    if (self.numel() == 0) return self;
+    const DType dtype = self.dtype();
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef result = args.tensor(self);
+    api.run(index_of(self.device()), selfr, args.scalar(Scalar(0), dtype),
+            args.scalar(Scalar(6), dtype), result);
     return self;
 }
 
@@ -893,7 +889,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUActivationKernels) {
     m.impl("tanhshrink", static_cast<sig::tanhshrink*>(&tanhshrink_kernel));
     m.impl("glu", static_cast<sig::glu*>(&glu_kernel));
     m.impl("glu_backward", static_cast<sig::glu_backward*>(&glu_backward_kernel));
-    m.impl("_prelu_kernel", static_cast<sig::_prelu_kernel*>(&prelu_kernel));
+    m.impl("_prelu_kernel", static_cast<sig::_prelu_kernel*>(&prelu_broadcast_kernel));
     m.impl("_prelu_kernel_backward",
            static_cast<sig::_prelu_kernel_backward*>(&prelu_kernel_backward));
     // In-place forms.

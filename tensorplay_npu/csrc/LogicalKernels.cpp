@@ -365,14 +365,21 @@ Tensor logical_not_kernel(const Tensor& self) {
 
 // The boolean spelling negates logically; the integer spelling flips bits and
 // runs on the host, which is where non-floating element types are handled.
+// A flag operand is complemented as a truth value, an integer one bit by bit;
+// the operator picks the reading from the operand's own type.
+bool complementable(DType dtype) {
+    return dtype == DType::Bool || dtype == DType::Int8 || dtype == DType::UInt8 ||
+           dtype == DType::Int16 || dtype == DType::Int32 || dtype == DType::Int64;
+}
+
 Tensor bitwise_not_kernel(const Tensor& self) {
-    static const OpApi api("aclnnLogicalNot");
-    const bool native = device_operand(self) && self.dtype() == DType::Bool && api.valid();
+    static const OpApi api("aclnnBitwiseNot");
+    const bool native = device_operand(self) && complementable(self.dtype()) && api.valid();
     if (!native) {
         return cpu_fallback::Kernel<"bitwise_not", sig::bitwise_not>::call(self);
     }
     const int index = index_of(self.device());
-    Tensor out = empty_on(self.sizes().vec(), DType::Bool, index);
+    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
     if (out.numel() == 0) return out;
     AclArgs args;
     const AclTensorRef xr = args.tensor(self);
@@ -381,10 +388,19 @@ Tensor bitwise_not_kernel(const Tensor& self) {
     return out;
 }
 
-// The writing form: the complement is computed dense, then written back into
-// the operand's own storage so a strided target needs no special case.
+// The writing form: a dense operand is complemented in its own storage, a
+// strided one is complemented dense and written back.
 Tensor& bitwise_not__kernel(Tensor& self) {
+    static const OpApi api("aclnnBitwiseNot");
     if (self.numel() == 0) return self;
+    if (self.is_contiguous() && device_operand(self) && complementable(self.dtype()) &&
+        api.valid()) {
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        const AclTensorRef result = args.tensor(self);
+        api.run(index_of(self.device()), selfr, result);
+        return self;
+    }
     Tensor out = bitwise_not_kernel(self);
     strided_copy(self, out);
     return self;
@@ -424,17 +440,24 @@ Tensor& logical_not__kernel(Tensor& self) {
 }
 
 // A boolean operand written in place: the result fits the operand's own
-// shape, so the negated comparison lands straight back over it.
+// shape, so the exclusive comparison lands straight back over it.
 Tensor& logical_xor__kernel(Tensor& self, const Tensor& other) {
+    static const OpApi api("aclnnLogicalXor");
     const bool native = device_operand(self) && self.dtype() == DType::Bool &&
-                        boolean_operand(other) &&
+                        self.is_contiguous() && boolean_operand(other) &&
                         broadcast_shapes(self.sizes().vec(), other.sizes().vec()) ==
-                            self.sizes().vec();
+                            self.sizes().vec() &&
+                        api.valid();
     if (!native) {
         return cpu_fallback::Kernel<"logical_xor_", sig::logical_xor_>::call(self, other);
     }
     if (self.numel() == 0) return self;
-    strided_copy(self, logical_xor_kernel(self, other));
+    const Tensor b = as_boolean(other);
+    AclArgs args;
+    const AclTensorRef selfr = args.tensor(self);
+    const AclTensorRef br = args.tensor(b);
+    const AclTensorRef result = args.tensor(self);
+    api.run(index_of(self.device()), selfr, br, result);
     return self;
 }
 

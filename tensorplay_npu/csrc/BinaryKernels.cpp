@@ -1317,6 +1317,36 @@ std::optional<Tensor> pair_op(const Tensor& a, const Tensor& b, const OpApi& api
     return result;
 }
 
+// The same elementwise form written through an entry point that takes its
+// destination as the first operand.  Such a call carries no separate output:
+// the first argument is read and written in one pass.
+std::optional<Tensor> pair_self_ref(const Tensor& a, const Tensor& b, const OpApi& api) {
+    if (!a.device().is_privateuse1() || !b.device().is_privateuse1()) return std::nullopt;
+    if (a.dim() > kMaxAclDims || b.dim() > kMaxAclDims) return std::nullopt;
+    if (has_negative_stride(a) || has_negative_stride(b)) return std::nullopt;
+    if (!api.valid()) return std::nullopt;
+    const DType dtype = binary_result_dtype(a, b);
+    if (dtype != a.dtype() || !is_native_float(dtype)) return std::nullopt;
+    const std::vector<int64_t> shape = broadcast_shapes(a.sizes(), b.sizes());
+    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    if (a.sizes().vec() != shape) return std::nullopt;
+    const int index = index_of(a.device());
+    if (a.numel() == 0) return a;
+    const Tensor b_operand = compute_operand(b, dtype);
+    AclArgs args;
+    const AclTensorRef br = args.tensor(b_operand);
+    if (a.is_contiguous()) {
+        api.run(index, args.tensor(a), br);
+        return a;
+    }
+    // A strided destination is written through a dense buffer that lands
+    // afterwards.
+    const Tensor target = empty_on(shape, dtype, index);
+    api.run(index, args.tensor(target), br);
+    strided_copy(a, target);
+    return a;
+}
+
 Tensor floor_divide_kernel(const Tensor& self, const Tensor& other) {
     static const OpApi api("aclnnFloorDivide");
     if (auto r = pair_op(self, other, api, std::nullopt)) return *r;
@@ -1325,7 +1355,7 @@ Tensor floor_divide_kernel(const Tensor& self, const Tensor& other) {
 
 Tensor& floor_divide__kernel(Tensor& self, const Tensor& other) {
     static const OpApi api("aclnnInplaceFloorDivide");
-    if (auto r = pair_op(self, other, api, self)) return self;
+    if (auto r = pair_self_ref(self, other, api)) return self;
     return cpu_fallback::Kernel<"floor_divide_.Tensor",
                                 sig::floor_divide___Tensor>::call(self, other);
 }
@@ -1370,7 +1400,7 @@ Tensor atan2_kernel(const Tensor& self, const Tensor& other) {
 
 Tensor& atan2__kernel(Tensor& self, const Tensor& other) {
     static const OpApi api("aclnnInplaceAtan2");
-    if (auto r = pair_op(self, other, api, self)) return self;
+    if (auto r = pair_self_ref(self, other, api)) return self;
     return cpu_fallback::Kernel<"atan2_", sig::atan2_>::call(self, other);
 }
 
@@ -1378,7 +1408,7 @@ Tensor& atan2__kernel(Tensor& self, const Tensor& other) {
 // form that writes its answer back over the first operand.
 Tensor& arctan2__kernel(Tensor& self, const Tensor& other) {
     static const OpApi api("aclnnInplaceAtan2");
-    if (auto r = pair_op(self, other, api, self)) return self;
+    if (auto r = pair_self_ref(self, other, api)) return self;
     return cpu_fallback::Kernel<"arctan2_", sig::arctan2_>::call(self, other);
 }
 
@@ -1390,7 +1420,7 @@ Tensor hypot_kernel(const Tensor& self, const Tensor& other) {
 
 Tensor& hypot__kernel(Tensor& self, const Tensor& other) {
     static const OpApi api("aclnnInplaceHypot");
-    if (auto r = pair_op(self, other, api, self)) return self;
+    if (auto r = pair_self_ref(self, other, api)) return self;
     return cpu_fallback::Kernel<"hypot_", sig::hypot_>::call(self, other);
 }
 
@@ -1493,6 +1523,48 @@ std::optional<Tensor> triple_op(const Tensor& self, const Tensor& tensor1, const
     return result;
 }
 
+// The three-operand form of pair_self_ref: the destination is the first
+// operand, so the call carries no separate output.
+std::optional<Tensor> triple_self_ref(const Tensor& a, const Tensor& tensor1,
+                                      const Tensor& tensor2, const Scalar& value,
+                                      const OpApi& api) {
+    if (!a.device().is_privateuse1() || !tensor1.device().is_privateuse1() ||
+        !tensor2.device().is_privateuse1()) {
+        return std::nullopt;
+    }
+    if (a.dim() > kMaxAclDims || tensor1.dim() > kMaxAclDims ||
+        tensor2.dim() > kMaxAclDims) {
+        return std::nullopt;
+    }
+    if (has_negative_stride(a) || has_negative_stride(tensor1) ||
+        has_negative_stride(tensor2)) {
+        return std::nullopt;
+    }
+    if (!api.valid()) return std::nullopt;
+    const DType dtype = combine_dtype(binary_result_dtype(a, tensor1), tensor2);
+    if (dtype != a.dtype() || !is_native_float(dtype)) return std::nullopt;
+    const std::vector<int64_t> shape =
+        broadcast_shapes(a.sizes(), tensor1.sizes(), tensor2.sizes());
+    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    if (a.sizes().vec() != shape) return std::nullopt;
+    const int index = index_of(a.device());
+    if (a.numel() == 0) return a;
+    const Tensor t1_operand = compute_operand(tensor1, dtype);
+    const Tensor t2_operand = compute_operand(tensor2, dtype);
+    AclArgs args;
+    const AclTensorRef t1r = args.tensor(t1_operand);
+    const AclTensorRef t2r = args.tensor(t2_operand);
+    const AclScalarRef vr = args.scalar(value, dtype);
+    if (a.is_contiguous()) {
+        api.run(index, args.tensor(a), t1r, t2r, vr);
+        return a;
+    }
+    const Tensor target = empty_on(shape, dtype, index);
+    api.run(index, args.tensor(target), t1r, t2r, vr);
+    strided_copy(a, target);
+    return a;
+}
+
 Tensor addcmul_kernel(const Tensor& self, const Tensor& tensor1, const Tensor& tensor2,
                       const Scalar& value) {
     static const OpApi api("aclnnAddcmul");
@@ -1503,7 +1575,7 @@ Tensor addcmul_kernel(const Tensor& self, const Tensor& tensor1, const Tensor& t
 Tensor& addcmul__kernel(Tensor& self, const Tensor& tensor1, const Tensor& tensor2,
                         const Scalar& value) {
     static const OpApi api("aclnnInplaceAddcmul");
-    if (triple_op(self, tensor1, tensor2, value, api, self)) return self;
+    if (triple_self_ref(self, tensor1, tensor2, value, api)) return self;
     return cpu_fallback::Kernel<"addcmul_", sig::addcmul_>::call(self, tensor1, tensor2, value);
 }
 
@@ -1517,7 +1589,7 @@ Tensor addcdiv_kernel(const Tensor& self, const Tensor& tensor1, const Tensor& t
 Tensor& addcdiv__kernel(Tensor& self, const Tensor& tensor1, const Tensor& tensor2,
                         const Scalar& value) {
     static const OpApi api("aclnnInplaceAddcdiv");
-    if (triple_op(self, tensor1, tensor2, value, api, self)) return self;
+    if (triple_self_ref(self, tensor1, tensor2, value, api)) return self;
     return cpu_fallback::Kernel<"addcdiv_", sig::addcdiv_>::call(self, tensor1, tensor2, value);
 }
 
@@ -2048,7 +2120,7 @@ Tensor xlogy_scalar_other_kernel(const Tensor& self, const Scalar& other) {
 
 Tensor& xlogy__tensor_kernel(Tensor& self, const Tensor& other) {
     static const OpApi api("aclnnInplaceXLogYTensor");
-    if (auto result = pair_op(self, other, api, self)) return self;
+    if (auto result = pair_self_ref(self, other, api)) return self;
     return cpu_fallback::Kernel<"xlogy_.Tensor", sig::xlogy___Tensor>::call(self, other);
 }
 
@@ -2141,14 +2213,17 @@ Tensor div_scalar_mode_kernel(const Tensor& self, const Scalar& other,
 
 // -- shifts of a scalar by a tensor -------------------------------------------
 
-// Shifting a scalar by a tensor is the same pairwise shift with the operands
-// the other way round, which is where the tensor dtype comes from either way.
+// Shifting a scalar by a tensor asks for one value per shift amount, which no
+// pairwise entry point offers: the scalar would have to be materialised as a
+// full tensor first.  The host answers these two directly.
 Tensor bitwise_left_shift_scalar_tensor_kernel(const Scalar& self, const Tensor& other) {
-    return bitwise_left_shift_scalar_kernel(other, self);
+    return cpu_fallback::Kernel<"bitwise_left_shift.Scalar_Tensor",
+                                sig::bitwise_left_shift__Scalar_Tensor>::call(self, other);
 }
 
 Tensor bitwise_right_shift_scalar_tensor_kernel(const Scalar& self, const Tensor& other) {
-    return bitwise_right_shift_scalar_kernel(other, self);
+    return cpu_fallback::Kernel<"bitwise_right_shift.Scalar_Tensor",
+                                sig::bitwise_right_shift__Scalar_Tensor>::call(self, other);
 }
 
 } // namespace
