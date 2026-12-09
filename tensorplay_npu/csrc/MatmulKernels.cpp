@@ -1772,6 +1772,38 @@ Tensor linalg_tensorsolve_kernel(const Tensor& self, const Tensor& other,
     return ops::reshape(solved, result_shape);
 }
 
+// -- chain products ----------------------------------------------------------
+
+// A left-to-right fold through the cube: each step is one dense product of the
+// running result with the next factor.  Anything that is not a stack of dense
+// 2-D native-floating-point device tensors goes to the host.
+Tensor chain_matmul_kernel(const std::vector<Tensor>& matrices) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"chain_matmul", sig::chain_matmul>::call(matrices);
+    };
+    if (matrices.size() < 2) return host();
+    for (const Tensor& t : matrices) {
+        if (!t.defined() || !t.device().is_privateuse1() || t.dim() != 2 ||
+            t.dtype() != matrices[0].dtype() || !is_native_float(t.dtype()) ||
+            has_negative_stride(t)) {
+            return host();
+        }
+    }
+    Tensor out = matrices[0];
+    for (size_t i = 1; i < matrices.size(); ++i) {
+        out = mm_kernel(out, matrices[i]);
+        if (!out.device().is_privateuse1()) return host();
+    }
+    return out;
+}
+
+// The out form writes the folded result through the caller-provided tensor.
+Tensor& chain_matmul_out_kernel(const std::vector<Tensor>& matrices, Tensor& out) {
+    const Tensor value = chain_matmul_kernel(matrices);
+    out.copy_(value);
+    return out;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
@@ -1848,6 +1880,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("addmv", static_cast<sig::addmv*>(&addmv_kernel));
     m.impl("addmv_", static_cast<sig::addmv_*>(&addmv__kernel));
     m.impl("baddbmm", static_cast<sig::baddbmm*>(&baddbmm_kernel));
+    m.impl("chain_matmul", static_cast<sig::chain_matmul*>(&chain_matmul_kernel));
+    m.impl("chain_matmul.out",
+           static_cast<sig::chain_matmul__out*>(&chain_matmul_out_kernel));
     m.impl("baddbmm_", static_cast<sig::baddbmm_*>(&baddbmm__kernel));
     m.impl("addbmm", static_cast<sig::addbmm*>(&addbmm_kernel));
     m.impl("addbmm_", static_cast<sig::addbmm_*>(&addbmm__kernel));
