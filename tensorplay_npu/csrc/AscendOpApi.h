@@ -342,6 +342,9 @@ inline void append_arg(std::string& buf, bool v) {
 inline void append_arg(std::string& buf, double v) {
     buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
 }
+inline void append_arg(std::string& buf, aclDataType v) {
+    append_arg(buf, static_cast<uint64_t>(v));
+}
 inline void append_arg(std::string& buf, int8_t v) {
     buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
 }

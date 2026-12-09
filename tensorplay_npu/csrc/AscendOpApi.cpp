@@ -508,7 +508,7 @@ OpApi::OpApi(const char* name) : name_(name) {
     const detail::ExecCacheApi& cache = detail::exec_cache_api();
     const char* cache_env = std::getenv("TP_NPU_EXEC_CACHE");
     const bool cache_disabled = cache_env != nullptr && cache_env[0] == '0' && cache_env[1] == '\0';
-    cacheable_ = !cache_disabled && cache.get != nullptr &&
+    cacheable_ = !cache_disabled && cache.find != nullptr &&
                  cache.init != nullptr && cache.set_key != nullptr &&
                  (cache.usable == nullptr || cache.usable(name));
 }
