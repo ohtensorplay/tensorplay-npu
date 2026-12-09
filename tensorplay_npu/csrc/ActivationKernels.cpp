@@ -372,7 +372,7 @@ Tensor prelu_broadcast_kernel(const Tensor& self, const Tensor& weight) {
     // a matrix whose last axis is the channel axis and a slope already laid out
     // along that axis.
     const bool channel_form =
-        (self.dim() == 2 && weight.dim() == 1 && weight.numel() == self.sizes()[1]) ||
+        (self.dim() >= 2 && weight.dim() == 1 && weight.numel() == self.sizes()[1]) ||
         (self.dim() == 4 && weight.dim() == 4 && weight.sizes()[0] == 1 &&
          weight.sizes()[2] == 1 && weight.sizes()[3] == 1 &&
          weight.sizes()[1] == self.sizes()[1]);
@@ -411,6 +411,9 @@ std::tuple<Tensor, Tensor> prelu_kernel_backward(const Tensor& grad_output, cons
         self.dtype() != weight.dtype() || self.dtype() != grad_output.dtype()) {
         return host();
     }
+    // Both answers carry the broadcast shape of the three operands: the slope's
+    // gradient is not reduced here, because the caller folds it onto the slope
+    // shape after summing the axes that broadcast it.
     const Tensor positive = self.gt(Scalar(0.0));
     const Tensor grad_self = Tensor::where(positive, grad_output, weight.mul(grad_output));
     const Tensor grad_weight = Tensor::where(positive, Scalar(0.0), self.mul(grad_output));
