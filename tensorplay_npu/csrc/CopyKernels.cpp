@@ -149,20 +149,30 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src, bool non_blocking) {
 Tensor& fill_kernel(Tensor& self, const Scalar& value) {
     if (self.numel() == 0) return self;
     const int index = index_of(self.device());
-    if (self.is_contiguous() && value.isIntegral(true) && value.to<int64_t>() == 0) {
-        memset_on_device(self.data_ptr(), 0,
-                         static_cast<size_t>(self.numel()) * elementSize(self.dtype()), index);
+    // The library's zeroing launch is the cheap route here: the runtime's
+    // memset costs several times as much per call on this device, which makes
+    // a cleared tensor the slowest small operator in the set.
+    static const OpApi zero_api("aclnnInplaceZero");
+    if (self.is_contiguous() && value.isIntegral(true) && value.to<int64_t>() == 0 &&
+        zero_api.valid() && self.device().is_privateuse1()) {
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        zero_api.run(index, selfr);
         return self;
     }
     // A dense device tensor takes the value in one launch; only a strided
     // view (which the in-place operator does not accept) needs the host
     // staging below.
     static const OpApi fill_api("aclnnInplaceFillScalar");
-    if (self.is_contiguous() && is_native_float(self.dtype()) && fill_api.valid()) {
-        AclArgs args;
-        const AclTensorRef selfr = args.tensor(self);
-        fill_api.run(index, selfr, args.scalar(value, self.dtype()));
-        return self;
+    if (self.is_contiguous() && fill_api.valid() && self.device().is_privateuse1()) {
+        try {
+            AclArgs args;
+            const AclTensorRef selfr = args.tensor(self);
+            fill_api.run(index, selfr, args.scalar(value, self.dtype()));
+            return self;
+        } catch (...) {
+            // A type the operator refuses keeps the host staging below.
+        }
     }
     Tensor host = host_tensor(self.sizes().vec(), self.dtype());
     {
