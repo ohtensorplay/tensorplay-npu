@@ -7,14 +7,19 @@
 #include <acl/acl.h>
 #include <aclnn/acl_meta.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "AscendRuntime.h"
@@ -71,6 +76,9 @@ struct AclTensorRef {
     int64_t storage_elems = 0;
     int32_t ndim = 0;
     aclFormat format = ACL_FORMAT_ND;
+    // Keeps the AclArgs descriptor storage alive when the launch is queued
+    // onto the worker thread.
+    std::shared_ptr<void> keep;
     operator aclTensor*() const { return ptr; }
 };
 
@@ -78,6 +86,7 @@ struct AclScalarRef {
     aclScalar* ptr = nullptr;
     uint64_t bits = 0;
     DType dtype = DType::Float32;
+    std::shared_ptr<void> keep;
     operator aclScalar*() const { return ptr; }
 };
 
@@ -85,6 +94,7 @@ struct AclIntArrayRef {
     aclIntArray* ptr = nullptr;
     const int64_t* values = nullptr;
     int64_t size = 0;
+    std::shared_ptr<void> keep;
     operator aclIntArray*() const { return ptr; }
 };
 
@@ -92,6 +102,7 @@ struct AclBoolArrayRef {
     aclBoolArray* ptr = nullptr;
     const bool* values = nullptr;
     int64_t size = 0;
+    std::shared_ptr<void> keep;
     operator aclBoolArray*() const { return ptr; }
 };
 
@@ -103,6 +114,7 @@ struct AclTensorListRef {
     aclTensorList* ptr = nullptr;
     const AclTensorRef* tensors = nullptr;
     int64_t size = 0;
+    std::shared_ptr<void> keep;
     operator aclTensorList*() const { return ptr; }
 };
 
@@ -112,6 +124,7 @@ struct AclScalarListRef {
     aclScalarList* ptr = nullptr;
     const AclScalarRef* scalars = nullptr;
     int64_t size = 0;
+    std::shared_ptr<void> keep;
     operator aclScalarList*() const { return ptr; }
 };
 
@@ -169,21 +182,11 @@ private:
     // Builds the descriptor without transferring ownership to this object.
     AclTensorRef make_tensor(const Tensor& t, aclFormat format);
 
-    std::vector<aclTensor*> tensors_;
-    std::vector<aclScalar*> scalars_;
-    std::vector<aclIntArray*> arrays_;
-    std::vector<aclBoolArray*> bool_arrays_;
-    std::vector<aclTensorList*> tensor_lists_;
-    std::vector<aclScalarList*> scalar_lists_;
-    std::vector<std::unique_ptr<bool[]>> bool_storage_;
-    // Each list's element views live in their own heap vector so a later
-    // descriptor does not move them.
-    std::vector<std::unique_ptr<std::vector<AclTensorRef>>> list_storage_;
-    std::vector<std::unique_ptr<std::vector<AclScalarRef>>> scalar_list_storage_;
-    // Owned copies of the int-array values.  The AclIntArrayRef keeps a
-    // pointer for the executor-cache hash, so the buffer must outlive the
-    // call even when the caller passed a temporary (``args.ints({0, 0})``).
-    std::vector<std::unique_ptr<int64_t[]>> int_storage_;
+    // Descriptor storage lives in a shared impl so a launch can move the
+    // arguments onto the worker thread: the descriptors stay alive until the
+    // last reference (the queued task) drops them.
+    struct AclArgsImpl;
+    std::shared_ptr<AclArgsImpl> impl_;
 };
 
 namespace detail {
@@ -401,6 +404,88 @@ inline void note_tensor_addrs(const ExecCacheApi& cache, A... args) {
 // Grow-only device scratch reused by every launch of this thread.
 void* workspace_for(int index, uint64_t nbytes);
 
+// Per-device worker that runs launches off the calling thread, so
+// back-to-back calls pipeline instead of serializing the CPU-side setup
+// behind the device.  Slots are allocated once and never freed: the worker
+// lives as long as the process.
+class TaskQueue {
+public:
+    static TaskQueue& get() {
+        static TaskQueue queue;
+        return queue;
+    }
+
+    void enqueue(int index, std::function<void()> task) {
+        Slot& slot = slot_at(index);
+        std::unique_lock<std::mutex> lock(slot.mu);
+        slot.tasks.push_back(std::move(task));
+        if (!slot.worker.joinable()) {
+            slot.worker = std::thread([this, index] { work(index); });
+        }
+        slot.cv.notify_one();
+    }
+
+    // Blocks until every task submitted so far for ``index`` has run.  Call
+    // this before any host-side wait (stream/device synchronize) so queued
+    // launches cannot slip past it.
+    void drain(int index) {
+        Slot& slot = slot_at(index);
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        {
+            std::unique_lock<std::mutex> lock(slot.mu);
+            slot.tasks.push_back([&] {
+                std::lock_guard<std::mutex> guard(mu);
+                done = true;
+                cv.notify_one();
+            });
+            slot.cv.notify_one();
+        }
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&] { return done; });
+    }
+
+private:
+    struct Slot {
+        std::deque<std::function<void()>> tasks;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::thread worker;
+    };
+
+    Slot& slot_at(int index) {
+        static std::vector<std::unique_ptr<Slot>> slots(64);
+        auto& slot = slots[static_cast<size_t>(index)];
+        if (slot == nullptr) slot = std::make_unique<Slot>();
+        return *slot;
+    }
+
+    void work(int index) {
+        Slot& slot = slot_at(index);
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(slot.mu);
+                slot.cv.wait(lock, [&] { return !slot.tasks.empty(); });
+                task = std::move(slot.tasks.front());
+                slot.tasks.pop_front();
+            }
+            task();
+        }
+    }
+};
+
+// The pipeline is on by default, matching the launcher behaviour of the
+// reference frontend; ``TP_NPU_PIPELINE=0`` restores synchronous launches.
+inline bool pipeline_enabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("TP_NPU_PIPELINE");
+        return env == nullptr || env[0] != '0';
+    }();
+    return enabled;
+}
+
 inline const char* acl_error() {
     const char* message = aclGetRecentErrMsg();
     return message != nullptr ? message : "(no runtime message)";
@@ -432,13 +517,26 @@ public:
 
     template <typename... A>
     void run(int index, A... args) const {
+        if (detail::pipeline_enabled()) {
+            // The worker thread runs phase 1 (CPU-heavy descriptor parsing)
+            // and phase 2 back to back; the calling thread returns right away
+            // so consecutive calls pipeline behind the device.
+            detail::TaskQueue::get().enqueue(
+                index, [this, index, args...]() { launch_body(index, args...); });
+        } else {
+            launch_body(index, args...);
+        }
+    }
+
+    template <typename... A>
+    void launch_body(int index, A... args) const {
         const bool trace = detail::trace_enabled();
         timespec t_start{}, t_hash{}, t_cache{}, t_phase1{}, t_phase2{};
         if (trace) detail::trace_now(&t_start);
         DeviceGuard guard(index);
         aclrtStream stream = npu::stream(index);
         uint64_t key = 0;
-        if (cacheable_ || trace) {
+        if (trace) {
             key = 0xcbf29ce484222325ull;
             for (const char* p = name_; *p != '\0'; ++p) {
                 detail::hash_mix(key, static_cast<unsigned char>(*p));
@@ -451,7 +549,8 @@ public:
 
         const detail::ExecCacheApi& cache = detail::exec_cache_api();
         const bool cacheable =
-            cacheable_ && !cache_off_ && cache.find != nullptr && cache.init != nullptr &&
+            cacheable_ && cache_misses_.load(std::memory_order_relaxed) < kCacheMissBudget &&
+            cache.find != nullptr && cache.init != nullptr &&
             cache.set_key != nullptr && cache.add_tensor_addr != nullptr;
         uint64_t workspace_size = 0;
         aclOpExecutor* executor = nullptr;
@@ -476,7 +575,7 @@ public:
         }
         if (trace) detail::trace_now(&t_cache);
         const bool cache_hit = executor != nullptr;
-        if (cacheable && !cache_hit && ++cache_misses_ >= kCacheMissBudget) cache_off_ = true;
+        if (cacheable && !cache_hit) cache_misses_.fetch_add(1, std::memory_order_relaxed);
         struct Release {
             const detail::ExecCacheApi* cache;
             bool live;
@@ -504,7 +603,7 @@ public:
                                  static_cast<unsigned long long>(probe_ws));
                 }
             }
-        } release{&cache, cache_live, trace, &cache_buf};
+        } release{&cache, cache_live, trace, trace ? &cache_buf : nullptr};
 
         if (executor == nullptr) {
             using Phase1 = aclnnStatus (*)(typename detail::acl_arg<A>::type..., uint64_t*,
@@ -615,8 +714,7 @@ private:
     void* get_workspace_ = nullptr;
     void* execute_ = nullptr;
     bool cacheable_ = false;
-    mutable int cache_misses_ = 0;
-    mutable bool cache_off_ = false;
+    mutable std::atomic<int> cache_misses_{0};
 };
 
 // The extents an operator wrote into an output descriptor.  Dynamic-output

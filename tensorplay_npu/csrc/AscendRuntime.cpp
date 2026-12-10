@@ -1,5 +1,7 @@
 #include "AscendRuntime.h"
 
+#include "AscendOpApi.h"
+
 #include <array>
 #include <atomic>
 #include <mutex>
@@ -140,6 +142,8 @@ bool stream_query(int index, aclrtStream value) {
 
 void stream_synchronize(int index, aclrtStream value) {
     if (value == nullptr) return;
+    // Queued launches must reach the stream before the host waits on it.
+    detail::TaskQueue::get().drain(index);
     check_index(index);
     DeviceGuard guard(index);
     TP_ACL_CHECK(aclrtSynchronizeStream(value));
@@ -155,6 +159,9 @@ void stream_wait_event(int index, aclrtStream value, uint64_t event) {
 aclrtStream stream(int index) { return current_stream(index); }
 
 void synchronize(int index) {
+    // Queued launches must have run before the device-level sync, otherwise
+    // a host read would race the worker thread still setting the stream up.
+    detail::TaskQueue::get().drain(index);
     DeviceGuard guard(index);
     TP_ACL_CHECK(aclrtSynchronizeDevice());
 }

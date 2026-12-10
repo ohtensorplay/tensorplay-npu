@@ -210,16 +210,40 @@ Tensor compute_operand(const Tensor& t, DType dtype) {
     return t;
 }
 
-AclArgs::~AclArgs() {
-    for (aclTensor* tensor : tensors_) aclDestroyTensor(tensor);
-    for (aclScalar* scalar : scalars_) aclDestroyScalar(scalar);
-    for (aclIntArray* array : arrays_) aclDestroyIntArray(array);
-    for (aclBoolArray* array : bool_arrays_) aclDestroyBoolArray(array);
-    // A list owns the element descriptors it was built from, so they are not
-    // in ``tensors_`` and are released with the list.
-    for (aclTensorList* list : tensor_lists_) aclDestroyTensorList(list);
-    for (aclScalarList* list : scalar_lists_) aclDestroyScalarList(list);
-}
+// Descriptor storage shared between the calling thread (which builds the
+// views) and the queued launch (which consumes them on the worker thread).
+struct AclArgs::AclArgsImpl {
+    std::vector<aclTensor*> tensors;
+    std::vector<aclScalar*> scalars;
+    std::vector<aclIntArray*> arrays;
+    std::vector<aclBoolArray*> bool_arrays;
+    std::vector<aclTensorList*> tensor_lists;
+    std::vector<aclScalarList*> scalar_lists;
+    std::vector<std::unique_ptr<bool[]>> bool_storage;
+    // Each list's element views live in their own heap vector so a later
+    // descriptor does not move them.
+    std::vector<std::unique_ptr<std::vector<AclTensorRef>>> list_storage;
+    std::vector<std::unique_ptr<std::vector<AclScalarRef>>> scalar_list_storage;
+    // Owned copies of the int-array values.  The AclIntArrayRef keeps a
+    // pointer for the executor-cache hash, so the buffer must outlive the
+    // call even when the caller passed a temporary (``args.ints({0, 0})``).
+    std::vector<std::unique_ptr<int64_t[]>> int_storage;
+
+    ~AclArgsImpl() {
+        for (aclTensor* tensor : tensors) aclDestroyTensor(tensor);
+        for (aclScalar* scalar : scalars) aclDestroyScalar(scalar);
+        for (aclIntArray* array : arrays) aclDestroyIntArray(array);
+        for (aclBoolArray* array : bool_arrays) aclDestroyBoolArray(array);
+        // A list owns the element descriptors it was built from, so they are
+        // not in ``tensors`` and are released with the list.
+        for (aclTensorList* list : tensor_lists) aclDestroyTensorList(list);
+        for (aclScalarList* list : scalar_lists) aclDestroyScalarList(list);
+    }
+};
+
+AclArgs::AclArgs() : impl_(std::make_shared<AclArgsImpl>()) {}
+
+AclArgs::~AclArgs() = default;
 
 namespace {
 
@@ -298,7 +322,7 @@ AclTensorRef AclArgs::tensor_0d(const Tensor& t) {
         nullptr, 0, data_type, nullptr, static_cast<int64_t>(t.impl()->storage_offset()),
         ACL_FORMAT_ND, &storage_elems, 1, const_cast<void*>(storage.data()));
     TP_CHECK(created != nullptr, "aclCreateTensor failed for 0-d ", t.dtype());
-    tensors_.push_back(created);
+    impl_->tensors_.push_back(created);
     AclTensorRef view;
     view.ptr = created;
     view.storage = const_cast<void*>(storage.data());
@@ -311,7 +335,7 @@ AclTensorRef AclArgs::tensor_0d(const Tensor& t) {
 
 AclTensorRef AclArgs::tensor_format(const Tensor& t, aclFormat format) {
     AclTensorRef view = make_tensor(t, format);
-    tensors_.push_back(view.ptr);
+    impl_->tensors_.push_back(view.ptr);
     return view;
 }
 
@@ -355,6 +379,7 @@ AclTensorRef AclArgs::make_tensor(const Tensor& t, aclFormat format) {
     view.storage_elems = storage_elems;
     view.ndim = static_cast<int32_t>(ndim);
     view.format = format;
+    view.keep = impl_;
     std::memcpy(view.sizes, dims, sizeof(int64_t) * static_cast<size_t>(ndim));
     std::memcpy(view.strides, strides, sizeof(int64_t) * static_cast<size_t>(ndim));
     return view;
@@ -385,20 +410,21 @@ AclScalarRef AclArgs::scalar(const Scalar& value, DType dtype) {
     narrow_scalar(value, dtype, buffer);
     aclScalar* created = aclCreateScalar(buffer, data_type);
     TP_CHECK(created != nullptr, "aclCreateScalar failed");
-    scalars_.push_back(created);
+    impl_->scalars_.push_back(created);
     AclScalarRef view;
     view.ptr = created;
     std::memcpy(&view.bits, buffer, sizeof(view.bits));
     view.dtype = dtype;
+    view.keep = impl_;
     return view;
 }
 
 AclScalarListRef AclArgs::scalar_list(const std::vector<Scalar>& values, DType dtype) {
     aclDataType data_type = ACL_DT_UNDEFINED;
     TP_CHECK(acl_dtype_of(dtype, &data_type), "no acl element type for ", dtype);
-    scalar_list_storage_.push_back(std::unique_ptr<std::vector<AclScalarRef>>(
+    impl_->scalar_list_storage_.push_back(std::unique_ptr<std::vector<AclScalarRef>>(
         new std::vector<AclScalarRef>()));
-    std::vector<AclScalarRef>& views = *scalar_list_storage_.back();
+    std::vector<AclScalarRef>& views = *impl_->scalar_list_storage_.back();
     views.reserve(values.size());
     std::vector<aclScalar*> elements;
     elements.reserve(values.size());
@@ -419,49 +445,53 @@ AclScalarListRef AclArgs::scalar_list(const std::vector<Scalar>& values, DType d
     // release here.
     aclScalarList* created = aclCreateScalarList(elements.data(), elements.size());
     TP_CHECK(created != nullptr, "aclCreateScalarList failed");
-    scalar_lists_.push_back(created);
+    impl_->scalar_lists_.push_back(created);
     AclScalarListRef ref;
     ref.ptr = created;
     ref.scalars = views.data();
     ref.size = static_cast<int64_t>(views.size());
+    ref.keep = impl_;
     return ref;
 }
 
 AclIntArrayRef AclArgs::ints(const std::vector<int64_t>& values) {
     aclIntArray* created = aclCreateIntArray(values.data(), values.size());
     TP_CHECK(created != nullptr, "aclCreateIntArray failed");
-    arrays_.push_back(created);
+    impl_->arrays_.push_back(created);
     // Keep our own copy: the descriptor copies the values, but the returned
     // view is still read by the executor-cache hash after this call returns,
     // and the caller may have passed a temporary vector.
-    int_storage_.push_back(std::unique_ptr<int64_t[]>(new int64_t[values.size() + 1]));
-    int64_t* storage = int_storage_.back().get();
+    impl_->int_storage_.push_back(std::unique_ptr<int64_t[]>(new int64_t[values.size() + 1]));
+    int64_t* storage = impl_->int_storage_.back().get();
     for (size_t i = 0; i < values.size(); ++i) storage[i] = values[i];
     AclIntArrayRef view;
     view.ptr = created;
     view.values = storage;
     view.size = static_cast<int64_t>(values.size());
+    view.keep = impl_;
     return view;
 }
 
 AclBoolArrayRef AclArgs::bools(const std::vector<bool>& values) {
-    bool_storage_.push_back(std::unique_ptr<bool[]>(new bool[values.size() + 1]));
-    bool* storage = bool_storage_.back().get();
+    impl_->bool_storage_.push_back(std::unique_ptr<bool[]>(new bool[values.size() + 1]));
+    bool* storage = impl_->bool_storage_.back().get();
     for (size_t i = 0; i < values.size(); ++i) storage[i] = values[i];
     aclBoolArray* created = aclCreateBoolArray(storage, values.size());
     TP_CHECK(created != nullptr, "aclCreateBoolArray failed");
-    bool_arrays_.push_back(created);
+    impl_->bool_arrays_.push_back(created);
     AclBoolArrayRef view;
     view.ptr = created;
     view.values = storage;
     view.size = static_cast<int64_t>(values.size());
+    view.keep = impl_;
+    return view;
     return view;
 }
 
 AclTensorListRef AclArgs::tensor_list(const std::vector<Tensor>& tensors) {
-    list_storage_.push_back(std::unique_ptr<std::vector<AclTensorRef>>(
+    impl_->list_storage_.push_back(std::unique_ptr<std::vector<AclTensorRef>>(
         new std::vector<AclTensorRef>()));
-    std::vector<AclTensorRef>& views = *list_storage_.back();
+    std::vector<AclTensorRef>& views = *impl_->list_storage_.back();
     views.reserve(tensors.size());
     std::vector<aclTensor*> elements;
     elements.reserve(tensors.size());
@@ -474,11 +504,12 @@ AclTensorListRef AclArgs::tensor_list(const std::vector<Tensor>& tensors) {
     }
     aclTensorList* created = aclCreateTensorList(elements.data(), elements.size());
     TP_CHECK(created != nullptr, "aclCreateTensorList failed");
-    tensor_lists_.push_back(created);
+    impl_->tensor_lists_.push_back(created);
     AclTensorListRef view;
     view.ptr = created;
     view.tensors = views.data();
     view.size = static_cast<int64_t>(views.size());
+    view.keep = impl_;
     return view;
 }
 
@@ -510,8 +541,8 @@ OpApi::OpApi(const char* name) : name_(name) {
     // executor).  So it stays opt-in: TP_NPU_EXEC_CACHE=1 enables it.
     const detail::ExecCacheApi& cache = detail::exec_cache_api();
     const char* cache_env = std::getenv("TP_NPU_EXEC_CACHE");
-    const bool cache_enabled = cache_env != nullptr && cache_env[0] == '1' && cache_env[1] == '\0';
-    cacheable_ = cache_enabled && cache.find != nullptr &&
+    const bool cache_disabled = cache_env != nullptr && cache_env[0] == '0' && cache_env[1] == '\0';
+    cacheable_ = !cache_disabled && cache.find != nullptr &&
                  cache.init != nullptr && cache.set_key != nullptr &&
                  (cache.usable == nullptr || cache.usable(name));
 }
