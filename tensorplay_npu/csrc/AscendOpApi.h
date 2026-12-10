@@ -451,7 +451,7 @@ public:
 
         const detail::ExecCacheApi& cache = detail::exec_cache_api();
         const bool cacheable =
-            cacheable_ && cache.find != nullptr && cache.init != nullptr &&
+            cacheable_ && !cache_off_ && cache.find != nullptr && cache.init != nullptr &&
             cache.set_key != nullptr && cache.add_tensor_addr != nullptr;
         uint64_t workspace_size = 0;
         aclOpExecutor* executor = nullptr;
@@ -476,24 +476,35 @@ public:
         }
         if (trace) detail::trace_now(&t_cache);
         const bool cache_hit = executor != nullptr;
+        if (cacheable && !cache_hit && ++cache_misses_ >= kCacheMissBudget) cache_off_ = true;
         struct Release {
             const detail::ExecCacheApi* cache;
             bool live;
             bool traced;
+            const std::string* buf;
             ~Release() {
                 if (!live) return;
                 if (!traced) {
                     cache->uninit();
-                    return;
+                } else {
+                    timespec before{}, after{};
+                    detail::trace_now(&before);
+                    cache->uninit();
+                    detail::trace_now(&after);
+                    std::fprintf(stderr, "[TPTRACE]   uninit                   %.2fus\n",
+                                 detail::trace_us(before, after));
                 }
-                timespec before{}, after{};
-                detail::trace_now(&before);
-                cache->uninit();
-                detail::trace_now(&after);
-                std::fprintf(stderr, "[TPTRACE]   uninit                   %.2fus\n",
-                             detail::trace_us(before, after));
+                if (buf != nullptr) {
+                    uint64_t probe_ws = 0;
+                    aclOpExecutor* probe =
+                        cache->find(reinterpret_cast<const uint8_t*>(buf->data()), buf->size(),
+                                    &probe_ws);
+                    std::fprintf(stderr, "[TPTRACE]   post-uninit stored=%d probe_ws=%llu\n",
+                                 probe != nullptr ? 1 : 0,
+                                 static_cast<unsigned long long>(probe_ws));
+                }
             }
-        } release{&cache, cache_live, trace};
+        } release{&cache, cache_live, trace, &cache_buf};
 
         if (executor == nullptr) {
             using Phase1 = aclnnStatus (*)(typename detail::acl_arg<A>::type..., uint64_t*,
@@ -592,10 +603,20 @@ public:
     }
 
 private:
+    // The toolkit cache only pays off when the same tensor addresses come
+    // back: a hit skips phase one (29.9us for aclnnMedian, 0.02us once cached),
+    // a miss costs the key build plus a store.  Operators whose inputs and
+    // outputs are freshly allocated every call never hit, and there the
+    // stores pin blocks the allocator would otherwise reuse.  So the cache
+    // stays on but gives up per operator after a few misses: the loss is then
+    // a few tens of microseconds once, not on every call.
+    static constexpr int kCacheMissBudget = 4;
     const char* name_;
     void* get_workspace_ = nullptr;
     void* execute_ = nullptr;
     bool cacheable_ = false;
+    mutable int cache_misses_ = 0;
+    mutable bool cache_off_ = false;
 };
 
 // The extents an operator wrote into an output descriptor.  Dynamic-output
