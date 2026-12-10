@@ -204,20 +204,18 @@ const OpApi& flash_attention_api() {
     return api;
 }
 
-// The single-precision spelling of the same fused forward; it carries the
-// row-wise softmax statistics as companions rather than keeping them inside.
+// The training-domain spelling of the same forward; it carries the row-wise
+// softmax statistics as companions rather than keeping them inside.
 const OpApi& flash_score_api() {
     static const OpApi api("aclnnFlashAttentionScore");
     return api;
 }
 
-// The compressed description of the causal pattern: one flag per position of
-// the upper triangle.  It is the same for every call, so it is built once per
-// device and kept for the process lifetime.
-Tensor& causal_flag_mask(int index) {
+// The compressed description of the causal order: the flag of the upper
+// triangle, which is where a set flag excludes the position.  It is the same
+// for every call, so it is built once per device for the process lifetime.
+const Tensor& causal_flag_mask(int index) {
     static std::mutex lock;
-    // Deliberately never freed: a device buffer released at process exit
-    // would run after the runtime has been torn down.
     static std::vector<Tensor>* masks = new std::vector<Tensor>();
     std::lock_guard<std::mutex> guard(lock);
     if (static_cast<int>(masks->size()) <= index) masks->resize(index + 1);
@@ -225,7 +223,6 @@ Tensor& causal_flag_mask(int index) {
     if (!mask.defined()) {
         Tensor ones = empty_on({2048, 2048}, DType::Float32, index);
         ones.fill_(Scalar(1.0));
-        // Ones below the diagonal come off, leaving the upper triangle.
         mask = cast_on_device(ones.sub(ones.tril(0)), DType::Bool);
     }
     return mask;
@@ -285,6 +282,10 @@ std::optional<Tensor> sdpa_flash(const Tensor& query, const Tensor& key, const T
     // reference; that pair stays with the path that raises it.
     const bool has_mask = attn_mask.has_value() && attn_mask->defined();
     if (is_causal && has_mask) return std::nullopt;
+    // The fused entries read head widths in whole 16-element units.  The
+    // single-precision spelling is one of them, it keeps its row statistics in
+    // single precision.
+    if (head_dim % 16 != 0) return std::nullopt;
     const double weight =
         scale.has_value() ? *scale : 1.0 / std::sqrt(static_cast<double>(head_dim));
     const int index = index_of(query.device());
@@ -293,6 +294,8 @@ std::optional<Tensor> sdpa_flash(const Tensor& query, const Tensor& key, const T
     int64_t next_tokens = 2147483647;
     Tensor flag;
     if (is_causal) {
+        // The compressed pattern travels with the order, as the reference
+        // hands both to the same call.
         sparse_mode = 2;
         next_tokens = 0;
         flag = causal_flag_mask(index);
@@ -306,28 +309,47 @@ std::optional<Tensor> sdpa_flash(const Tensor& query, const Tensor& key, const T
     if (out.numel() == 0) return out;
     AclArgs args;
     static char layout[] = "BNSD";
-    // Without a grouping of the key heads the row-wise softmax is the only
-    // thing the two spellings differ in, and the one that keeps its
-    // statistics as companions is the one to use.
-    if (kv_heads == heads && flash_score_api().valid()) {
+    if (!api.valid()) return std::nullopt;
+    // A mask on a multi-row query asks the fused entry for its exact mode.
+    const int64_t inner_precise = (!is_causal && rows > 1 && has_mask) ? 2 : 0;
+    // The training-domain spelling of the same fusion keeps the row-wise
+    // statistics as companions and takes the same pattern arguments.  Both
+    // spellings compute the same product, so the faster one is picked at run
+    // time: TP_NPU_SDPA=pfa moves to the inference entry.
+    static const bool prefer_pfa = [] {
+        const char* env = std::getenv("TP_NPU_SDPA");
+        return env != nullptr && env[0] == 'p' && env[1] == 'f';
+    }();
+    if (!prefer_pfa && kv_heads == heads && flash_score_api().valid()) {
         const OpApi& score = flash_score_api();
         Tensor softmax_max = empty_on({batch, heads, rows, 8}, DType::Float32, index);
         Tensor softmax_sum = empty_on({batch, heads, rows, 8}, DType::Float32, index);
+        // query, key, value, realShift, dropMask, paddingMask, attenMask,
+        // prefix, then the scale and the pattern.
         score.run(index, args.tensor(query), args.tensor(key), args.tensor(value),
                   AclTensorRef(), AclTensorRef(), AclTensorRef(),
                   flag.defined() ? args.tensor(flag) : AclTensorRef(), AclTensorRef(),
-                  weight, 1.0, pre_tokens, next_tokens, heads, layout,
-                  static_cast<int64_t>(0), sparse_mode, args.tensor(softmax_max),
-                  args.tensor(softmax_sum), AclTensorRef(), args.tensor(out));
+                  weight, 1.0, pre_tokens, next_tokens, heads, layout, inner_precise,
+                  sparse_mode, args.tensor(softmax_max), args.tensor(softmax_sum),
+                  AclTensorRef(), args.tensor(out));
         return out;
     }
-    // The grouped form has its own entry, which only the reduced types read.
-    if (single || !api.valid()) return std::nullopt;
-    api.run(index, args.tensor(query), args.tensor(key), args.tensor(value), AclTensorRef(),
-            flag.defined() ? args.tensor(flag) : AclTensorRef(), AclTensorRef(),
-            AclTensorRef(), AclTensorRef(), AclTensorRef(), AclTensorRef(), AclTensorRef(),
-            AclTensorRef(), heads, weight, pre_tokens, next_tokens, layout, kv_heads,
-            sparse_mode, static_cast<int64_t>(0), args.tensor(out));
+    // The entry takes nine optional slots before the head count: the position
+    // and quantisation companions, of which the two sequence lengths are
+    // integer arrays rather than tensors.
+    if (single) return std::nullopt;
+    api.run(index, args.tensor(query), args.tensor(key), args.tensor(value),
+            AclTensorRef(),                                        // pseShift
+            flag.defined() ? args.tensor(flag) : AclTensorRef(),    // attenMask
+            AclTensorRef(),                                        // actualSeqLengths
+            AclTensorRef(),                                        // actualSeqLengthsKv
+            AclTensorRef(),                                        // deqScale1
+            AclTensorRef(),                                        // quantScale1
+            AclTensorRef(),                                        // deqScale2
+            AclTensorRef(),                                        // quantScale2
+            AclTensorRef(),                                        // quantOffset2
+            heads, weight, pre_tokens, next_tokens, layout, kv_heads,
+            sparse_mode, inner_precise, args.tensor(out));
     return out;
 }
 

@@ -44,8 +44,8 @@ Tensor mirror_on_host(const Tensor& t, int index) {
     Tensor mirror(Storage(static_cast<size_t>(box.width) * esz), t.sizes().vec(), t.strides(),
                   t.dtype(), static_cast<size_t>(-box.lo));
     if (t.numel() > 0) {
-        copy_to_host(static_cast<char*>(mirror.data_ptr()) + box.lo * static_cast<int64_t>(esz),
-                     static_cast<const char*>(t.data_ptr()) +
+        copy_to_host(static_cast<char*>(bytes_of(mirror)) + box.lo * static_cast<int64_t>(esz),
+                     static_cast<const char*>(bytes_of(t)) +
                          box.lo * static_cast<int64_t>(esz),
                      static_cast<size_t>(box.width) * esz, index);
     }
@@ -75,7 +75,7 @@ void strided_copy(const Tensor& dst, const Tensor& src) {
     const int index = index_of(dst.device());
     const size_t esz = elementSize(dst.dtype());
     if (dst.is_contiguous() && src.is_contiguous()) {
-        copy_on_device(dst.data_ptr(), src.data_ptr(),
+        copy_on_device(bytes_of(dst), bytes_of(src),
                        static_cast<size_t>(dst.numel()) * esz, index);
         return;
     }
@@ -110,12 +110,12 @@ void strided_copy(const Tensor& dst, const Tensor& src) {
             : mirror_on_host(dst, index);
     host_copy_into(host_dst, host_src);
     if (dst.is_contiguous()) {
-        copy_to_device(dst.data_ptr(), host_dst.data_ptr(),
+        copy_to_device(bytes_of(dst), bytes_of(host_dst),
                        static_cast<size_t>(dst.numel()) * esz, index);
     } else {
-        copy_to_device(static_cast<char*>(dst.data_ptr()) +
+        copy_to_device(static_cast<char*>(bytes_of(dst)) +
                            dst_box.lo * static_cast<int64_t>(esz),
-                       static_cast<char*>(host_dst.data_ptr()) +
+                       static_cast<char*>(bytes_of(host_dst)) +
                            dst_box.lo * static_cast<int64_t>(esz),
                        static_cast<size_t>(dst_box.width) * esz, index);
     }

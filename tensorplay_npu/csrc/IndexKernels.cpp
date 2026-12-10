@@ -587,6 +587,15 @@ Tensor& scatter_add__kernel(Tensor& self, int64_t dim, const Tensor& index,
 // ``scatter_reduce`` with the original values included: the operator's own
 // reduce codes cover sums and products; amax/amin have no dimensional form in
 // the library, so the host implementation handles them.
+bool scatter_reduce_native(const Tensor& self, int64_t dim, const Tensor& index,
+                           const Tensor& src, const std::string& reduce, bool include_self) {
+    static const OpApi api("aclnnScatter");
+    const bool mode = reduce == "sum" || reduce == "prod";
+    if (!(include_self && mode && native_scatter(self, index, src) && api.valid())) return false;
+    const int64_t axis = dim < 0 ? dim + self.dim() : dim;
+    return self.dim() > 0 && axis >= 0 && axis < self.dim();
+}
+
 Tensor scatter_reduce_impl(const Tensor& self, int64_t dim, const Tensor& index,
                            const Tensor& src, const std::string& reduce, bool include_self,
                            bool two) {
@@ -594,12 +603,7 @@ Tensor scatter_reduce_impl(const Tensor& self, int64_t dim, const Tensor& index,
     int64_t mode = -1;
     if (reduce == "sum") mode = 1;
     else if (reduce == "prod") mode = 2;
-    bool native = include_self && mode >= 0 && native_scatter(self, index, src) && api.valid();
-    if (native) {
-        const int64_t axis = dim < 0 ? dim + self.dim() : dim;
-        native = self.dim() > 0 && axis >= 0 && axis < self.dim();
-    }
-    if (!native) {
+    if (!scatter_reduce_native(self, dim, index, src, reduce, include_self)) {
         return two ? cpu_fallback::Kernel<"scatter_reduce.two", sig::scatter_reduce__two>::call(
                          self, dim, index, src, reduce, include_self)
                    : cpu_fallback::Kernel<"scatter_reduce", sig::scatter_reduce>::call(
@@ -636,7 +640,22 @@ Tensor& scatter_reduce_two__kernel(Tensor& self, int64_t dim, const Tensor& inde
                                    bool include_self) {
     if (self.numel() == 0) return self;
     Tensor out = scatter_reduce_two_kernel(self, dim, index, src, reduce, include_self);
-    strided_copy(self, out);
+    if (scatter_reduce_native(self, dim, index, src, reduce, include_self)) {
+        strided_copy(self, out);
+        return self;
+    }
+    // The host implementation rebuilt the whole result from a host copy, so it
+    // lands with one host-to-device transfer.  Overwriting through a queued
+    // device-to-device copy instead would make the next host read wait a full
+    // completion round trip for it.
+    const Tensor host = out.to(Device(DeviceType::CPU));
+    if (self.is_contiguous() && host.is_contiguous()) {
+        copy_to_device(bytes_of(self), bytes_of(host),
+                       static_cast<size_t>(self.numel()) * elementSize(self.dtype()),
+                       index_of(self.device()));
+    } else {
+        self.copy_(host);
+    }
     return self;
 }
 
@@ -1119,7 +1138,7 @@ Tensor index_add_kernel(const Tensor& self, int64_t dim, const Tensor& index,
     const AclTensorRef or_ = args.tensor(out);
     const AclTensorRef ir = args.tensor(idx);
     const AclTensorRef sr = args.tensor(src);
-    api.run(i, or_, axis, ir, sr, args.scalar(Scalar(1), self.dtype()));
+    api.run(i, or_, axis, ir, sr, args.scalar(Scalar(1), self.dtype()), or_);
     return out;
 }
 
@@ -1148,7 +1167,7 @@ Tensor& index_add_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
     const AclTensorRef sr_ = args.tensor(self);
     const AclTensorRef ir = args.tensor(idx);
     const AclTensorRef srcr = args.tensor(src);
-    api.run(i, sr_, axis, ir, srcr, args.scalar(Scalar(1), self.dtype()));
+    api.run(i, sr_, axis, ir, srcr, args.scalar(Scalar(1), self.dtype()), sr_);
     return self;
 }
 
@@ -1276,7 +1295,7 @@ Scalar scalar_of_tensor(const Tensor& t) {
     const Tensor packed = contiguous_on_device(t);
     const size_t nbytes = static_cast<size_t>(packed.numel()) * elementSize(packed.dtype());
     Tensor host = Tensor(Storage(nbytes), packed.sizes().vec(), packed.dtype());
-    copy_to_host(host.data_ptr(), packed.data_ptr(), nbytes, index_of(packed.device()));
+    copy_to_host(bytes_of(host), bytes_of(packed), nbytes, index_of(packed.device()));
     return host.item();
 }
 

@@ -73,7 +73,7 @@ void zip_inplace(TensorList self, const TensorList& other, Fn fn) {
 // need every entry on the device in one common floating element type without
 // negative strides; a list that does not qualify keeps the per-tensor loop.
 // The writing forms reuse the reading operator with the operand list as its
-// own output, which is what the reference backend does for the same entries.
+// own output. Pass the same ACL descriptor for both roles.
 
 bool fused_list_ok(const TensorList& self) {
     if (self.empty()) return false;
@@ -115,8 +115,7 @@ TensorList fused_unary(const OpApi& api, const TensorList& self) {
 void fused_unary_(const OpApi& api, TensorList self) {
     AclArgs args;
     const AclTensorListRef xr = args.tensor_list(self);
-    const AclTensorListRef results = args.tensor_list(self);
-    api.run(index_of(self.front().device()), xr, results);
+    api.run(index_of(self.front().device()), xr, xr);
 }
 
 // out = api(x, scalar)
@@ -135,8 +134,7 @@ void fused_scalar_(const OpApi& api, TensorList self, const Scalar& value) {
     AclArgs args;
     const AclTensorListRef xr = args.tensor_list(self);
     const AclScalarRef vr = args.scalar(value, self.front().dtype());
-    const AclTensorListRef results = args.tensor_list(self);
-    api.run(index_of(self.front().device()), xr, vr, results);
+    api.run(index_of(self.front().device()), xr, vr, xr);
 }
 
 // out = api(x, scalars)
@@ -156,8 +154,7 @@ void fused_scalar_list_(const OpApi& api, TensorList self, const std::vector<Sca
     AclArgs args;
     const AclTensorListRef xr = args.tensor_list(self);
     const AclScalarListRef vr = args.scalar_list(values, self.front().dtype());
-    const AclTensorListRef results = args.tensor_list(self);
-    api.run(index_of(self.front().device()), xr, vr, results);
+    api.run(index_of(self.front().device()), xr, vr, xr);
 }
 
 // out = api(x, other)
@@ -176,8 +173,7 @@ void fused_binary_(const OpApi& api, TensorList self, const TensorList& other) {
     AclArgs args;
     const AclTensorListRef xr = args.tensor_list(self);
     const AclTensorListRef yr = args.tensor_list(other);
-    const AclTensorListRef results = args.tensor_list(self);
-    api.run(index_of(self.front().device()), xr, yr, results);
+    api.run(index_of(self.front().device()), xr, yr, xr);
 }
 
 // out = api(x, other, alpha)  -- alpha the scalar form of add/sub/lerp
@@ -200,8 +196,7 @@ void fused_binary_scalar_(const OpApi& api, TensorList self, const TensorList& o
     const AclTensorListRef xr = args.tensor_list(self);
     const AclTensorListRef yr = args.tensor_list(other);
     const AclScalarRef vr = args.scalar(value, self.front().dtype());
-    const AclTensorListRef results = args.tensor_list(self);
-    api.run(index_of(self.front().device()), xr, yr, vr, results);
+    api.run(index_of(self.front().device()), xr, yr, vr, xr);
 }
 
 // out = api(x1, x2, x3)
@@ -224,8 +219,7 @@ void fused_ternary_(const OpApi& api, TensorList self, const TensorList& t1,
     const AclTensorListRef x1 = args.tensor_list(self);
     const AclTensorListRef x2 = args.tensor_list(t1);
     const AclTensorListRef x3 = args.tensor_list(t2);
-    const AclTensorListRef results = args.tensor_list(self);
-    api.run(index_of(self.front().device()), x1, x2, x3, results);
+    api.run(index_of(self.front().device()), x1, x2, x3, x1);
 }
 
 // out = api(x1, x2, x3, scalar)
@@ -250,8 +244,7 @@ void fused_ternary_scalar_(const OpApi& api, TensorList self, const TensorList& 
     const AclTensorListRef x2 = args.tensor_list(t1);
     const AclTensorListRef x3 = args.tensor_list(t2);
     const AclScalarRef vr = args.scalar(value, self.front().dtype());
-    const AclTensorListRef results = args.tensor_list(self);
-    api.run(index_of(self.front().device()), x1, x2, x3, vr, results);
+    api.run(index_of(self.front().device()), x1, x2, x3, vr, x1);
 }
 
 // out = api(x1, x2, x3, coefficients)  -- coefficients a device tensor
@@ -276,8 +269,7 @@ void fused_ternary_tensor_(const OpApi& api, TensorList self, const TensorList& 
     const AclTensorListRef x2 = args.tensor_list(t1);
     const AclTensorListRef x3 = args.tensor_list(t2);
     const AclTensorRef vr = args.tensor(coefficients);
-    const AclTensorListRef results = args.tensor_list(self);
-    api.run(index_of(self.front().device()), x1, x2, x3, vr, results);
+    api.run(index_of(self.front().device()), x1, x2, x3, vr, x1);
 }
 
 // -- mixed-precision non-finite check and unscale -----------------------------
@@ -1133,7 +1125,11 @@ void foreach_lerp_scalar_list_(TensorList self, const TensorList& tensors1,
 TensorList foreach_norm_scalar(const TensorList& self, const Scalar& ord,
                                std::optional<DType> dtype) {
     static const OpApi api("aclnnForeachNorm");
-    if (fused_list_ok(self) && api.valid() &&
+    const double order = ord.isComplex() ? 0.0 : ord.to<double>();
+    // The portable ACLNN fast path supports L1 and L2 norms.
+    constexpr size_t max_fused_tensors = 24;
+    if ((order == 1.0 || order == 2.0) && self.size() <= max_fused_tensors &&
+        fused_list_ok(self) && api.valid() &&
         (!dtype.has_value() || dtype.value() == DType::Undefined ||
          dtype.value() == self.front().dtype())) {
         const int index = index_of(self.front().device());
@@ -1186,6 +1182,17 @@ TensorList foreach_max(const TensorList& self) {
 // Each destination keeps its own shape and element type, so the copy casts
 // the source value into the destination descriptor rather than replacing it.
 void foreach_copy_(TensorList self, const TensorList& src, bool non_blocking) {
+    // The toolkit's fused copy takes the whole list in one launch (the
+    // runtime's batched memcpy only does H2D/D2H, not D2D).  Lists it would
+    // refuse keep the per-tensor loop.
+    static const OpApi api("aclnnForeachCopy");
+    if (fused_lists_ok(self, src) && api.valid()) {
+        AclArgs args;
+        const AclTensorListRef sr = args.tensor_list(src);
+        const AclTensorListRef dr = args.tensor_list(self);
+        api.run(index_of(self.front().device()), sr, dr);
+        return;
+    }
     zip_inplace(std::move(self), src, [&](Tensor& dst, const Tensor& s) {
         dst.copy_(s, non_blocking);
     });

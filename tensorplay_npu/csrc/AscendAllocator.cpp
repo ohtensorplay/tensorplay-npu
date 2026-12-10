@@ -35,6 +35,7 @@
 
 #include "Allocator.h"
 #include "AscendAllocator.h"
+#include "AscendOpApi.h"
 #include "AscendRuntime.h"
 #include "Profiler.h"
 
@@ -191,7 +192,13 @@ public:
         }
     }
 
-    void record(int index, void* base, aclrtStream s) { record_locked(index, base, s); }
+    void record(int index, void* base, aclrtStream s) {
+        // A launch queued on the worker has not reached its stream yet; record
+        // the other stream's event only after it has, or the event would order
+        // the free ahead of work that still reads the block.
+        detail::TaskQueue::get().wait(index);
+        record_locked(index, base, s);
+    }
 
 private:
     static void reset_peak(PoolStats& pool) {

@@ -297,6 +297,9 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
                 const AclTensorRef xr = args.tensor(x);
                 const AclTensorRef yr = args.tensor(y);
                 const AclTensorRef outr = args.tensor(out);
+                // Phase one now runs synchronously inside run() (while these
+                // acl descriptors are still alive), so the queued phase two
+                // needs nothing from this frame.
                 custom_add.run(index, xr, yr, outr);
             }
             return out;

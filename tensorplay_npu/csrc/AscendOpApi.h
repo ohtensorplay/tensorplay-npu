@@ -16,12 +16,16 @@
 #include <ctime>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
+
+#include <unistd.h>
 
 #include "AscendRuntime.h"
 #include "Exception.h"
@@ -402,8 +406,11 @@ inline void note_tensor_addrs(const ExecCacheApi& cache, A... args) {
     (note_tensor_addr(cache, args), ...);
 }
 
-// Grow-only device scratch reused by every launch of this thread.
-void* workspace_for(int index, uint64_t nbytes);
+// Grow-only device scratch reused by every launch of this thread.  It is
+// keyed by stream: with launches pipelined onto one worker, two streams on the
+// same device would otherwise share a scratch buffer while the device still
+// runs the first stream's kernel.
+void* workspace_for(int index, aclrtStream stream, uint64_t nbytes);
 
 // Per-device worker that runs launches off the calling thread, so
 // back-to-back calls pipeline instead of serializing the CPU-side setup
@@ -412,54 +419,133 @@ void* workspace_for(int index, uint64_t nbytes);
 class TaskQueue {
 public:
     static TaskQueue& get() {
-        static TaskQueue queue;
-        return queue;
+        // Never destroyed: a worker keeps running until the process exits, so
+        // static teardown must not join (or destroy) it underneath a launch.
+        static TaskQueue* queue = new TaskQueue;
+        return *queue;
     }
 
     void enqueue(int index, std::function<void()> task) {
         Slot& slot = slot_at(index);
         std::unique_lock<std::mutex> lock(slot.mu);
+        // A launch that failed on the worker surfaces here, where the caller
+        // can still see it as the exception the synchronous path would throw.
+        rethrow_locked(slot);
+        start_worker(slot, index);
+        slot.in_flight.fetch_add(1, std::memory_order_acq_rel);
         slot.tasks.push_back(std::move(task));
-        if (!slot.worker.joinable()) {
-            slot.worker = std::thread([this, index] { work(index); });
-        }
         slot.cv.notify_one();
+    }
+
+    // True when nothing is queued and no task is executing on the worker.
+    // Callers that would otherwise flush before touching the stream can skip
+    // the hand-off entirely in that case: there is no queued launch to order
+    // behind, and the fast path is what keeps a lone copy from paying the
+    // cross-thread wake-up.
+    static bool idle(int index) {
+        return slot_at(index).in_flight.load(std::memory_order_acquire) == 0;
     }
 
     // Blocks until every task submitted so far for ``index`` has run.  Call
     // this before any host-side wait (stream/device synchronize) so queued
-    // launches cannot slip past it.
-    void drain(int index) {
+    // launches cannot slip past it.  A drain issued from the worker itself has
+    // nothing to wait for: tasks run in submission order on that one thread.
+    //
+    // ``wait`` is the noexcept form, for drains that run from a destructor or
+    // another place that cannot throw (an allocating free, an event record).
+    // The failure stays stored and surfaces at the next launch or sync.
+    void wait(int index) {
         Slot& slot = slot_at(index);
-        std::mutex mu;
-        std::condition_variable cv;
-        bool done = false;
+        auto done = std::make_shared<std::promise<void>>();
         {
             std::unique_lock<std::mutex> lock(slot.mu);
-            slot.tasks.push_back([&] {
-                std::lock_guard<std::mutex> guard(mu);
-                done = true;
-                cv.notify_one();
-            });
+            if (slot.worker.get_id() == std::this_thread::get_id()) return;
+            start_worker(slot, index);
+            const std::shared_ptr<std::promise<void>> signal = done;
+            slot.in_flight.fetch_add(1, std::memory_order_acq_rel);
+            slot.tasks.push_back([signal] { signal->set_value(); });
             slot.cv.notify_one();
         }
-        std::unique_lock<std::mutex> lock(mu);
-        cv.wait(lock, [&] { return done; });
+        done->get_future().wait();
+    }
+
+    // ``wait`` plus the stored failure, for the synchronous entry points where
+    // the caller can see the exception the old synchronous path would raise.
+    void drain(int index) {
+        Slot& slot = slot_at(index);
+        {
+            std::unique_lock<std::mutex> lock(slot.mu);
+            if (slot.worker.get_id() == std::this_thread::get_id()) return;
+        }
+        wait(index);
+        std::unique_lock<std::mutex> lock(slot.mu);
+        rethrow_locked(slot);
     }
 
 private:
+    static constexpr int kSlotCount = 64;
+
     struct Slot {
         std::deque<std::function<void()>> tasks;
         std::mutex mu;
         std::condition_variable cv;
         std::thread worker;
+        // First failure a queued launch hit, rethrown on the calling thread.
+        std::exception_ptr error;
+        // Tasks queued plus the one the worker is running.  The atomic lets a
+        // caller see an idle worker without a lock or a thread hand-off.
+        std::atomic<int> in_flight{0};
     };
 
-    Slot& slot_at(int index) {
-        static std::vector<std::unique_ptr<Slot>> slots(64);
-        auto& slot = slots[static_cast<size_t>(index)];
-        if (slot == nullptr) slot = std::make_unique<Slot>();
-        return *slot;
+    // Requires ``slot.mu``.
+    static void rethrow_locked(Slot& slot) {
+        if (!slot.error) return;
+        std::exception_ptr error = slot.error;
+        slot.error = nullptr;
+        std::rethrow_exception(error);
+    }
+
+    // A fixed table indexed by device ordinal.  It is leaked so that a worker
+    // is never torn down while it still has queued work, and so the lookup
+    // needs no lock on the launch path.
+    static Slot& slot_at(int index) {
+        static Slot* slots = new Slot[kSlotCount];
+        adopt_process(slots);
+        TP_CHECK(index >= 0 && index < kSlotCount, "task queue index ", index, " out of range");
+        return slots[index];
+    }
+
+    // A fork leaves the worker behind in the parent: the copied slot object
+    // still names a thread that does not exist here, so a launch queued in the
+    // child would wait for a task nobody runs and the caller would hang.
+    // Whoever notices the process change first rebuilds every slot; a process
+    // has one thread at that point, so this needs no lock.
+    static void adopt_process(Slot* slots) {
+        static std::atomic<int> seen{0};
+        const int pid = static_cast<int>(::getpid());
+        const int recorded = seen.load(std::memory_order_acquire);
+        if (recorded == pid) return;
+        if (recorded != 0) {
+            for (int i = 0; i < kSlotCount; ++i) {
+                Slot& slot = slots[i];
+                // The inherited thread object is joinable but its thread is
+                // gone, and destroying a joinable thread calls terminate, so
+                // the storage is reused where it lies.
+                new (&slot.worker) std::thread();
+                new (&slot.mu) std::mutex();
+                new (&slot.cv) std::condition_variable();
+                slot.tasks.clear();
+                slot.error = nullptr;
+                slot.in_flight.store(0, std::memory_order_relaxed);
+            }
+        }
+        seen.store(pid, std::memory_order_release);
+    }
+
+    static void start_worker(Slot& slot, int index) {
+        if (!slot.worker.joinable()) {
+            slot.worker = std::thread([index] { TaskQueue::get().work(index); });
+        }
     }
 
     void work(int index) {
@@ -472,9 +558,42 @@ private:
                 task = std::move(slot.tasks.front());
                 slot.tasks.pop_front();
             }
-            task();
+            try {
+                task();
+            } catch (...) {
+                // The caller is not on this thread, so keep the failure and
+                // rethrow it at its next enqueue or drain.
+                std::lock_guard<std::mutex> guard(slot.mu);
+                if (!slot.error) slot.error = std::current_exception();
+            }
+            slot.in_flight.fetch_sub(1, std::memory_order_release);
         }
     }
+};
+
+// A queued launch outlives the caller's frame, so an argument that only
+// borrows storage has to be copied before it is handed to the worker.  Kernel
+// code passes mode strings as stack buffers (``char mode[] = "none"``), and
+// those would otherwise be read after the call returned.
+template <typename T>
+struct ArgHolder {
+    explicit ArgHolder(T argument) : value(argument) {}
+    T get() const { return value; }
+    T value;
+};
+
+template <>
+struct ArgHolder<const char*> {
+    explicit ArgHolder(const char* argument) : value(argument != nullptr ? argument : "") {}
+    const char* get() const { return value.c_str(); }
+    std::string value;
+};
+
+template <>
+struct ArgHolder<char*> {
+    explicit ArgHolder(char* argument) : value(argument != nullptr ? argument : "") {}
+    char* get() const { return const_cast<char*>(value.c_str()); }
+    std::string value;
 };
 
 // The pipeline is on by default, matching the launcher behaviour of the
@@ -518,24 +637,49 @@ public:
 
     template <typename... A>
     void run(int index, A... args) const {
+        // Phase one parses the caller's acl descriptors, so it has to run
+        // before this call returns and the caller destroys them — the
+        // reference implementation (torch_npu) runs its workspace query
+        // synchronously for exactly that reason. Only phase two, which needs
+        // nothing but the executor and the stream, is deferred to the worker.
+        const aclrtStream stream = npu::stream(index);
+        const PreparedLaunch prepared = prepare_launch(index, stream, args...);
         if (detail::pipeline_enabled()) {
-            // The worker thread runs phase 1 (CPU-heavy descriptor parsing)
-            // and phase 2 back to back; the calling thread returns right away
-            // so consecutive calls pipeline behind the device.
-            detail::TaskQueue::get().enqueue(
-                index, [this, index, args...]() { launch_body(index, args...); });
+            // The executor's tiling may still read the descriptors phase one
+            // saw (DSL operators tile at execute time), so the queued task
+            // must keep them alive: the ArgHolder copies carry the shared
+            // owners of the descriptor storage.
+            auto held = std::make_tuple(detail::ArgHolder<A>(args)...);
+            detail::TaskQueue::get().enqueue(index, [this, index, stream, prepared, held]() {
+                (void)held;  // keeps the descriptor storage alive past phase two
+                execute_body(index, stream, prepared);
+            });
         } else {
-            launch_body(index, args...);
+            execute_body(index, stream, prepared);
         }
     }
 
+    // One parsed launch: phase one (executor creation, workspace sizing) ran
+    // on the calling thread while the caller's acl descriptors were alive;
+    // the deferred phase two only needs the executor and the stream.
+    struct PreparedLaunch {
+        aclOpExecutor* executor = nullptr;
+        uint64_t workspace_size = 0;
+        void* workspace = nullptr;
+        // Filled only when TP_NPU_TRACE is set.
+        uint64_t key = 0;
+        bool cacheable = false;
+        bool cache_hit = false;
+        bool trace = false;
+        timespec t_start{}, t_hash{}, t_cache{}, t_phase1{};
+    };
+
     template <typename... A>
-    void launch_body(int index, A... args) const {
+    PreparedLaunch prepare_launch(int index, aclrtStream stream, A... args) const {
         const bool trace = detail::trace_enabled();
-        timespec t_start{}, t_hash{}, t_cache{}, t_phase1{}, t_phase2{};
+        timespec t_start{}, t_hash{}, t_cache{}, t_phase1{};
         if (trace) detail::trace_now(&t_start);
         DeviceGuard guard(index);
-        aclrtStream stream = npu::stream(index);
         uint64_t key = 0;
         if (trace) {
             key = 0xcbf29ce484222325ull;
@@ -573,6 +717,13 @@ public:
             cache.set_key(reinterpret_cast<const uint8_t*>(cache_buf.data()), cache_buf.size());
             executor = cache.find(reinterpret_cast<const uint8_t*>(cache_buf.data()),
                                   cache_buf.size(), &workspace_size);
+            if (executor != nullptr && workspace_size != 0) {
+                // A stored plan carries the workspace it was tiled for, and the
+                // arena hands out a different address whenever it had to grow.
+                // Replaying such a plan faults the device on the stale address,
+                // so only plans that need no workspace are replayed.
+                executor = nullptr;
+            }
         }
         if (trace) detail::trace_now(&t_cache);
         const bool cache_hit = executor != nullptr;
@@ -628,14 +779,39 @@ public:
                              static_cast<unsigned long long>(probe_ws));
             }
         }
-        void* workspace = workspace_size == 0 ? nullptr
-                                              : detail::workspace_for(index, workspace_size);
+        void* workspace = workspace_size == 0
+                              ? nullptr
+                              : detail::workspace_for(index, stream, workspace_size);
+        PreparedLaunch prepared;
+        prepared.executor = executor;
+        prepared.workspace_size = workspace_size;
+        prepared.workspace = workspace;
+        if (trace) {
+            prepared.key = key;
+            prepared.cacheable = cacheable;
+            prepared.cache_hit = cache_hit;
+            prepared.trace = true;
+            prepared.t_start = t_start;
+            prepared.t_hash = t_hash;
+            prepared.t_cache = t_cache;
+            prepared.t_phase1 = t_phase1;
+        }
+        return prepared;
+    }
+
+    // Phase two: submit the parsed launch to the stream.  Everything it needs
+    // (executor, workspace) outlives the caller's descriptors, so this runs
+    // safely on the pipeline worker.
+    void execute_body(int index, aclrtStream stream, const PreparedLaunch& prepared) const {
+        DeviceGuard guard(index);
+        timespec t_phase2{};
+        if (prepared.trace) detail::trace_now(&t_phase2);
         using Phase2 = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
         const aclnnStatus status =
-            reinterpret_cast<Phase2>(execute_)(workspace, workspace_size, executor, stream);
+            reinterpret_cast<Phase2>(execute_)(prepared.workspace, prepared.workspace_size,
+                                               prepared.executor, stream);
         TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_, " failed: ", detail::acl_error());
-        if (trace) {
-            detail::trace_now(&t_phase2);
+        if (prepared.trace) {
             static thread_local int printed = 0;
             static const int limit = [] {
                 const char* env = std::getenv("TP_NPU_TRACE_LIMIT");
@@ -644,13 +820,13 @@ public:
             if (printed < limit) {
                 std::fprintf(
                     stderr,
-                    "[TPTRACE] %-22s ws=%p/%llu key=%016llx cacheable=%d hit=%d hash=%.2fus "
-                    "cache=%.2fus phase1=%.2fus phase2=%.2fus total=%.2fus\n",
-                    name_, workspace, static_cast<unsigned long long>(workspace_size),
-                    static_cast<unsigned long long>(key), cacheable ? 1 : 0, cache_hit ? 1 : 0,
-                    detail::trace_us(t_start, t_hash), detail::trace_us(t_hash, t_cache),
-                    detail::trace_us(t_cache, t_phase1), detail::trace_us(t_phase1, t_phase2),
-                    detail::trace_us(t_start, t_phase2));
+                    "[TPTRACE] %-22s ws=%p/%llu key=%016llx cacheable=%d hit=%d "
+                    "phase2=%.2fus\n",
+                    name_, prepared.workspace,
+                    static_cast<unsigned long long>(prepared.workspace_size),
+                    static_cast<unsigned long long>(prepared.key), prepared.cacheable ? 1 : 0,
+                    prepared.cache_hit ? 1 : 0,
+                    detail::trace_us(prepared.t_phase1, t_phase2));
                 ++printed;
             }
         }
@@ -665,6 +841,9 @@ public:
     // stale.
     template <typename... A>
     void run_dynamic(int index, A... args) const {
+        // This launch is issued from the calling thread, so queued launches
+        // must reach the stream first or the order would invert.
+        detail::TaskQueue::get().drain(index);
         DeviceGuard guard(index);
         aclrtStream stream = npu::stream(index);
         // The reference implementation surrounds a synchronising launch with
@@ -693,8 +872,9 @@ public:
         TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_,
                  " workspace query failed: ", detail::acl_error());
         TP_CHECK(executor != nullptr, "aclnn ", name_, " produced no executor");
-        void* workspace = workspace_size == 0 ? nullptr
-                                              : detail::workspace_for(index, workspace_size);
+        void* workspace = workspace_size == 0
+                              ? nullptr
+                              : detail::workspace_for(index, stream, workspace_size);
         using Phase2 = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
         status = reinterpret_cast<Phase2>(execute_)(workspace, workspace_size, executor, stream);
         TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_, " failed: ", detail::acl_error());

@@ -113,11 +113,8 @@ def resolve(name):
 
 
 def rank_count(base):
-    if base.endswith("1d") or base.endswith("1d_backward"):
-        return 1
-    if base.endswith("3d") or base.endswith("3d_backward"):
-        return 3
-    return 2
+    rank = re.search(r"([123])d(?=_|$)", base)
+    return int(rank[1]) if rank else 2
 
 
 def rank_plan(base):
@@ -136,11 +133,20 @@ def shape_plan(base):
     # underscore does not change it: ``_adaptive_avg_pool3d`` is the same 5-D
     # recipe as ``adaptive_avg_pool3d``.
     bare = base[1:] if base.startswith("_") else base
-    if base.startswith(("conv", "_conv")):
+    if base == "searchsorted":
+        plan.update(sorted_sequence=(8,), self=(8,), values=(4,))
+    elif base.startswith(("index_add", "index_copy", "index_fill", "index_select")):
+        plan.update(self=(6, 8), index=(3,), source=(6, 3), value=())
+    elif base.startswith(("conv", "_conv")):
+        if bare.startswith("conv_transpose"):
+            kernel = (kernel[1], kernel[0], *kernel[2:])
         plan.update(input=data, weight=kernel, bias=channel)
+        if bare == "convolution_backward":
+            spatial = tuple(size - extent + 1 for size, extent in zip(data[2:], kernel[2:]))
+            plan["grad_output"] = (data[0], channel[0], *spatial)
     elif bare.startswith(("max_pool", "avg_pool", "adaptive_", "upsample",
                           "grid_sampler", "fractional_max_pool")):
-        plan.update(input=data, self=data, grid=(1, 8, 8, 2))
+        plan.update(input=data, self=data, grid=(data[0], *data[2:], rank_count(base)))
         if bare.startswith("upsample"):
             plan["input"] = data
             plan["self"] = data
@@ -148,8 +154,13 @@ def shape_plan(base):
             # The backward form takes the gradient of the resized result, whose
             # extents the matching forward produces; leaving it at the generic
             # shape would make the pair describe a pool that maps 8 to 8.
-            extents = int_list_for("output_size", base)
-            if extents is not None:
+            if bare.startswith("grid_sampler"):
+                plan["grad_output"] = data
+            elif bare.startswith("avg_pool"):
+                spatial = tuple(size - extent + 1 for size, extent in zip(data[2:], window))
+                plan["grad_output"] = (data[0], data[1], *spatial)
+            else:
+                extents = int_list_for("output_size", base)
                 plan["grad_output"] = (data[0], data[1], *extents)
     elif base in ("addmm", "addmm_", "baddbmm", "baddbmm_"):
         plan.update(self=(6, 4), input=(6, 4), mat1=(6, 5), mat2=(5, 4),
@@ -201,6 +212,10 @@ def shape_plan(base):
 
 
 def int_list_for(argname, base):
+    if argname == "bias_sizes" and base == "convolution_backward":
+        return [4]
+    if argname == "output_mask" and base.startswith("grid_sampler"):
+        return [True, True]
     if argname == "output_size" and base.startswith("upsample"):
         return [16] * rank_count(base)
     if argname == "output_size" and "adaptive" in base:
@@ -232,6 +247,9 @@ def build_plan(op, name, trim=True):
         atype = str(arg.type)
         kwonly = bool(getattr(arg, "kwarg_only", False))
         bare = re.sub(r"\([^)]*\)", "", atype).replace("?", "")
+        if base == "searchsorted" and arg.name == "sorter":
+            args.append((arg.name, "none", None, kwonly))
+            continue
         if arg.name in ("dtype", "layout", "device", "pin_memory", "memory_format"):
             args.append((arg.name, "none", None, kwonly))
             continue
@@ -255,7 +273,9 @@ def build_plan(op, name, trim=True):
                 continue
             if arg.name in tensor_plan:
                 shape = tensor_plan[arg.name]
-                if base.startswith("logical_"):
+                if base == "searchsorted" and arg.name == "sorted_sequence":
+                    args.append((arg.name, "tensor", ("float32", shape, "sorted"), kwonly))
+                elif base.startswith("logical_"):
                     # The predicate operators read flags, so their operands are
                     # built as flags.
                     args.append((arg.name, "tensor", ("bool", shape, "half"), kwonly))
@@ -306,6 +326,8 @@ def build_plan(op, name, trim=True):
             continue
         if bare == "str":
             value = STR_DEFAULTS.get(arg.name, "sum")
+            if arg.name == "side":
+                value = "left"
             if arg.name == "mode":
                 # Each family names its modes differently: decompositions take
                 # reduced/complete/none, the samplers take nearest/linear/...
@@ -425,6 +447,8 @@ def _fill(spec):
         fill = "randn"
     else:
         dtype, shape, fill = spec
+    if fill == "sorted":
+        return np.arange(int(np.prod(shape)), dtype=dtype).reshape(shape)
     if fill == "index":
         arr = np.zeros(shape, dtype=np.int32 if dtype == "int32" else np.int64)
         if arr.ndim >= 2:
@@ -466,7 +490,7 @@ def materialise(plan, device, side, base=""):
                     entry = tp.tensor(arr)
                     entries.append(entry if device == "cpu" else entry.to("npu"))
                 else:
-                    entry = torch.from_numpy(np.ascontiguousarray(arr))
+                    entry = torch.from_numpy(arr)
                     entries.append(entry if device == "cpu" else entry.npu())
             positional.extend(entries)
             continue
@@ -476,7 +500,7 @@ def materialise(plan, device, side, base=""):
                 item = tp.tensor(arr)
                 item = item if device == "cpu" else item.to("npu")
             else:
-                item = torch.from_numpy(np.ascontiguousarray(arr))
+                item = torch.from_numpy(arr)
                 item = item if device == "cpu" else item.npu()
         elif kind == "tensor_list":
             item = []
@@ -486,7 +510,7 @@ def materialise(plan, device, side, base=""):
                     entry = tp.tensor(arr)
                     item.append(entry if device == "cpu" else entry.to("npu"))
                 else:
-                    entry = torch.from_numpy(np.ascontiguousarray(arr))
+                    entry = torch.from_numpy(arr)
                     item.append(entry if device == "cpu" else entry.npu())
         else:
             item = value
@@ -513,6 +537,19 @@ def sync(device):
         npu.synchronize()
 
 
+def host_array(value):
+    if isinstance(value, torch.Tensor):
+        if value.layout != torch.strided:
+            value = value.to_dense()
+        return value.numpy(force=True)
+    if isinstance(value, tp.Tensor):
+        value = value.detach().cpu()
+        if value.layout != tp.strided:
+            value = value.to_dense()
+        return value.numpy()
+    return np.asarray(value)
+
+
 def snapshot(value):
     """A host copy of a result, taken before the timing loop can overwrite it.
 
@@ -522,9 +559,25 @@ def snapshot(value):
     """
     if isinstance(value, (list, tuple)):
         return [snapshot(item) for item in value]
-    if hasattr(value, "detach") and hasattr(value, "cpu"):
-        return value.detach().cpu().numpy().copy()
+    if isinstance(value, (torch.Tensor, tp.Tensor)):
+        return host_array(value).copy()
     return value
+
+
+def observed_result(op, result, args, kwargs):
+    """Include input tensors written by operators such as the in-place foreach."""
+    arguments = op._schema.arguments
+    written = [arg.name for arg in arguments if arg.alias_info and arg.alias_info.is_write]
+    if not written:
+        return result
+    passed = {arg.name: value for arg, value in zip(arguments, args)}
+    passed.update(kwargs)
+    observed = list(result) if isinstance(result, (list, tuple)) else [result]
+    for name in written:
+        if name in passed:
+            value = passed[name]
+            observed.extend(value if isinstance(value, (list, tuple)) else [value])
+    return observed
 
 
 def time_calls(fn, args, kwargs, device, warmup, iters, samples):
@@ -553,22 +606,26 @@ def parity(torch_out, tp_out):
         return False, f"{len(t_list)} outputs vs {len(p_list)}"
     for t, p in zip(t_list, p_list):
         if isinstance(t, torch.Tensor):
-            if t.layout != torch.strided:
-                # A sparse result has no plain buffer; compare its dense form.
-                t = t.to_dense()
-                if hasattr(p, "to_dense"):
-                    p = p.to_dense()
-            t_np = t.detach().cpu().numpy()
-            p_np = np.asarray(p.cpu().numpy() if hasattr(p, "cpu") else p)
+            t_np, p_np = host_array(t), host_array(p)
             if t_np.shape != p_np.shape:
                 return False, f"shape {tuple(t_np.shape)} vs {tuple(p_np.shape)}"
+            if t_np.dtype != p_np.dtype:
+                return False, f"dtype {t_np.dtype} vs {p_np.dtype}"
             if t_np.dtype.kind in "iub":
                 if not np.array_equal(t_np, p_np):
                     return False, "integer mismatch"
             elif not np.allclose(t_np, p_np, rtol=2e-3, atol=1e-3, equal_nan=True):
-                diff = float(np.nanmax(np.abs(t_np.astype(np.float64) -
-                                            p_np.astype(np.float64))))
+                diff = float(np.nanmax(np.abs(t_np - p_np)))
                 return False, f"max|diff|={diff:.3g}"
+        elif t is None or p is None:
+            if t is not None or p is not None:
+                return False, "one output is None"
+        elif isinstance(t, (list, tuple)):
+            ok, detail = parity(t, p)
+            if not ok:
+                return False, detail
+        elif t != p:
+            return False, f"value {t!r} vs {p!r}"
     return True, ""
 
 
@@ -838,7 +895,7 @@ def evaluate(family, name, device, options):
         # ``time_calls`` repeats the call on the same operands, so a writing
         # operator has applied itself once per repetition by the time the loop
         # ends.  The verdict is taken now, from this one call.
-        verdict_out = snapshot(tp_out)
+        verdict_out = snapshot(observed_result(op, tp_out, p_args, p_kwargs))
         stays = getattr(tp_out, "device", None)
         if device == "npu" and stays is not None and not stays.is_privateuse1():
             record.update(status="host fallback",
@@ -855,14 +912,14 @@ def evaluate(family, name, device, options):
             # this side's launches once they have run in the same process.
             import torch_npu  # noqa: F401
             try:
-                ref_args, ref_kwargs = materialise(plan, device, "torch", base)
-                torch_out = op(*ref_args, **ref_kwargs)
+                torch_args, torch_kwargs = materialise(plan, device, "torch", base)
+                torch_out = op(*torch_args, **torch_kwargs)
                 sync(device)
             except Exception as exc:
                 record.update(status="tp measured", tp_ms=tp_ms,
                               parity=f"reference: {type(exc).__name__}: {exc}"[:150])
                 return record
-        ok, detail = parity(torch_out, verdict_out)
+        ok, detail = parity(observed_result(op, torch_out, torch_args, torch_kwargs), verdict_out)
         record.update(status="tp measured", tp_ms=tp_ms,
                       parity="pass" if ok else f"fail: {detail}")
         return record
@@ -881,16 +938,18 @@ def evaluate(family, name, device, options):
         record.update(status="host fallback",
                       reason="result left the device; the call ran on the host")
         return record
-    ok, detail = parity(torch_out, tp_out)
+    if case:
+        torch_args, torch_kwargs = materialise(plan, device, "torch", base)
+        torch_out = op(*torch_args, **torch_kwargs)
+        sync(device)
+    ok, detail = parity(observed_result(op, torch_out, torch_args, torch_kwargs),
+                        observed_result(op, tp_out, tp_args, tp_kwargs))
     if options.validate_only:
         record.update(status="validated" if ok else "tp mismatch", reason=detail)
         return record
     t_args, t_kwargs = materialise(plan, device, "torch", base)
     p_args, p_kwargs = materialise(plan, device, "tp", base)
     try:
-        torch_out = op(*t_args, **t_kwargs)
-        tp_out = tp_fn(*p_args, **p_kwargs)
-        sync(device)
         ref_ms = time_calls(op, t_args, t_kwargs, device, options.warmup,
                             options.iters, options.samples)
         tp_ms = time_calls(tp_fn, p_args, p_kwargs, device, options.warmup,
@@ -899,7 +958,6 @@ def evaluate(family, name, device, options):
         record.update(status="tp failed",
                       reason=f"timing: {type(exc).__name__}: {exc}"[:200])
         return record
-    ok, detail = parity(torch_out, tp_out)
     record.update(status="measured" if ok else "tp mismatch", tp_ms=tp_ms,
                   torch_ms=ref_ms,
                   speedup=(ref_ms / tp_ms) if tp_ms > 0 else float("inf"),

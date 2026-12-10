@@ -451,10 +451,13 @@ std::tuple<Tensor, Tensor, Tensor> conv_backward_launch(
     const std::vector<int64_t> bias_shape =
         bias_sizes.empty() ? std::vector<int64_t>{grad_output.sizes()[1]} : bias_sizes;
     Tensor grad_bias = empty_on(bias_shape, dtype, index);
+    const aclFormat format = input.dim() == 3 ? ACL_FORMAT_NCL
+                             : input.dim() == 4 ? ACL_FORMAT_NCHW
+                                                : ACL_FORMAT_NCDHW;
     AclArgs args;
-    const AclTensorRef gr = args.tensor(grad_output);
-    const AclTensorRef ir = args.tensor(input);
-    const AclTensorRef wr = args.tensor(weight);
+    const AclTensorRef gr = args.tensor_format(grad_output, format);
+    const AclTensorRef ir = args.tensor_format(input, format);
+    const AclTensorRef wr = args.tensor_format(weight, format);
     const AclIntArrayRef bsr = args.ints(bias_shape);
     const AclIntArrayRef strr = args.ints(stride.empty() ? std::vector<int64_t>(input.dim() - 2, 1) : stride);
     const AclIntArrayRef padr = args.ints(padding.empty() ? std::vector<int64_t>(input.dim() - 2, 0) : padding);
@@ -463,8 +466,8 @@ std::tuple<Tensor, Tensor, Tensor> conv_backward_launch(
                                              ? std::vector<int64_t>(input.dim() - 2, 0)
                                              : output_padding);
     const AclBoolArrayRef maskr = args.bools(mask);
-    const AclTensorRef dxr = args.tensor(grad_input);
-    const AclTensorRef dwr = args.tensor(grad_weight);
+    const AclTensorRef dxr = args.tensor_format(grad_input, format);
+    const AclTensorRef dwr = args.tensor_format(grad_weight, format);
     const AclTensorRef dbr = args.tensor(grad_bias);
     convolution_backward_api().run(index, gr, ir, wr, bsr, strr, padr, dilr, transposed, opr,
                                    static_cast<int>(groups), maskr, 0, dxr, dwr, dbr);
@@ -1857,9 +1860,14 @@ std::vector<int64_t> upsample_output_size(const Tensor& self,
     return {self.sizes()[2], self.sizes()[3]};
 }
 
+const OpApi& upsample_nearest2d_v2_api() {
+    static const OpApi v2_api("aclnnUpsampleNearest2dV2");
+    return v2_api;
+}
+
 Tensor upsample_nearest2d_kernel(const Tensor& self, const std::vector<int64_t>& output_size,
                                  std::optional<double> scales_h, std::optional<double> scales_w) {
-    static const OpApi v2_api("aclnnUpsampleNearest2dV2");
+    const OpApi& v2_api = upsample_nearest2d_v2_api();
     static const OpApi api("aclnnUpsampleNearest2d");
     if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) || self.dim() != 4 ||
         has_negative_stride(self) || output_size.size() != 2) {
@@ -1891,12 +1899,17 @@ Tensor upsample_nearest2d_kernel(const Tensor& self, const std::vector<int64_t>&
     return out;
 }
 
+const OpApi& upsample_nearest2d_backward_api() {
+    static const OpApi api("aclnnUpsampleNearest2dBackward");
+    return api;
+}
+
 Tensor upsample_nearest2d_backward_kernel(const Tensor& grad_output,
                                           const std::vector<int64_t>& output_size,
                                           const std::vector<int64_t>& input_size,
                                           std::optional<double> scales_h,
                                           std::optional<double> scales_w) {
-    static const OpApi api("aclnnUpsampleNearest2dBackward");
+    const OpApi& api = upsample_nearest2d_backward_api();
     if (!grad_output.device().is_privateuse1() || !is_native_float(grad_output.dtype()) ||
         grad_output.dim() != 4 || has_negative_stride(grad_output) || input_size.size() != 4 ||
         output_size.size() != 2 || !api.valid()) {
@@ -2152,6 +2165,19 @@ std::tuple<Tensor, Tensor> grid_sampler_3d_backward_kernel(
 
 // -- exact nearest upsampling -----------------------------------------------
 
+// On a power-of-two integer upscale, both nearest modes assign the same run
+// of output pixels to each source pixel. Keep the half-pixel index arithmetic
+// within the range where float32 represents it exactly.
+bool nearest_exact_matches_nearest(int64_t input_size, int64_t output_size,
+                                   std::optional<double> scale) {
+    if (input_size <= 0 || output_size < input_size || output_size > (1 << 23) ||
+        output_size % input_size != 0) {
+        return false;
+    }
+    const int64_t run = output_size / input_size;
+    return (run & (run - 1)) == 0 && (!scale.has_value() || *scale == run);
+}
+
 Tensor upsample_nearest_exact2d_kernel(const Tensor& self,
                                        const std::vector<int64_t>& output_size,
                                        std::optional<double> scales_h,
@@ -2162,6 +2188,11 @@ Tensor upsample_nearest_exact2d_kernel(const Tensor& self,
         return cpu_fallback::Kernel<"_upsample_nearest_exact2d",
                                     sig::_upsample_nearest_exact2d>::call(
             self, output_size, scales_h, scales_w);
+    }
+    if (upsample_nearest2d_v2_api().valid() &&
+        nearest_exact_matches_nearest(self.size(2), output_size[0], scales_h) &&
+        nearest_exact_matches_nearest(self.size(3), output_size[1], scales_w)) {
+        return upsample_nearest2d_kernel(self, output_size, scales_h, scales_w);
     }
     const int index = index_of(self.device());
     const std::vector<int64_t> sizes = upsample_output_size(self, output_size);
@@ -2187,6 +2218,12 @@ Tensor upsample_nearest_exact2d_backward_kernel(const Tensor& grad_output,
         output_size.size() != 2 || !api.valid()) {
         return cpu_fallback::Kernel<"_upsample_nearest_exact2d_backward",
                                     sig::_upsample_nearest_exact2d_backward>::call(
+            grad_output, output_size, input_size, scales_h, scales_w);
+    }
+    if (upsample_nearest2d_backward_api().valid() &&
+        nearest_exact_matches_nearest(input_size[2], output_size[0], scales_h) &&
+        nearest_exact_matches_nearest(input_size[3], output_size[1], scales_w)) {
+        return upsample_nearest2d_backward_kernel(
             grad_output, output_size, input_size, scales_h, scales_w);
     }
     const int index = index_of(grad_output.device());
@@ -2226,11 +2263,17 @@ std::vector<int64_t> upsample_output_size3d(const Tensor& self,
     return upsample_input_size3d(self);
 }
 
+const OpApi& upsample_nearest1d_v2_api() {
+    static const OpApi api("aclnnUpsampleNearest1dV2");
+    return api;
+}
+
 Tensor upsample_nearest1d_kernel(const Tensor& self, const std::vector<int64_t>& output_size,
                                  std::optional<double> scales) {
+    const OpApi& v2_api = upsample_nearest1d_v2_api();
     static const OpApi api("aclnnUpsampleNearest1d");
     if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) || self.dim() != 3 ||
-        has_negative_stride(self) || !api.valid()) {
+        has_negative_stride(self) || (!v2_api.valid() && !api.valid())) {
         return cpu_fallback::Kernel<"upsample_nearest1d", sig::upsample_nearest1d>::call(
             self, output_size, scales);
     }
@@ -2239,18 +2282,27 @@ Tensor upsample_nearest1d_kernel(const Tensor& self, const std::vector<int64_t>&
     Tensor out = empty_on({self.sizes()[0], self.sizes()[1], sizes[0]}, self.dtype(), index);
     if (out.numel() == 0) return out;
     AclArgs args;
-    const AclTensorRef ir = args.tensor(self);
+    const AclTensorRef ir = args.tensor_format(self, ACL_FORMAT_NCL);
     const AclIntArrayRef sr = args.ints(sizes);
-    const AclTensorRef outr = args.tensor(out);
-    api.run(index, ir, sr, outr);
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCL);
+    if (v2_api.valid()) {
+        v2_api.run(index, ir, sr, static_cast<float>(scales.value_or(-1.0)), outr);
+    } else {
+        api.run(index, ir, sr, outr);
+    }
     return out;
+}
+
+const OpApi& upsample_nearest1d_backward_api() {
+    static const OpApi api("aclnnUpsampleNearest1dBackward");
+    return api;
 }
 
 Tensor upsample_nearest1d_backward_kernel(const Tensor& grad_output,
                                           const std::vector<int64_t>& output_size,
                                           const std::vector<int64_t>& input_size,
                                           std::optional<double> scales) {
-    static const OpApi api("aclnnUpsampleNearest1dBackward");
+    const OpApi& api = upsample_nearest1d_backward_api();
     if (!grad_output.device().is_privateuse1() || !is_native_float(grad_output.dtype()) ||
         grad_output.dim() != 3 || has_negative_stride(grad_output) || input_size.size() != 3 ||
         !api.valid()) {
@@ -2326,6 +2378,10 @@ Tensor upsample_nearest_exact1d_kernel(const Tensor& self,
                                     sig::_upsample_nearest_exact1d>::call(self, output_size,
                                                                           scales);
     }
+    if (output_size.size() == 1 && upsample_nearest1d_v2_api().valid() &&
+        nearest_exact_matches_nearest(self.size(2), output_size[0], scales)) {
+        return upsample_nearest1d_kernel(self, output_size, scales);
+    }
     const int index = index_of(self.device());
     const std::vector<int64_t> sizes = upsample_output_size1d(self, output_size);
     Tensor out = empty_on({self.sizes()[0], self.sizes()[1], sizes[0]}, self.dtype(), index);
@@ -2349,6 +2405,10 @@ Tensor upsample_nearest_exact1d_backward_kernel(const Tensor& grad_output,
         return cpu_fallback::Kernel<"_upsample_nearest_exact1d_backward",
                                     sig::_upsample_nearest_exact1d_backward>::call(
             grad_output, output_size, input_size, scales);
+    }
+    if (output_size.size() == 1 && upsample_nearest1d_backward_api().valid() &&
+        nearest_exact_matches_nearest(input_size[2], output_size[0], scales)) {
+        return upsample_nearest1d_backward_kernel(grad_output, output_size, input_size, scales);
     }
     const int index = index_of(grad_output.device());
     const Tensor dy = compute_operand(grad_output, grad_output.dtype());

@@ -261,8 +261,8 @@ Tensor& triu__kernel(Tensor& self, int64_t diagonal) {
 Tensor roll_kernel(const Tensor& self, const std::vector<int64_t>& shifts,
                    const std::vector<int64_t>& dims) {
     static const OpApi api("aclnnRoll");
-    if (!on_device(self) || !api.valid() || (!dims.empty() && dims.size() != shifts.size()) ||
-        self.dim() == 0) {
+    if (!on_device(self) || !api.valid() || self.dim() == 0 ||
+        shifts.size() != (dims.empty() ? 1 : dims.size())) {
         return cpu_fallback::Kernel<"roll", sig::roll>::call(self, shifts, dims);
     }
     const int64_t nd = self.dim();
@@ -275,32 +275,37 @@ Tensor roll_kernel(const Tensor& self, const std::vector<int64_t>& shifts,
         }
         axes.push_back(axis);
     }
+    const bool flatten = dims.empty();
+    if (flatten) axes.push_back(0);
     std::vector<int64_t> amounts;
     amounts.reserve(shifts.size());
     for (size_t i = 0; i < shifts.size(); ++i) {
-        const int64_t extent = dims.empty() ? self.numel() : self.size(axes[i]);
+        const int64_t extent = flatten ? self.numel() : self.size(axes[i]);
         int64_t amount = extent == 0 ? 0 : shifts[i] % extent;
         if (amount < 0) amount += extent;
-        amounts.push_back(amount);
+        // CANN may launch a separate roll (and transpose) for each axis.
+        if (amount != 0) {
+            axes[amounts.size()] = axes[i];
+            amounts.push_back(amount);
+        }
     }
+    axes.resize(amounts.size());
 
     const int index = index_of(self.device());
-    const Tensor x = dense(self);
-    // A roll over the whole tensor is a roll of the flattened view.
-    const bool flatten = dims.empty();
-    std::vector<int64_t> out_shape = x.sizes().vec();
-    Tensor base = x;
-    if (flatten) {
-        base = x.view({x.numel()});
-        out_shape = self.sizes().vec();
+    const auto out_shape = self.sizes().vec();
+    if (amounts.empty() || self.numel() == 0) {
+        Tensor out = empty_on(out_shape, self.dtype(), index);
+        strided_copy(out, self);
+        return out;
     }
-    Tensor flat = flatten ? base : x;
+    // A roll over the whole tensor is a roll of the flattened view.
+    const Tensor x = dense(self);
+    const Tensor flat = flatten ? x.view({x.numel()}) : x;
     Tensor out = empty_on(flat.sizes().vec(), self.dtype(), index);
-    if (out.numel() == 0) return empty_on(out_shape, self.dtype(), index);
     AclArgs args;
     const AclTensorRef xr = args.tensor(flat);
     const AclIntArrayRef sr = args.ints(amounts);
-    const AclIntArrayRef dr = args.ints(flatten ? std::vector<int64_t>{0} : axes);
+    const AclIntArrayRef dr = args.ints(axes);
     const AclTensorRef outr = args.tensor(out);
     api.run(index, xr, sr, dr, outr);
     return flatten ? out.view(out_shape) : out;

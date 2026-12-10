@@ -120,24 +120,32 @@ const ExecCacheApi& exec_cache_api() {
     return api;
 }
 
-void* workspace_for(int index, uint64_t nbytes) {
+void* workspace_for(int index, aclrtStream stream, uint64_t nbytes) {
     struct Scratch {
+        aclrtStream stream = nullptr;
         void* ptr = nullptr;
         size_t size = 0;
     };
-    thread_local std::array<Scratch, 64> scratch;
+    thread_local std::array<std::vector<Scratch>, 64> scratch;
     TP_CHECK(index >= 0 && index < static_cast<int>(scratch.size()), "device index ", index,
              " out of range");
-    Scratch& entry = scratch[static_cast<size_t>(index)];
-    if (static_cast<uint64_t>(entry.size) >= nbytes) return entry.ptr;
-    // Whatever the old buffer still feeds has to drain before it is freed.
-    synchronize(index);
-    void* grown = nullptr;
-    TP_ACL_CHECK(aclrtMalloc(&grown, static_cast<size_t>(nbytes), ACL_MEM_MALLOC_HUGE_FIRST));
-    if (entry.ptr != nullptr) TP_ACL_CHECK(aclrtFree(entry.ptr));
-    entry.ptr = grown;
-    entry.size = static_cast<size_t>(nbytes);
-    return entry.ptr;
+    std::vector<Scratch>& entries = scratch[static_cast<size_t>(index)];
+    for (Scratch& entry : entries) {
+        if (entry.stream != stream) continue;
+        if (static_cast<uint64_t>(entry.size) >= nbytes) return entry.ptr;
+        // Whatever the old buffer still feeds has to drain before it is freed.
+        synchronize(index);
+        void* grown = nullptr;
+        TP_ACL_CHECK(aclrtMalloc(&grown, static_cast<size_t>(nbytes), ACL_MEM_MALLOC_HUGE_FIRST));
+        if (entry.ptr != nullptr) TP_ACL_CHECK(aclrtFree(entry.ptr));
+        entry.ptr = grown;
+        entry.size = static_cast<size_t>(nbytes);
+        return entry.ptr;
+    }
+    void* first = nullptr;
+    TP_ACL_CHECK(aclrtMalloc(&first, static_cast<size_t>(nbytes), ACL_MEM_MALLOC_HUGE_FIRST));
+    entries.push_back(Scratch{stream, first, static_cast<size_t>(nbytes)});
+    return first;
 }
 
 } // namespace detail
@@ -330,6 +338,8 @@ AclTensorRef AclArgs::tensor_0d(const Tensor& t) {
     view.storage_offset = static_cast<int64_t>(t.impl()->storage_offset());
     view.storage_elems = storage_elems;
     view.ndim = 0;
+    // The descriptor must outlive this frame when the launch is pipelined.
+    view.keep = impl_;
     return view;
 }
 

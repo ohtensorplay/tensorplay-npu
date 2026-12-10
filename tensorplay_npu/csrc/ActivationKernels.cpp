@@ -3,7 +3,10 @@
 // dense floating-point operand and writes a fresh result; operands that are
 // integer, on the host, or unfavourably laid out take the host kernel.
 
+#include <dlfcn.h>
+
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "AscendOpApi.h"
@@ -20,6 +23,8 @@ namespace {
 
 namespace sig = kernel_signatures;
 
+
+
 bool native_operand(const Tensor& t) {
     return t.device().is_privateuse1() && is_native_float(t.dtype()) &&
            t.dim() <= kMaxAclDims && !has_negative_stride(t);
@@ -27,6 +32,89 @@ bool native_operand(const Tensor& t) {
 
 // A dense, contiguous copy of ``self`` in its own type.
 Tensor dense(const Tensor& self) { return compute_operand(self, self.dtype()); }
+
+// The fused Ascend C kernels live in libtp_ascendc.so, built separately under
+// ascendc/.  It is optional: when the build or the load is missing, the
+// operator falls back to the operator library.  The handle is resolved once,
+// in this order: the path in TENSORPLAY_NPU_ASCENDC_LIB, the plain library
+// name, then the directories next to this extension module.
+void* ascendc_kernel_library() {
+    static void* handle = [] () -> void* {
+        if (const char* path = std::getenv("TENSORPLAY_NPU_ASCENDC_LIB")) {
+            if (*path != '\0') {
+                if (void* h = dlopen(path, RTLD_LAZY | RTLD_LOCAL)) return h;
+            }
+        }
+        if (void* h = dlopen("libtp_ascendc.so", RTLD_LAZY | RTLD_LOCAL)) return h;
+        Dl_info info {};
+        if (dladdr(reinterpret_cast<void*>(&ascendc_kernel_library), &info) != 0 &&
+            info.dli_fname != nullptr) {
+            std::string dir(info.dli_fname);
+            const std::size_t slash = dir.find_last_of('/');
+            if (slash != std::string::npos) {
+                dir.resize(slash);
+                for (const char* sub : {"/libtp_ascendc.so", "/lib/libtp_ascendc.so"}) {
+                    if (void* h = dlopen((dir + sub).c_str(), RTLD_LAZY | RTLD_LOCAL)) return h;
+                }
+            }
+        }
+        return nullptr;
+    }();
+    return handle;
+}
+
+using PreluBackwardLaunch = int (*)(void*, const void*, const void*, const void*, void*, void*,
+                                    unsigned, unsigned, unsigned);
+
+// Both PReLU gradients in one launch.  The fused kernel walks the channels of
+// a dense NCHW operand, so it applies when the slope broadcasts along that one
+// axis and the operands are float32; anything else keeps the elementwise path.
+bool fused_prelu_backward(const Tensor& self, const Tensor& grad_output, const Tensor& weight,
+                          Tensor* grad_self, Tensor* grad_weight) {
+    void* handle = ascendc_kernel_library();
+    if (handle == nullptr) return false;
+    static PreluBackwardLaunch launch =
+        reinterpret_cast<PreluBackwardLaunch>(dlsym(handle, "tp_prelu_bwd_launch"));
+    if (launch == nullptr) return false;
+    if (self.dtype() != DType::Float32 || self.dim() < 2 || weight.dim() < 1 ||
+        weight.dim() > self.dim() || grad_output.dim() != self.dim() ||
+        grad_output.sizes() != self.sizes() || self.numel() >= (int64_t{1} << 31)) {
+        return false;
+    }
+    const int64_t channels = self.sizes()[1];
+    if (channels <= 0) return false;
+    for (int64_t d = 0; d < weight.dim(); ++d) {
+        const bool channel_axis = weight.dim() == 1 ? d == 0 : d == 1;
+        if (channel_axis) {
+            if (weight.sizes()[d] != channels) return false;
+        } else if (weight.sizes()[d] != 1) {
+            return false;
+        }
+    }
+    // One run per (sample, channel) pair: the slope axis repeats once per sample,
+    // so the flat pass over the operand must map every run back to its slope.
+    const int64_t per_channel = self.numel() / (self.sizes()[0] * channels);
+    if (per_channel <= 0) return false;
+    const int64_t runs = self.sizes()[0] * channels;
+
+    const int index = index_of(self.device());
+    const Tensor x = dense(self);
+    const Tensor g = dense(grad_output);
+    const Tensor w = weight.contiguous();
+    Tensor dx = empty_on(x.sizes().vec(), x.dtype(), index);
+    Tensor dw = empty_on(x.sizes().vec(), x.dtype(), index);
+    if (dx.numel() == 0) return false;
+    const int rc = launch(reinterpret_cast<void*>(npu::stream(index)),
+                          bytes_of(x), bytes_of(g), bytes_of(w),
+                          bytes_of(dx), bytes_of(dw),
+                          static_cast<unsigned>(channels), static_cast<unsigned>(per_channel),
+                          static_cast<unsigned>(runs));
+    if (rc != 0) return false;
+    *grad_self = std::move(dx);
+    *grad_weight = std::move(dw);
+    return true;
+}
+
 
 // One dense pass from ``self`` into a fresh result with no extra arguments.
 Tensor unary_out(const Tensor& self, const OpApi& api) {
@@ -414,6 +502,11 @@ std::tuple<Tensor, Tensor> prelu_kernel_backward(const Tensor& grad_output, cons
     // Both answers carry the broadcast shape of the three operands: the slope's
     // gradient is not reduced here, because the caller folds it onto the slope
     // shape after summing the axes that broadcast it.
+    Tensor fused_self;
+    Tensor fused_weight;
+    if (fused_prelu_backward(self, grad_output, weight, &fused_self, &fused_weight)) {
+        return {fused_self, fused_weight};
+    }
     const Tensor positive = self.gt(Scalar(0.0));
     const Tensor grad_self = Tensor::where(positive, grad_output, weight.mul(grad_output));
     const Tensor grad_weight = Tensor::where(positive, Scalar(0.0), self.mul(grad_output));

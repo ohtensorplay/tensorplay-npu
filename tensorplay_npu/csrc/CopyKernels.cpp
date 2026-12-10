@@ -36,7 +36,7 @@ Tensor host_tensor(const std::vector<int64_t>& sizes, DType dtype) {
 Tensor to_host_dense(const Tensor& src) {
     const Tensor dense = contiguous_on_device(src);
     Tensor host = host_tensor(dense.sizes().vec(), dense.dtype());
-    copy_to_host(host.data_ptr(), dense.data_ptr(),
+    copy_to_host(bytes_of(host), bytes_of(dense),
                  static_cast<size_t>(dense.numel()) * elementSize(dense.dtype()),
                  index_of(dense.device()));
     return host;
@@ -54,19 +54,19 @@ void host_to_device(Tensor& self, const Tensor& src, bool non_blocking) {
     const bool async = non_blocking && host.is_pinned();
     if (self.is_contiguous()) {
         if (async) {
-            copy_to_device_async(self.data_ptr(), host.data_ptr(), nbytes, index);
+            copy_to_device_async(bytes_of(self), bytes_of(host), nbytes, index);
             record_pinned_stream(index, const_cast<void*>(host.impl()->storage().data()));
         } else {
-            copy_to_device(self.data_ptr(), host.data_ptr(), nbytes, index);
+            copy_to_device(bytes_of(self), bytes_of(host), nbytes, index);
         }
         return;
     }
     Tensor staging = empty_on(self.sizes().vec(), self.dtype(), index);
     if (async) {
-        copy_to_device_async(staging.data_ptr(), host.data_ptr(), nbytes, index);
+        copy_to_device_async(bytes_of(staging), bytes_of(host), nbytes, index);
         record_pinned_stream(index, const_cast<void*>(host.impl()->storage().data()));
     } else {
-        copy_to_device(staging.data_ptr(), host.data_ptr(), nbytes, index);
+        copy_to_device(bytes_of(staging), bytes_of(host), nbytes, index);
     }
     strided_copy(self, staging);
 }
@@ -77,10 +77,10 @@ void device_to_host(Tensor& self, const Tensor& src, bool non_blocking) {
         self.sizes().vec() == src.sizes().vec()) {
         const size_t nbytes = static_cast<size_t>(self.numel()) * elementSize(self.dtype());
         if (non_blocking && self.is_pinned()) {
-            copy_to_host_async(self.data_ptr(), src.data_ptr(), nbytes, index);
+            copy_to_host_async(bytes_of(self), bytes_of(src), nbytes, index);
             record_pinned_stream(index, const_cast<void*>(self.impl()->storage().data()));
         } else {
-            copy_to_host(self.data_ptr(), src.data_ptr(), nbytes, index);
+            copy_to_host(bytes_of(self), bytes_of(src), nbytes, index);
         }
         return;
     }

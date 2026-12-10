@@ -368,7 +368,24 @@ def test_roll():
     close(tp.roll(d, 2, 1), tp.roll(x, 2, 1), 1e-5, "roll dim")
     close(tp.roll(d, (1, -2), (0, 1)), tp.roll(x, (1, -2), (0, 1)), 1e-5,
           "roll dims")
+    close(tp.roll(d, (3, -2), (0, 1)), tp.roll(x, (3, -2), (0, 1)), 1e-5,
+          "roll skips a whole extent")
     close(tp.roll(d, 5), tp.roll(x, 5), 1e-5, "roll flat")
+    unchanged = tp.roll(d, (3, -4), (0, 1))
+    close(unchanged, x, 1e-5, "roll copies on a no-op")
+    unchanged.zero_()
+    close(d, x, 1e-5, "roll keeps independent storage")
+
+
+@pytest.mark.parametrize("dtype,tol", DTYPES)
+@pytest.mark.parametrize("dims", [(1,), (0, 1)])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_logsumexp_strided(dtype, tol, dims, keepdim):
+    x = rand(7, 5, dtype=dtype)
+    expected = tp.logsumexp(x.transpose(0, 1), dims, keepdim)
+    actual = tp.logsumexp(x.to("npu").transpose(0, 1), dims, keepdim)
+    assert actual.dtype == expected.dtype
+    close(actual, expected, tol, "logsumexp")
 
 
 def test_diagonal_trace():
@@ -449,11 +466,26 @@ def test_upsample_nearest2d():
     close(dn.grad, hn.grad, 1e-5, "upsample_nearest2d grad")
 
 
-def test_upsample_nearest_exact2d():
+@pytest.mark.parametrize("scale_factor", [2, 1.5])
+def test_upsample_nearest_exact2d(scale_factor):
     x = rand(2, 3, 4, 4, dtype=tp.float32)
-    close(F.interpolate(x.to("npu"), scale_factor=2, mode="nearest-exact"),
-          F.interpolate(x, scale_factor=2, mode="nearest-exact"), 1e-5,
+    close(F.interpolate(x.to("npu"), scale_factor=scale_factor, mode="nearest-exact"),
+          F.interpolate(x, scale_factor=scale_factor, mode="nearest-exact"), 1e-5,
           "upsample_nearest_exact2d")
+
+
+@pytest.mark.parametrize("scale_factor", [2, 1.5])
+@pytest.mark.parametrize("shape", [(2, 3, 8), (2, 3, 8, 6)])
+def test_upsample_nearest_exact_backward(shape, scale_factor):
+    x = rand(*shape, dtype=tp.float32)
+    cpu = x.clone().requires_grad_(True)
+    npu = x.to("npu").requires_grad_(True)
+    expected = F.interpolate(cpu, scale_factor=scale_factor, mode="nearest-exact")
+    actual = F.interpolate(npu, scale_factor=scale_factor, mode="nearest-exact")
+    weights = rand(*expected.shape, seed=1, dtype=tp.float32)
+    (expected * weights).sum().backward()
+    (actual * weights.to("npu")).sum().backward()
+    close(npu.grad, cpu.grad, 1e-5, "nearest-exact backward")
 
 
 def test_upsample_bilinear2d():
@@ -1254,10 +1286,11 @@ def test_upsample_nearest1d():
     close(dn.grad, hn.grad, 1e-5, "upsample_nearest1d grad")
 
 
-def test_upsample_nearest_exact1d():
+@pytest.mark.parametrize("scale_factor", [2, 1.5])
+def test_upsample_nearest_exact1d(scale_factor):
     x = rand(2, 3, 8, dtype=tp.float32)
-    close(F.interpolate(x.to("npu"), scale_factor=2, mode="nearest-exact"),
-          F.interpolate(x, scale_factor=2, mode="nearest-exact"), 1e-5,
+    close(F.interpolate(x.to("npu"), scale_factor=scale_factor, mode="nearest-exact"),
+          F.interpolate(x, scale_factor=scale_factor, mode="nearest-exact"), 1e-5,
           "upsample_nearest_exact1d")
 
 

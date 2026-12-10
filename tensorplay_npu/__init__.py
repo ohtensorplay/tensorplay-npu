@@ -201,6 +201,7 @@ def host_call_counts() -> list[tuple[str, int]]:
     return entries
 
 
+
 def _autoload() -> None:
     """``tensorplay.backends`` entry point: load when the toolkit is present."""
     if os.path.isfile(os.path.join(ascend_home(), "include", "acl", "acl.h")):
@@ -251,7 +252,7 @@ def load_custom_ops(*paths: str, verbose: bool = False) -> list[str]:
             print(f"loading custom operators from {path}")
     entry.argtypes = [ctypes.c_char_p]
     entry.restype = ctypes.c_int
-    if entry(":".join(resolved)) != 0:
+    if entry(":".join(resolved).encode("utf-8")) != 0:
         raise RuntimeError(
             f"loading the custom operator libraries failed: {', '.join(resolved)}"
         )

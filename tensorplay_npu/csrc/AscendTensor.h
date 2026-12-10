@@ -13,6 +13,17 @@
 namespace tensorplay {
 namespace npu {
 
+// The address of the first element of ``t``, read straight from its storage.
+// ``Tensor::data_ptr()`` walks the core's device-pointer path, which costs an
+// order of magnitude more per call than the storage lookup; the arithmetic is
+// the same one that accessor performs (storage base plus element offset).
+inline void* bytes_of(const Tensor& t) {
+    const Storage& storage = t.impl()->storage();
+    return static_cast<char*>(const_cast<void*>(storage.data())) +
+           static_cast<int64_t>(t.impl()->storage_offset()) *
+               static_cast<int64_t>(t.itemsize());
+}
+
 // Allocate an uninitialised contiguous tensor on device ``index``.
 Tensor empty_on(const std::vector<int64_t>& sizes, DType dtype, int index);
 

@@ -810,28 +810,22 @@ std::tuple<Tensor, Tensor> aminmax_all_kernel(const Tensor& self) {
 }
 
 Tensor logsumexp_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim) {
-    static const OpApi api("aclnnLogSumExp");
+    const OpApi& api = logsumexp_api();
     const DType out = isIntegralType(self.dtype(), /*includeBool=*/true) ? DType::Float32
                                                                         : self.dtype();
-    if (!native_reduce(self, out, api)) {
+    if (!native_reduce(self, out, api) || self.dim() == 0) {
         return cpu_fallback::Kernel<"logsumexp", sig::logsumexp>::call(self, dim, keepdim);
     }
     const int index = index_of(self.device());
-    const Tensor x = compute_operand(self, out);
-    if (x.dim() == 0) {
-        Tensor scalar = empty_on({}, out, index);
-        strided_copy(scalar, x);
-        return keepdim ? scalar.view({1}) : scalar;
-    }
-    const ReducePlan plan = plan_reduction(x, dim, "logsumexp");
-    Tensor result = empty_on(plan.keep_shape, out, index);
-    if (result.numel() == 0) return reduction_result(result, plan, keepdim);
+    const ReducePlan plan = plan_reduction(self, dim, "logsumexp");
+    Tensor result = empty_on(keepdim ? plan.keep_shape : plan.final_shape, out, index);
     AclArgs args;
-    const AclTensorRef xr = args.tensor(x);
+    // The operator library handles the input strides and output reduction shape.
+    const AclTensorRef xr = args.tensor(self);
     const AclIntArrayRef dimsr = args.ints(plan.axes);
-    const AclTensorRef outr = args.tensor(result);
-    api.run(index, xr, dimsr, true, outr);
-    return reduction_result(result, plan, keepdim);
+    const AclTensorRef outr = result.dim() == 0 ? args.tensor_0d(result) : args.tensor(result);
+    api.run(index, xr, dimsr, keepdim, outr);
+    return result;
 }
 
 // -- norm / linalg.vector_norm / dist ---------------------------------------
