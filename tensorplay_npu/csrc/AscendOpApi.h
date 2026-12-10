@@ -460,6 +460,10 @@ public:
         if (cacheable) {
             cache.init();
             cache_live = true;
+            // The library arms its per-operator caching when the caller asks
+            // whether caching is allowed; without this question the store
+            // never engages.
+            if (cache.usable != nullptr) cache.usable(name_);
             cache_buf.append(name_);
             detail::append_args(cache_buf, args...);
             detail::append_arg(cache_buf, static_cast<uint64_t>(index));
