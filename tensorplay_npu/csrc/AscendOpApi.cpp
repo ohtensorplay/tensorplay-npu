@@ -213,31 +213,31 @@ Tensor compute_operand(const Tensor& t, DType dtype) {
 // Descriptor storage shared between the calling thread (which builds the
 // views) and the queued launch (which consumes them on the worker thread).
 struct AclArgs::AclArgsImpl {
-    std::vector<aclTensor*> tensors;
-    std::vector<aclScalar*> scalars;
-    std::vector<aclIntArray*> arrays;
-    std::vector<aclBoolArray*> bool_arrays;
-    std::vector<aclTensorList*> tensor_lists;
-    std::vector<aclScalarList*> scalar_lists;
-    std::vector<std::unique_ptr<bool[]>> bool_storage;
+    std::vector<aclTensor*> tensors_;
+    std::vector<aclScalar*> scalars_;
+    std::vector<aclIntArray*> arrays_;
+    std::vector<aclBoolArray*> bool_arrays_;
+    std::vector<aclTensorList*> tensor_lists_;
+    std::vector<aclScalarList*> scalar_lists_;
+    std::vector<std::unique_ptr<bool[]>> bool_storage_;
     // Each list's element views live in their own heap vector so a later
     // descriptor does not move them.
-    std::vector<std::unique_ptr<std::vector<AclTensorRef>>> list_storage;
-    std::vector<std::unique_ptr<std::vector<AclScalarRef>>> scalar_list_storage;
+    std::vector<std::unique_ptr<std::vector<AclTensorRef>>> list_storage_;
+    std::vector<std::unique_ptr<std::vector<AclScalarRef>>> scalar_list_storage_;
     // Owned copies of the int-array values.  The AclIntArrayRef keeps a
     // pointer for the executor-cache hash, so the buffer must outlive the
     // call even when the caller passed a temporary (``args.ints({0, 0})``).
-    std::vector<std::unique_ptr<int64_t[]>> int_storage;
+    std::vector<std::unique_ptr<int64_t[]>> int_storage_;
 
     ~AclArgsImpl() {
-        for (aclTensor* tensor : tensors) aclDestroyTensor(tensor);
-        for (aclScalar* scalar : scalars) aclDestroyScalar(scalar);
-        for (aclIntArray* array : arrays) aclDestroyIntArray(array);
-        for (aclBoolArray* array : bool_arrays) aclDestroyBoolArray(array);
+        for (aclTensor* tensor : tensors_) aclDestroyTensor(tensor);
+        for (aclScalar* scalar : scalars_) aclDestroyScalar(scalar);
+        for (aclIntArray* array : arrays_) aclDestroyIntArray(array);
+        for (aclBoolArray* array : bool_arrays_) aclDestroyBoolArray(array);
         // A list owns the element descriptors it was built from, so they are
-        // not in ``tensors`` and are released with the list.
-        for (aclTensorList* list : tensor_lists) aclDestroyTensorList(list);
-        for (aclScalarList* list : scalar_lists) aclDestroyScalarList(list);
+        // not in ``tensors_`` and are released with the list.
+        for (aclTensorList* list : tensor_lists_) aclDestroyTensorList(list);
+        for (aclScalarList* list : scalar_lists_) aclDestroyScalarList(list);
     }
 };
 

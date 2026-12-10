@@ -148,7 +148,7 @@ struct AclMaybeScalarRef {
 // Owns the acl descriptors created for one launch.
 class AclArgs {
 public:
-    AclArgs() = default;
+    AclArgs();
     AclArgs(const AclArgs&) = delete;
     AclArgs& operator=(const AclArgs&) = delete;
     ~AclArgs();
