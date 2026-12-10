@@ -1,0 +1,1178 @@
+name,family,variant,tp_status,torch_status,tp_ms,torch_ms,speedup,parity,reason
+bitwise_not_,LogicalKernels,0,tp measured,torch measured,0.08647706514845292,0.040569001187880836,0.4691301805656458,pass,
+upsample_bicubic2d_backward,ConvPoolKernels,0,tp measured,torch measured,0.08695456199347973,0.041388836689293385,0.47598234917676796,pass,
+bitwise_not,LogicalKernels,0,tp measured,torch measured,0.08682156136880319,0.04182916600257158,0.48178315781362674,pass,
+__lshift__.Tensor,BinaryKernels,0,tp measured,torch measured,0.08687088266015053,0.042477017268538475,0.48896725770260374,pass,
+cumprod_,IndexKernels,0,tp measured,torch measured,0.08690406878789265,0.04387720643232266,0.5048924295985963,pass,
+_prelu_kernel_backward,ActivationKernels,0,tp measured,torch measured,0.05436087182412545,0.028091614755491417,0.5167616672222742,pass,
+cumprod,IndexKernels,0,tp measured,torch measured,0.08685689729948838,0.04577656121303638,0.5270342671255657,pass,
+_foreach_addcdiv.Scalar,ForeachKernels,0,tp measured,torch measured,0.0670237544303139,0.036734420185287796,0.5480806095916545,pass,
+_foreach_addcmul.Scalar,ForeachKernels,0,tp measured,torch measured,0.06700806164493163,0.03694810438901186,0.5513978987303918,pass,
+bucketize.Tensor,IndexKernels,4,tp measured,torch measured,0.08601838101943333,0.048322114162147045,0.5617649808036969,pass,
+slogdet,MatmulKernels,3,tp measured,torch measured,0.08646571853508551,0.050142655769983925,0.5799137116941595,pass,
+_foreach_mul_.Scalar,ForeachKernels,0,tp measured,torch measured,0.036876097631951175,0.021597013498346012,0.5856642889358593,pass,
+_foreach_maximum_.Scalar,ForeachKernels,0,tp measured,torch measured,0.036772930373748146,0.021592519866923492,0.5871851834342305,pass,
+_foreach_sub_.List,ForeachKernels,0,tp measured,torch measured,0.03672041154156128,0.021589011885225773,0.587929464265145,pass,
+_foreach_div_.Scalar,ForeachKernels,0,tp measured,torch measured,0.03668608454366525,0.02165051798025767,0.5901561382078906,pass,
+_foreach_clamp_min_.Scalar,ForeachKernels,0,tp measured,torch measured,0.03674308148523172,0.02189451673378547,0.5958813427933531,pass,
+cummax,IndexKernels,0,tp measured,torch measured,0.08590704916665952,0.051302315356830754,0.5971840012488888,pass,
+_foreach_lerp.List,ForeachKernels,0,tp measured,torch measured,0.08216214676698048,0.0518433361624678,0.6309880912617868,pass,
+_foreach_pow.List,ForeachKernels,0,tp measured,torch measured,0.08244949858635664,0.05204849876463413,0.6312773231740051,pass,
+_foreach_div.List,ForeachKernels,0,tp measured,torch measured,0.08216615145405133,0.05188200157135725,0.6314279134805348,pass,
+_foreach_mul.List,ForeachKernels,0,tp measured,torch measured,0.08211948443204165,0.05188349944849809,0.6318049827922936,pass,
+diag_embed,ShapeKernels,0,tp measured,torch measured,0.09353549685329199,0.06105448895444473,0.6527413763590428,pass,
+bucketize.Scalar,IndexKernels,4,tp measured,torch measured,0.0869942285741369,0.05784875247627497,0.6649723024668928,pass,
+searchsorted.Scalar,IndexKernels,0,tp measured,torch measured,0.08665904557953279,0.058281770907342434,0.672541112328007,pass,
+_foreach_addcmul_.ScalarList,ForeachKernels,0,tp measured,torch measured,0.049945300755401455,0.03466821896533171,0.6941237401915621,pass,
+_foreach_addcdiv_.ScalarList,ForeachKernels,0,tp measured,torch measured,0.04978963018705448,0.034564066057403885,0.6942021044854174,pass,
+_foreach_add_.Tensor,ForeachKernels,0,tp measured,torch measured,0.04974280018359423,0.034902733750641346,0.7016640322181277,pass,
+_foreach_maximum_.List,ForeachKernels,0,tp measured,torch measured,0.052128018190463386,0.03677774996807178,0.7055274925989825,pass,
+_foreach_clamp_min_.List,ForeachKernels,0,tp measured,torch measured,0.05201600336780151,0.036728413154681526,0.7060983308344068,pass,
+_foreach_lerp_.List,ForeachKernels,0,tp measured,torch measured,0.05188883903125922,0.036737602204084396,0.7080058619533324,pass,
+_foreach_addcdiv_.Scalar,ForeachKernels,0,tp measured,torch measured,0.051848667984207474,0.03675091235587994,0.7088111186785716,pass,
+_foreach_mul_.List,ForeachKernels,0,tp measured,torch measured,0.05208283352355162,0.03691758029162884,0.7088243437242114,pass,
+_foreach_div_.List,ForeachKernels,0,tp measured,torch measured,0.05232918386658033,0.03709926580389341,0.7089593810307177,pass,
+_foreach_mul.Scalar,ForeachKernels,0,tp measured,torch measured,0.05184783755491177,0.03676891792565584,0.709169748626721,pass,
+_foreach_minimum_.List,ForeachKernels,0,tp measured,torch measured,0.05209899973124266,0.03699827163169781,0.710153204909052,pass,
+_foreach_div.Scalar,ForeachKernels,0,tp measured,torch measured,0.051884500620265804,0.03689158086975416,0.711032782983836,pass,
+_foreach_addcmul_.Scalar,ForeachKernels,0,tp measured,torch measured,0.05186366227765878,0.03697626913587252,0.7129513711915543,pass,
+_foreach_clamp_max_.List,ForeachKernels,0,tp measured,torch measured,0.051887830098470054,0.037063417645792164,0.7142988553472966,pass,
+isnan,LogicalKernels,0,tp measured,torch measured,0.028331950306892395,0.021639497329791386,0.7637842469505914,pass,
+rsub.Scalar,BinaryKernels,0,tp measured,torch measured,0.028088952725132305,0.021585853149493534,0.7684819494953905,pass,
+_foreach_clamp_max.List,ForeachKernels,0,tp measured,torch measured,0.06702024644861619,0.051840332647164665,0.7735025666745373,pass,
+_foreach_clamp_min.List,ForeachKernels,0,tp measured,torch measured,0.0670417444780469,0.05189382936805487,0.7740524918030396,pass,
+_foreach_minimum.List,ForeachKernels,0,tp measured,torch measured,0.06702456933756669,0.05191716675957044,0.7745990354386555,pass,
+_foreach_maximum.List,ForeachKernels,0,tp measured,torch measured,0.06710724749912818,0.052016996778547764,0.775132325002952,pass,
+logcumsumexp,IndexKernels,0,tp measured,torch measured,0.08025379696240027,0.06557188462466002,0.8170564771580978,pass,
+triplet_margin_loss,LossKernels,0,tp measured,torch measured,0.1149418530985713,0.09543119619290034,0.8302562871599164,pass,
+rrelu_with_noise_,ActivationKernels,0,tp measured,torch measured,0.043347012251615524,0.037180252062777676,0.8577350578849177,pass,
+lgamma_,UnaryKernels,0,tp measured,torch measured,0.08650137266765039,0.07559770407776038,0.873948028180046,pass,
+conv_transpose1d,ConvPoolKernels,0,tp measured,torch measured,0.04690110217779875,0.041218497790396214,0.8788385747128035,pass,
+digamma_,UnaryKernels,0,tp measured,torch measured,0.08641970343887806,0.07641504829128583,0.8842317810698319,pass,
+embedding_renorm_,NormalizationKernels,0,tp measured,torch measured,0.08461051620543003,0.07734473329037428,0.9141267156742692,pass,
+_adaptive_avg_pool2d,ConvPoolKernels,0,tp measured,torch measured,0.038110604509711266,0.03484804959346851,0.9143924648214017,pass,
+index_fill.Scalar,IndexKernels,0,tp measured,torch measured,0.09339433163404465,0.08664406680812438,0.9277229708932397,pass,
+index_fill.int_Scalar,IndexKernels,0,tp measured,torch measured,0.09379951904217403,0.08734990066538255,0.9312403896880153,pass,
+_foreach_clamp_max_.Scalar,ForeachKernels,0,tp measured,torch measured,0.036751083098351955,0.03457223065197468,0.9407132453607882,pass,
+_foreach_minimum_.Scalar,ForeachKernels,0,tp measured,torch measured,0.036717431309322514,0.03461738427480062,0.9428051756444985,pass,
+_foreach_minimum.Scalar,ForeachKernels,0,tp measured,torch measured,0.03674026423444351,0.03468071420987447,0.9439429719006148,pass,
+_foreach_clamp_max.Scalar,ForeachKernels,0,tp measured,torch measured,0.03674425339947144,0.034745573066174984,0.9456056349392254,pass,
+lgamma,UnaryKernels,0,tp measured,torch measured,0.08731573664893706,0.0837549955273668,0.9592199383727743,pass,
+digamma,UnaryKernels,0,tp measured,torch measured,0.08660605332503717,0.0835651842256387,0.9648884924014962,pass,
+_adaptive_avg_pool2d_backward,ConvPoolKernels,0,tp measured,torch measured,0.04650324893494447,0.04501071913788716,0.967904827485381,pass,
+sort,IndexKernels,0,tp measured,torch measured,0.02904446640362342,0.028272951021790504,0.9734367513897013,pass,
+subtract_.Tensor,BinaryKernels,0,tp measured,torch measured,0.02193635640045007,0.021382685129841168,0.9747601078090825,pass,
+matmul,MatmulKernels,0,tp measured,torch measured,0.022140184106926124,0.021581848462422688,0.974781797576436,pass,
+le.Scalar,BinaryKernels,0,tp measured,torch measured,0.022131181322038174,0.021585348683098953,0.9753364887758756,pass,
+concatenate,IndexKernels,0,tp measured,torch measured,0.022033019922673702,0.021565348530809086,0.9787740675810244,pass,
+div.Scalar_mode,BinaryKernels,0,tp measured,torch measured,0.028548110276460648,0.027949782088398933,0.9790414082659942,pass,
+arccosh_,UnaryKernels,0,tp measured,torch measured,0.022098678164184093,0.021662345776955288,0.9802552721032889,pass,
+_foreach_pow.ScalarList,ForeachKernels,0,tp measured,torch measured,0.0529875202725331,0.05194983289887508,0.9804163816626852,pass,
+sort.stable,IndexKernels,0,tp measured,torch measured,0.029001804068684578,0.028434783841172855,0.9804487946277806,pass,
+acosh_,UnaryKernels,0,tp measured,torch measured,0.022134014094869297,0.021714003135760624,0.9810241848898962,pass,
+not_equal.Tensor,BinaryKernels,0,tp measured,torch measured,0.022060354240238667,0.021675019524991512,0.9825327050032454,pass,
+_cummax_helper,IndexKernels,0,tp measured,torch measured,0.04646808374673128,0.04566956777125597,0.9828158187062861,pass,
+relu6,ActivationKernels,0,tp measured,torch measured,0.02197534777224064,0.021601181166867416,0.9829733477143934,pass,
+embedding_backward,ConvPoolKernels,5,tp measured,torch measured,0.03515572752803564,0.03456238191574812,0.9831223628691983,pass,
+divide.Scalar,BinaryKernels,0,tp measured,torch measured,0.02199518494307995,0.021625504208107788,0.9831926516676793,pass,
+pow_.Scalar,BinaryKernels,0,tp measured,torch measured,0.022088177502155304,0.021723518148064613,0.9834907450352068,pass,
+multiply_.Scalar,BinaryKernels,0,tp measured,torch measured,0.022043520584702492,0.021680669548610847,0.9835393337149851,pass,
+aminmax,ReduceKernels,0,tp measured,torch measured,0.02856478871156772,0.02810476968685786,0.9838955915496211,pass,
+sigmoid_,UnaryKernels,0,tp measured,torch measured,0.02190818389256795,0.02156151458621025,0.9841762645385087,pass,
+masked_fill_.Scalar,LogicalKernels,0,tp measured,torch measured,0.02198036139210065,0.021635678907235462,0.9843186161175193,pass,
+fake_quantize_per_channel_affine_cachemask_backward,FakeQuantKernels,0,tp measured,torch measured,0.028586286740998428,0.028141634538769722,0.9844452619447427,pass,
+isfinite,LogicalKernels,0,tp measured,torch measured,0.021985848434269428,0.0216501842563351,0.9847327166409858,pass,
+true_divide_.Tensor,BinaryKernels,0,tp measured,torch measured,0.0223310353855292,0.021991017274558544,0.9847737417857931,pass,
+sinh_,UnaryKernels,0,tp measured,torch measured,0.022269195566574734,0.021936519381900627,0.9850611494393878,pass,
+isposinf,LogicalKernels,0,tp measured,torch measured,0.021936527142922085,0.02162282665570577,0.9856996285158321,pass,
+logical_xor,LogicalKernels,0,tp measured,torch measured,0.021901843138039112,0.021588678161303203,0.9857014327624325,pass,
+acos_,UnaryKernels,0,tp measured,torch measured,0.02206535233805577,0.02175601354489724,0.9859807906794663,pass,
+mul.Tensor,BinaryKernels,0,tp measured,torch measured,0.022055511362850666,0.0217536852384607,0.9863151608945079,pass,
+arctanh_,UnaryKernels,0,tp measured,torch measured,0.02203168502698342,0.021731519761184852,0.9863757463203137,pass,
+gather,IndexKernels,0,tp measured,torch measured,0.021957512944936752,0.021664185139040153,0.9866411188447352,pass,
+upsample_linear1d_backward,ConvPoolKernels,0,tp measured,torch measured,0.04381603406121334,0.043254198196033634,0.9871773911715792,pass,
+bitwise_xor_.Scalar,BinaryKernels,0,tp measured,torch measured,0.021872521998981636,0.021595018915832043,0.9873127075532253,pass,
+fake_quantize_per_tensor_affine_cachemask_backward,FakeQuantKernels,0,tp measured,torch measured,0.028536453222235043,0.02818445209413767,0.9876648606133329,pass,
+sub.Scalar,BinaryKernels,0,tp measured,torch measured,0.02189185470342636,0.021622353233397007,0.9876894181109664,pass,
+celu,ActivationKernels,0,tp measured,torch measured,0.021832498411337536,0.021564518101513386,0.987725623299027,pass,
+add.Scalar,BinaryKernels,0,tp measured,torch measured,0.0221685195962588,0.021901517175137997,0.9879557847802402,pass,
+bitwise_or_.Tensor,BinaryKernels,0,tp measured,torch measured,0.02191267752399047,0.021649353827039402,0.9879830433016332,pass,
+log2_,UnaryKernels,0,tp measured,torch measured,0.02202118436495463,0.021757519183059532,0.9880267483562462,pass,
+asin_,UnaryKernels,0,tp measured,torch measured,0.022223017488916714,0.021960345717767876,0.9881801932937396,pass,
+lerp_.Tensor,BinaryKernels,3,tp measured,torch measured,0.021727848798036575,0.021476166633268196,0.9884166091586977,pass,
+arccos_,UnaryKernels,0,tp measured,torch measured,0.022119182782868545,0.021866685710847378,0.9885847015913839,pass,
+xlogy_.Scalar_Other,BinaryKernels,0,tp measured,torch measured,0.02201551105827093,0.021772016771137714,0.9889398757771858,pass,
+elu_backward,ActivationKernels,0,tp measured,torch measured,0.021851520674924057,0.021614173116783302,0.9891381674679911,pass,
+rsub.Tensor,BinaryKernels,0,tp measured,torch measured,0.02187785382072131,0.021641018489996593,0.9891746543026811,pass,
+exp2,UnaryKernels,0,tp measured,torch measured,0.021982014489670593,0.021747018521030743,0.9893096254326338,pass,
+hardswish,ActivationKernels,0,tp measured,torch measured,0.021791512457032997,0.021566683426499367,0.9896827248233948,pass,
+divide.Tensor,BinaryKernels,0,tp measured,torch measured,0.02189634833484888,0.021671682285765808,0.9897395654450059,pass,
+leaky_relu_,ActivationKernels,0,tp measured,torch measured,0.021592496583859127,0.02137500171860059,0.9899272942147357,pass,
+zeros_like,CopyKernels,0,tp measured,torch measured,0.021993019618093967,0.021773848372201126,0.9900345086896333,pass,
+unique_dim_consecutive,SelectKernels,0,tp measured,torch measured,0.9243220478917161,0.9153248198951284,0.9902661328731588,pass,
+atan,UnaryKernels,0,tp measured,torch measured,0.021834516276915867,0.02162517048418522,0.9904121625560364,pass,
+var,ReduceKernels,0,tp measured,torch measured,0.03506488477190336,0.03473105219503244,0.9904795758194417,pass,
+hardtanh_,ActivationKernels,0,tp measured,torch measured,0.021759684508045513,0.02155283000320196,0.9904936808818589,pass,
+less.Tensor,BinaryKernels,0,tp measured,torch measured,0.02190718272080024,0.021705683320760727,0.990802130853266,pass,
+full_like,CopyKernels,0,tp measured,torch measured,0.021822013271351654,0.021625348987678688,0.9909878029479915,pass,
+logical_and_,LogicalKernels,0,tp measured,torch measured,0.02181235079964002,0.021615996956825256,0.9909980430528377,pass,
+pow.Scalar,BinaryKernels,0,tp measured,torch measured,0.02179217990487814,0.0216010104243954,0.9912276109449727,pass,
+avg_pool1d,ConvPoolKernels,0,tp measured,torch measured,0.034892240849634014,0.03458654973655939,0.9912389945262622,pass,
+conv_transpose2d,ConvPoolKernels,0,tp measured,torch measured,0.04135766842712959,0.04099981548885504,0.9913473618827167,pass,
+arcsin_,UnaryKernels,0,tp measured,torch measured,0.022153362321356933,0.021963512214521568,0.9914301899602689,pass,
+pow.Tensor_Scalar,BinaryKernels,0,tp measured,torch measured,0.021816184744238853,0.021629345913728077,0.9914357696957019,pass,
+subtract.Tensor,BinaryKernels,0,tp measured,torch measured,0.0218095180268089,0.021626497618854046,0.9916082323447094,pass,
+index_fill.int_Tensor,IndexKernels,0,tp measured,torch measured,0.9228073138122758,0.9151643685375651,0.9917177235590642,pass,
+index_fill.Tensor,IndexKernels,0,tp measured,torch measured,0.9224768184746305,0.9149286973600587,0.9918175492723459,pass,
+silu_,UnaryKernels,0,tp measured,torch measured,0.021463516168296337,0.021290328974525135,0.9919310893698295,pass,
+tanh,UnaryKernels,0,tp measured,torch measured,0.02180251758545637,0.021626839103798073,0.9919422846022384,pass,
+topk,IndexKernels,0,tp measured,torch measured,0.04284720246990522,0.042508356273174286,0.9920917544857466,pass,
+softplus_backward,ActivationKernels,0,tp measured,torch measured,0.021751186189552147,0.02158001686135928,0.9921305750085903,pass,
+divide_.Tensor,BinaryKernels,0,tp measured,torch measured,0.022065523080527782,0.021892180666327477,0.9921441964657853,pass,
+masked_fill_,LogicalKernels,0,tp measured,torch measured,0.02171633920321862,0.02154634955028693,0.9921722693985874,pass,
+upsample_nearest2d_backward,ConvPoolKernels,0,tp measured,torch measured,0.04140233310560385,0.04108114323268334,0.9922422277000366,pass,
+add_.Tensor,BinaryKernels,0,tp measured,torch measured,0.021700685222943623,0.021532829850912094,0.9922649736491242,pass,
+conv2d,ConvPoolKernels,0,tp measured,torch measured,0.04172716289758682,0.04142233325789372,0.9926946952889832,pass,
+exp_,UnaryKernels,0,tp measured,torch measured,0.021817682621379692,0.021659000776708126,0.9927269157121174,pass,
+nan_to_num,UnaryKernels,0,tp measured,torch measured,0.021916682211061318,0.02175734844058752,0.9927300232334718,pass,
+atanh_,UnaryKernels,0,tp measured,torch measured,0.022076512686908245,0.021918855297068756,0.9928585917497295,pass,
+leaky_relu_backward,ActivationKernels,0,tp measured,torch measured,0.021716517706712086,0.021562019052604835,0.9928856616795657,pass,
+inverse,MatmulKernels,3,tp measured,torch measured,0.08706456671158473,0.08645254808167617,0.9929705200057336,pass,
+channel_shuffle,ShapeKernels,3,tp measured,torch measured,0.021780352108180523,0.02162918293227752,0.9930593786935967,pass,
+multiply_.Tensor,BinaryKernels,0,tp measured,torch measured,0.022006019329031307,0.02185367823888858,0.9930772990850848,pass,
+adaptive_avg_pool1d,ConvPoolKernels,0,tp measured,torch measured,0.035020235615472,0.034782569855451584,0.993213473414913,pass,
+sgn,UnaryKernels,0,tp measured,torch measured,0.021833848829070728,0.021686187634865444,0.9932370515449992,pass,
+fill_diagonal_,ShapeKernels,0,tp measured,torch measured,0.08652521452556054,0.0859577131147186,0.9934412019206922,pass,
+hardsigmoid_,ActivationKernels,0,tp measured,torch measured,0.02169817841301362,0.02155816958596309,0.9935474386657933,pass,
+ge.Scalar,BinaryKernels,0,tp measured,torch measured,0.021746684797108173,0.02160866279155016,0.9936531932639053,pass,
+relu6_,ActivationKernels,0,tp measured,torch measured,0.021821012099583943,0.021682850395639736,0.993668409910884,pass,
+ne.Scalar,BinaryKernels,0,tp measured,torch measured,0.02174684777855873,0.02160999768724044,0.9937071297545377,pass,
+greater_equal.Tensor,BinaryKernels,0,tp measured,torch measured,0.02172717358916998,0.021595849345127743,0.9939557603522027,pass,
+concat,IndexKernels,0,tp measured,torch measured,0.021777348592877388,0.02165383193641901,0.9943282050185496,pass,
+tril_,ShapeKernels,0,tp measured,torch measured,0.021748011931777,0.021625348987678688,0.9943598088651457,pass,
+greater,BinaryKernels,0,tp measured,torch measured,0.021706017044683296,0.02158401378740867,0.9943792886081553,pass,
+maximum,BinaryKernels,0,tp measured,torch measured,0.021701011185844738,0.02158018760383129,0.994432352438385,pass,
+conv1d,ConvPoolKernels,0,tp measured,torch measured,0.041432996901373066,0.04120298350850741,0.9944485456021156,pass,
+lerp_.Scalar,BinaryKernels,0,tp measured,torch measured,0.021761516109108925,0.021641856680313747,0.994501328483033,pass,
+xlogy.Scalar_Other,BinaryKernels,0,tp measured,torch measured,0.02205168517927329,0.02193502150475979,0.994709534733284,pass,
+remainder_.Tensor,BinaryKernels,0,tp measured,torch measured,0.02207502257078886,0.021959678269922733,0.9947748954504464,pass,
+bitwise_or.Tensor,BinaryKernels,0,tp measured,torch measured,0.021697829167048138,0.02158501495917638,0.9948006684446071,pass,
+mm,MatmulKernels,0,tp measured,torch measured,0.021656850973765056,0.02154768444597721,0.9949592612554757,pass,
+sinh,UnaryKernels,0,tp measured,torch measured,0.021772684218982857,0.021663665150602657,0.9949928512587737,pass,
+conv3d,ConvPoolKernels,0,tp measured,torch measured,0.04831543192267418,0.04807860435297092,0.9950983037866186,pass,
+log1p,UnaryKernels,0,tp measured,torch measured,0.022045033983886242,0.02194018258402745,0.995243763292203,pass,
+cat,IndexKernels,0,tp measured,torch measured,0.021816852192083996,0.02171434462070465,0.9953014499765215,pass,
+sum,ReduceKernels,0,tp measured,torch measured,0.021707328657309215,0.02160566703726848,0.9953167143850054,pass,
+atanh,UnaryKernels,0,tp measured,torch measured,0.022044537278513115,0.02194151747971773,0.9953267425170318,pass,
+cosh_,UnaryKernels,0,tp measured,torch measured,0.022013182751834393,0.021912017837166786,0.9954043485756654,pass,
+logit_,UnaryKernels,0,tp measured,torch measured,0.022155869131286938,0.02205501465747754,0.9954479567823868,pass,
+sub_.Tensor,BinaryKernels,0,tp measured,torch measured,0.021594677430888016,0.021496849755446117,0.9954698246475323,pass,
+logical_or,LogicalKernels,0,tp measured,torch measured,0.021684014548858006,0.021586016130944092,0.9954806146392724,pass,
+nanmedian,SelectKernels,0,tp measured,torch measured,0.06342884929229815,0.06314318937559922,0.995496372393853,pass,
+xlogy_.Tensor,BinaryKernels,0,tp measured,torch measured,0.022115185856819153,0.022016519991060097,0.995538546842977,pass,
+arctanh,UnaryKernels,0,tp measured,torch measured,0.022003186556200188,0.021909681769708794,0.9957503979592881,pass,
+bitwise_or.Scalar_Tensor,BinaryKernels,0,tp measured,torch measured,0.02166684716939926,0.021575515468915302,0.9957847258639019,pass,
+clamp_max,BinaryKernels,0,tp measured,torch measured,0.02167150378227234,0.021582011443873245,0.9958705062972003,pass,
+clamp_max.Tensor,BinaryKernels,0,tp measured,torch measured,0.02170884981751442,0.021624852282305557,0.9961307238331395,pass,
+rsqrt_,UnaryKernels,0,tp measured,torch measured,0.02198901493102312,0.02190468367189169,0.9961648459744118,pass,
+_foreach_lerp.Scalar,ForeachKernels,0,tp measured,torch measured,0.052104502295454345,0.05190683684001366,0.9962063651559353,pass,
+negative_,UnaryKernels,0,tp measured,torch measured,0.021495514859755833,0.021416678403814633,0.9963324229982136,pass,
+_foreach_pow_.Scalar,ForeachKernels,0,tp measured,torch measured,0.022194689760605495,0.022114021703600883,0.9963654343505268,pass,
+nanmedian.dim,SelectKernels,0,tp measured,torch measured,0.07722307151804368,0.07694339534888665,0.9963783340437102,pass,
+_upsample_nearest_exact3d,ConvPoolKernels,0,tp measured,torch measured,0.03693224862217903,0.03680142884453138,0.9964578442275218,pass,
+sigmoid,UnaryKernels,0,tp measured,torch measured,0.021671682285765808,0.02159501115481059,0.9964621513944223,pass,
+greater_equal.Scalar,BinaryKernels,0,tp measured,torch measured,0.02168267189214627,0.02160784788429737,0.9965491334176393,pass,
+argsort,IndexKernels,0,tp measured,torch measured,0.028787801663080852,0.02868879431237777,0.9965607880774705,pass,
+_foreach_mul_.Tensor,ForeachKernels,0,tp measured,torch measured,0.034726232600708805,0.03460989488909642,0.996649860842952,pass,
+index_copy_,IndexKernels,0,tp measured,torch measured,0.05642041408767303,0.05623489463080963,0.9967118380844366,pass,
+clamp_min.Tensor,BinaryKernels,0,tp measured,torch measured,0.021669850684702396,0.021601336387296517,0.9968382662897513,pass,
+absolute,UnaryKernels,0,tp measured,torch measured,0.021686350616316002,0.021618666748205822,0.9968789645935514,pass,
+xlogy_,BinaryKernels,0,tp measured,torch measured,0.021991684722403686,0.021923519670963287,0.996900417030308,pass,
+searchsorted.Tensor,IndexKernels,0,tp measured,torch measured,0.08704790379852057,0.08677923275778691,0.9969135265869755,pass,
+__rshift__.Tensor,BinaryKernels,0,tp measured,torch measured,0.08692921449740727,0.08666471888621648,0.9969573449763695,pass,
+sin,UnaryKernels,0,tp measured,torch measured,0.02167333538333575,0.021608849056065083,0.9970246237540231,pass,
+_foreach_neg,ForeachKernels,0,tp measured,torch measured,0.03688558160016934,0.03677674879630407,0.9970494486153156,pass,
+_foreach_lerp_.ScalarList,ForeachKernels,0,tp measured,torch measured,0.03467854888488849,0.03458321249733368,0.9972508541844912,pass,
+_foreach_sub_.ScalarList,ForeachKernels,0,tp measured,torch measured,0.03693342053641876,0.0368340794617931,0.9973102660630174,pass,
+masked_scatter_,LogicalKernels,0,tp measured,torch measured,0.022233013684550922,0.02217401439944903,0.9973463208389564,pass,
+silu_backward,UnaryKernels,0,tp measured,torch measured,0.0216454965993762,0.0215893533701698,0.9974062397252637,pass,
+div.Scalar,BinaryKernels,0,tp measured,torch measured,0.021680351346731186,0.021624332293868065,0.9974161372217998,pass,
+clamp.Tensor,BinaryKernels,0,tp measured,torch measured,0.021633684324721496,0.021577836014330387,0.9974184558879188,pass,
+glu_backward,ActivationKernels,0,tp measured,torch measured,0.060632964596152306,0.06047779849419991,0.9974408953448691,pass,
+scatter.value,IndexKernels,0,tp measured,torch measured,0.07160698684553306,0.07142415270209312,0.9974466996658533,pass,
+scatter_.value,IndexKernels,0,tp measured,torch measured,0.06500155044098695,0.06484419573098421,0.9975792160504603,pass,
+logical_xor_,LogicalKernels,0,tp measured,torch measured,0.02158068430920442,0.021529166648785274,0.9976127883768184,pass,
+all,LogicalKernels,0,tp measured,torch measured,0.028293121916552384,0.028226136540373165,0.9976324501630897,pass,
+divide.Tensor_mode,BinaryKernels,0,tp measured,torch measured,0.028104948190351326,0.028038443997502327,0.9976337194290993,pass,
+pow.Tensor_Tensor,BinaryKernels,0,tp measured,torch measured,0.02166218279550473,0.021611348104973633,0.9976532978688719,pass,
+div.Tensor_mode,BinaryKernels,0,tp measured,torch measured,0.028223451226949692,0.028158266407748062,0.9976904022588355,pass,
+conv_transpose3d,ConvPoolKernels,0,tp measured,torch measured,0.05441988663127025,0.054295865508417286,0.9977210330537201,pass,
+erf,UnaryKernels,0,tp measured,torch measured,0.02164968755096197,0.021601181166867416,0.9977594880304681,pass,
+clamp_min_,BinaryKernels,0,tp measured,torch measured,0.021684014548858006,0.02163685082147519,0.9978249540795803,pass,
+upsample_trilinear3d_backward,ConvPoolKernels,0,tp measured,torch measured,0.1522152762239178,0.15190926690896353,0.9979896280941991,pass,
+atan_,UnaryKernels,0,tp measured,torch measured,0.021552519562343758,0.021509849466383457,0.9980201806180076,pass,
+bitwise_and_.Scalar,BinaryKernels,0,tp measured,torch measured,0.021649997991820175,0.021607188197473686,0.9980226421100518,pass,
+bitwise_and.Tensor,BinaryKernels,0,tp measured,torch measured,0.021637332004805405,0.021595189658304054,0.9980523316602994,pass,
+trace,ShapeKernels,0,tp measured,torch measured,0.028189776154855888,0.028135115280747414,0.9980609681393636,pass,
+trapezoid,MiscKernels,0,tp measured,torch measured,0.07375701485822599,0.0736191791171829,0.9981312185517807,pass,
+prelu,ActivationKernels,0,tp measured,torch measured,0.021676851126054924,0.021636680079003174,0.9981468227641483,pass,
+median.dim,SelectKernels,0,tp measured,torch measured,0.09751755278557539,0.09734873504688342,0.9982688476702941,pass,
+max,ReduceKernels,0,tp measured,torch measured,0.021669183236857254,0.021633350600798924,0.9983463780952582,pass,
+arcsin,UnaryKernels,0,tp measured,torch measured,0.022028852254152298,0.021992515151699383,0.9983504768185975,pass,
+asin,UnaryKernels,0,tp measured,torch measured,0.02205385050425927,0.022017528923849266,0.9983530503934908,pass,
+bitwise_and.Scalar_Tensor,BinaryKernels,0,tp measured,torch measured,0.021644332446157932,0.02161050991465648,0.9984373492882911,pass,
+kthvalue,SelectKernels,0,tp measured,torch measured,0.042843849708636604,0.04278201765070359,0.9985568043405644,pass,
+clamp_.Tensor,BinaryKernels,0,tp measured,torch measured,0.021665000046292942,0.021635849649707477,0.998654493583052,pass,
+index_copy,IndexKernels,0,tp measured,torch measured,0.05644607978562514,0.05637106951326132,0.9986711163530099,pass,
+softplus,ActivationKernels,0,tp measured,torch measured,0.021631332735220592,0.021602849786480267,0.9986832550222877,pass,
+zero_,CopyKernels,0,tp measured,torch measured,0.021523679606616497,0.02149785092721383,0.9987999877402595,pass,
+bitwise_or.Scalar,BinaryKernels,0,tp measured,torch measured,0.021627498790621758,0.021602182338635128,0.9988294322782435,pass,
+leaky_relu,ActivationKernels,0,tp measured,torch measured,0.021648833838601906,0.021623501864572365,0.998829868887239,pass,
+_foreach_minimum.ScalarList,ForeachKernels,0,tp measured,torch measured,0.051913666538894176,0.05185350310057402,0.9988410867054616,pass,
+_adaptive_avg_pool3d_backward,ConvPoolKernels,0,tp measured,torch measured,0.03485290023187796,0.03481256620337566,0.9988427353754219,pass,
+addcmul_,BinaryKernels,0,tp measured,torch measured,0.021593513277669747,0.02156868577003479,0.9988502330623229,pass,
+amin,ReduceKernels,0,tp measured,torch measured,0.021626668361326058,0.021601848614712555,0.9988523545930039,pass,
+softshrink_backward,ActivationKernels,0,tp measured,torch measured,0.021591014228761196,0.02156735087434451,0.9989040183955247,pass,
+bitwise_xor.Scalar_Tensor,BinaryKernels,0,tp measured,torch measured,0.021588181455930073,0.021565852997203667,0.9989657091417363,pass,
+cumulative_trapezoid,MiscKernels,0,tp measured,torch measured,0.08028062681357066,0.08019795641303062,0.9989702322487838,pass,
+bitwise_xor_.Tensor,BinaryKernels,0,tp measured,torch measured,0.021798179174462955,0.02177585071573655,0.9989756732180382,pass,
+clamp_max_.Tensor,BinaryKernels,0,tp measured,torch measured,0.021543338273962338,0.021521661741038162,0.9989938173625406,pass,
+convolution,ConvPoolKernels,0,tp measured,torch measured,0.04119515263785919,0.041155501579244934,0.9990374824202541,pass,
+hardshrink,ActivationKernels,0,tp measured,torch measured,0.021609353522459667,0.021589182627697785,0.9990665664874742,pass,
+_foreach_add.Tensor,ForeachKernels,0,tp measured,torch measured,0.05003445936987797,0.04998996543387572,0.9991107341507712,pass,
+upsample_bicubic2d,ConvPoolKernels,0,tp measured,torch measured,0.08677273678282897,0.08669789725293715,0.999137522536841,pass,
+add.Tensor,BinaryKernels,0,tp measured,torch measured,0.021841687460740406,0.02182385263343652,0.9991834501186805,pass,
+greater_equal,BinaryKernels,0,tp measured,torch measured,0.02163018410404523,0.021613334926466148,0.999221034019034,pass,
+fmod.Tensor,BinaryKernels,0,tp measured,torch measured,0.021626994324227173,0.021610835877557594,0.9992528574971014,pass,
+neg_,UnaryKernels,0,tp measured,torch measured,0.021606520749628544,0.02159051752338807,0.9992593334935358,pass,
+index_fill_.Tensor,IndexKernels,0,tp measured,torch measured,0.9155858851348361,0.9149310334275166,0.9992847730421018,pass,
+sigmoid_backward,UnaryKernels,0,tp measured,torch measured,0.02166001747051875,0.021644999894003075,0.9993066683101196,pass,
+tan,UnaryKernels,0,tp measured,torch measured,0.021625178245206673,0.021610680657128494,0.9993295968285768,pass,
+bitwise_and.Scalar,BinaryKernels,0,tp measured,torch measured,0.021658519593377907,0.021644347968200844,0.9993456789548351,pass,
+frac_,UnaryKernels,0,tp measured,torch measured,0.0280682851249973,0.028049945831298828,0.9993466186617102,pass,
+true_divide_.Scalar,BinaryKernels,0,tp measured,torch measured,0.0219048544143637,0.02189218842734893,0.9994217726000285,pass,
+_foreach_clamp_max.ScalarList,ForeachKernels,0,tp measured,torch measured,0.05191299909104904,0.05188300274312496,0.999422180408582,pass,
+unique_dim,SelectKernels,0,tp measured,torch measured,0.9249827358871698,0.9244591308136781,0.999433929896011,pass,
+tanh_,UnaryKernels,0,tp measured,torch measured,0.021595849345127743,0.021583835283915203,0.9994436865612211,pass,
+eq.Tensor,BinaryKernels,0,tp measured,torch measured,0.021594522210458916,0.021583012615640957,0.9994670132218816,pass,
+_foreach_maximum.ScalarList,ForeachKernels,0,tp measured,torch measured,0.05187250208109617,0.05184531522293886,0.9994758907500777,pass,
+index_fill_.int_Tensor,IndexKernels,0,tp measured,torch measured,0.9156520323206981,0.9151907016833624,0.9994961725403846,pass,
+_foreach_pow.ScalarAndTensor,ForeachKernels,0,tp measured,torch measured,0.03703692927956581,0.03701960667967796,0.999532288442244,pass,
+reciprocal,UnaryKernels,0,tp measured,torch measured,0.02161734737455845,0.021608189369241398,0.9995763585069726,pass,
+logical_not,LogicalKernels,0,tp measured,torch measured,0.021815020591020584,0.021806351530055206,0.9996026104614842,pass,
+amax,ReduceKernels,0,tp measured,torch measured,0.021591666154563427,0.021583664541443188,0.9996294119655723,pass,
+upsample_nearest3d_backward,ConvPoolKernels,0,tp measured,torch measured,0.2822460373863578,0.28215486090630293,0.9996769609915549,pass,
+embedding,ConvPoolKernels,0,tp measured,torch measured,0.021599512547254562,0.02159335029621919,0.9997147041618698,pass,
+silu,UnaryKernels,0,tp measured,torch measured,0.02158584538847208,0.021579853879908722,0.9997224334532407,pass,
+_unique,SelectKernels,0,tp measured,torch measured,0.9246225701645017,0.9243814662719766,0.9997392407450294,pass,
+avg_pool3d,ConvPoolKernels,0,tp measured,torch measured,0.10008326886842649,0.10006078518927097,0.9997753502717315,pass,
+_log_softmax,ReduceKernels,0,tp measured,torch measured,0.021567017150421936,0.021562352776527405,0.9997837265180438,pass,
+eq.Scalar,BinaryKernels,0,tp measured,torch measured,0.021638682422538597,0.021634848477939766,0.9998228198684206,pass,
+log1p_,UnaryKernels,0,tp measured,torch measured,0.021752854809165,0.021750185017784435,0.9998772670803907,pass,
+logaddexp2,BinaryKernels,0,tp measured,torch measured,0.02161685066918532,0.021615515773495037,0.9999382474482194,pass,
+_foreach_add_.List,ForeachKernels,0,tp measured,torch measured,0.036731913375357785,0.03673108294606209,0.9999773921579523,pass,
+_unique2,SelectKernels,0,tp measured,torch measured,0.9243073950832089,0.9243041354541978,0.9999964734361875,pass,
+grid_sampler_2d_backward,ConvPoolKernels,0,tp measured,torch measured,0.11312065180391073,0.11312048106143872,0.9999984906162642,pass,
+std_mean,ReduceKernels,0,tp measured,torch measured,0.034841553618510566,0.03484205032388369,1.0000142561201077,pass,
+pdist,ReduceKernels,0,tp measured,torch measured,0.08686838361124198,0.0868727220222354,1.0000499423474118,pass,
+logical_and,LogicalKernels,0,tp measured,torch measured,0.021583183358112972,0.021584851977725823,1.0000773110984216,pass,
+_foreach_pow_.List,ForeachKernels,0,tp measured,torch measured,0.036965434749921165,0.03696860124667486,1.0000856610175186,pass,
+_upsample_nearest_exact3d_backward,ConvPoolKernels,0,tp measured,torch measured,0.28231019775072735,0.2823533645520608,1.0001529055686877,pass,
+dist,ReduceKernels,0,tp measured,torch measured,0.028186943382024765,0.02819144477446874,1.0001596977857075,pass,
+_foreach_sqrt,ForeachKernels,0,tp measured,torch measured,0.037184605995814,0.03719058198233446,1.0001607113040576,pass,
+floor_divide_.Tensor,BinaryKernels,0,tp measured,torch measured,0.02198385385175546,0.02198836300522089,1.0002051120561408,pass,
+_upsample_nearest_exact1d_backward,ConvPoolKernels,0,tp measured,torch measured,0.04118433377395073,0.04119415922711293,1.0002385725896679,pass,
+hardswish_,ActivationKernels,0,tp measured,torch measured,0.02164018029967944,0.021645682863891125,1.0002542753403847,pass,
+min,ReduceKernels,0,tp measured,torch measured,0.021597836166620255,0.02160335425287485,1.000255492550829,pass,
+_foreach_clamp_min.ScalarList,ForeachKernels,0,tp measured,torch measured,0.05186333631475767,0.05187700347354015,1.0002635225528018,pass,
+less_equal.Scalar,BinaryKernels,0,tp measured,torch measured,0.02155702095478773,0.02156402139614026,1.0003247406664961,pass,
+addr_,BinaryKernels,0,tp measured,torch measured,0.02809611614793539,0.028105444895724457,1.0003320297987077,pass,
+_foreach_add.List,ForeachKernels,0,tp measured,torch measured,0.03673507987211148,0.03674925149728855,1.0003857790761965,pass,
+sub.Tensor,BinaryKernels,0,tp measured,torch measured,0.0216008552039663,0.021609353522459667,1.0003934250941975,pass,
+sinc_,UnaryKernels,0,tp measured,torch measured,0.06709273438900709,0.06712473308046658,1.0004769322900742,pass,
+masked_select,SelectKernels,0,tp measured,torch measured,0.9150767466053367,0.9155141500135263,1.000477996419221,pass,
+mean,ReduceKernels,0,tp measured,torch measured,0.02165335075308879,0.021664014396568138,1.0004924708236127,pass,
+cummin,IndexKernels,0,tp measured,torch measured,0.047745268481473126,0.047768939596911274,1.0004957792927132,pass,
+logsumexp,ReduceKernels,0,tp measured,torch measured,0.06063046554724375,0.060661129343012966,1.0005057489744216,pass,
+var.dim,ReduceKernels,0,tp measured,torch measured,0.03456138074398041,0.034579215571284294,1.000516033414174,pass,
+lt.Scalar,BinaryKernels,0,tp measured,torch measured,0.021705683320760727,0.02171785260240237,1.000560649552553,pass,
+all.dim,LogicalKernels,0,tp measured,torch measured,0.02806928629676501,0.028085452504456043,1.0005759393922635,pass,
+addcmul,BinaryKernels,0,tp measured,torch measured,0.021606171503663063,0.021620017165939014,1.0006408197895496,pass,
+div.Tensor,BinaryKernels,0,tp measured,torch measured,0.021628996667762596,0.021643183814982574,1.0006559318232788,pass,
+_cummin_helper,IndexKernels,0,tp measured,torch measured,0.04786409748097261,0.0478976018105944,1.0006999887469958,pass,
+gelu,UnaryKernels,0,tp measured,torch measured,0.02169433670739333,0.02170968024681012,1.000707260130777,pass,
+less_equal,BinaryKernels,0,tp measured,torch measured,0.021575686211387318,0.02159185241907835,1.0007492789583907,pass,
+sqrt,UnaryKernels,0,tp measured,torch measured,0.021931016817688942,0.02194851792107026,1.0007980069290359,pass,
+round_,UnaryKernels,0,tp measured,torch measured,0.02157133227835099,0.021589850075542927,1.0008584447614541,pass,
+isneginf,LogicalKernels,0,tp measured,torch measured,0.0215828496341904,0.021601848614712555,1.0008802813735986,pass,
+_foreach_clamp_min.Scalar,ForeachKernels,0,tp measured,torch measured,0.036804083113869034,0.03683808414886395,1.0009238386645776,pass,
+acosh,UnaryKernels,0,tp measured,torch measured,0.022001347194115322,0.022022519260644913,1.0009623077324672,pass,
+native_batch_norm,NormalizationKernels,0,tp measured,torch measured,0.03711557947099209,0.037151582849522434,1.0009700341216141,pass,
+embedding_dense_backward,ConvPoolKernels,5,tp measured,torch measured,0.03460573498159647,0.034640395703415074,1.0010015889515722,pass,
+arccos,UnaryKernels,0,tp measured,torch measured,0.021981184060374897,0.022003349537650745,1.0010083841350388,pass,
+not_equal,BinaryKernels,0,tp measured,torch measured,0.021589679333070915,0.021612512258191902,1.0010575851900687,pass,
+divide.Scalar_mode,BinaryKernels,0,tp measured,torch measured,0.028079949940244358,0.02810994628816843,1.001068247913116,pass,
+mul.Scalar,BinaryKernels,0,tp measured,torch measured,0.021570346628626186,0.021594188486536343,1.001105307129303,pass,
+masked_scatter,LogicalKernels,0,tp measured,torch measured,0.04412988976885875,0.044178698832790055,1.0011060318570237,pass,
+multiply.Tensor,BinaryKernels,0,tp measured,torch measured,0.021597021259367466,0.02162267143527667,1.0011876719294368,pass,
+trunc,UnaryKernels,0,tp measured,torch measured,0.021593839240570862,0.021620180147389572,1.0012198343483645,pass,
+std,ReduceKernels,0,tp measured,torch measured,0.034603880097468696,0.034646231991549335,1.001223905930819,pass,
+divide_.Scalar,BinaryKernels,0,tp measured,torch measured,0.021872684980432194,0.021900516003370285,1.0012724099927828,pass,
+relu_,UnaryKernels,0,tp measured,torch measured,0.02161035469422738,0.0216378519932429,1.0012724131280857,pass,
+dot,MatmulKernels,4,tp measured,torch measured,0.021598682117958862,0.0216263501594464,1.0012810060047381,pass,
+le.Tensor,BinaryKernels,0,tp measured,torch measured,0.02159400222202142,0.021622019509474438,1.00129745691257,pass,
+addr,BinaryKernels,0,tp measured,torch measured,0.02817145238320033,0.02821111896385749,1.001408041733795,pass,
+log_sigmoid,ActivationKernels,0,tp measured,torch measured,0.021559690746168297,0.021590346780916054,1.001421914400753,pass,
+avg_pool3d_backward,ConvPoolKernels,0,tp measured,torch measured,0.09973193518817425,0.09987426456063986,1.001427119329401,pass,
+abs,UnaryKernels,0,tp measured,torch measured,0.021586668056746323,0.021617673337459564,1.0014363161851443,pass,
+_foreach_pow.Scalar,ForeachKernels,0,tp measured,torch measured,0.036724936217069626,0.036777936232586704,1.0014431615402628,pass,
+threshold_backward,UnaryKernels,0,tp measured,torch measured,0.021561017880837124,0.02159218614300092,1.0014455839856937,pass,
+gt.Scalar,BinaryKernels,0,tp measured,torch measured,0.021594685191909473,0.0216263501594464,1.0014663315188679,pass,
+ceil_,UnaryKernels,0,tp measured,torch measured,0.02161751811703046,0.02164985053241253,1.001495658068009,pass,
+_foreach_addcdiv.ScalarList,ForeachKernels,0,tp measured,torch measured,0.04969363411267599,0.04976963003476461,1.0015292888806704,pass,
+log10,UnaryKernels,0,tp measured,torch measured,0.021988518225649994,0.022022519260644913,1.0015463086073375,pass,
+log2,UnaryKernels,0,tp measured,torch measured,0.021999018887678783,0.02203318290412426,1.0015529790951092,pass,
+erfc_,UnaryKernels,0,tp measured,torch measured,0.021625845693051815,0.02166001747051875,1.0015801360072552,pass,
+atan2,BinaryKernels,0,tp measured,torch measured,0.021554017439484596,0.021589019646247227,1.00162392959275,pass,
+median,SelectKernels,0,tp measured,torch measured,0.04963194951415062,0.04971263309319814,1.001625637917457,pass,
+neg,UnaryKernels,0,tp measured,torch measured,0.021889021930595238,0.021925009787082672,1.0016441052780496,pass,
+elu,ActivationKernels,0,tp measured,torch measured,0.021683013377090294,0.02171901675562064,1.0016604416509924,pass,
+_foreach_add_.ScalarList,ForeachKernels,0,tp measured,torch measured,0.03665858724464973,0.03672043482462565,1.0016871239353324,pass,
+prod,ReduceKernels,0,tp measured,torch measured,0.021555018611252308,0.02159151869515578,1.0016933450423662,pass,
+erf_,UnaryKernels,0,tp measured,torch measured,0.021587001780668896,0.02162483676026265,1.0017526741313207,pass,
+nonzero,SelectKernels,0,tp measured,torch measured,0.921978677312533,0.9236339634905258,1.0017953627548284,pass,
+elu_,ActivationKernels,0,tp measured,torch measured,0.021752350342770416,0.021791683199505012,1.0018082118076803,pass,
+randn_like,RandomKernels,0,tp measured,torch measured,0.045793402629594006,0.045878238355120025,1.0018525752762297,fail: max|diff|=3.59,
+log,UnaryKernels,0,tp measured,torch measured,0.021934183314442635,0.021976038503150146,1.0019082173294298,pass,
+sub_.Scalar,BinaryKernels,0,tp measured,torch measured,0.02162518600622813,0.021667514617244404,1.001957375580681,pass,
+sign_,UnaryKernels,0,tp measured,torch measured,0.02162201174845298,0.02166450334091981,1.0019652006927557,pass,
+arctan2_,BinaryKernels,0,tp measured,torch measured,0.02181218781818946,0.021855509839951992,1.0019861383059614,pass,
+fill_.Scalar,CopyKernels,0,tp measured,torch measured,0.021590502001345158,0.021634181030094624,1.0020230668442422,pass,
+true_divide.Scalar,BinaryKernels,0,tp measured,torch measured,0.02160499958942334,0.02164968755096197,1.0020684083493576,pass,
+arcsinh,UnaryKernels,0,tp measured,torch measured,0.021573171640435856,0.02161916345357895,1.0021318985409122,pass,
+multiply.Scalar,BinaryKernels,0,tp measured,torch measured,0.021571355561415356,0.02161751811703046,1.0021399932648496,pass,
+softshrink,ActivationKernels,0,tp measured,torch measured,0.021527661010622978,0.02157516622294982,1.0022067057031139,pass,
+clamp_min,BinaryKernels,0,tp measured,torch measured,0.021569353217879932,0.021618519288798172,1.0022794411321283,pass,
+triu_,ShapeKernels,0,tp measured,torch measured,0.021856014306346577,0.02190584782510996,1.0022800826383478,pass,
+mish,ActivationKernels,0,tp measured,torch measured,0.021554164898892243,0.021603998417655628,1.0023120134320744,pass,
+upsample_trilinear3d,ConvPoolKernels,0,tp measured,torch measured,0.0870919010291497,0.08729540277272463,1.0023366322375582,pass,
+convolution_backward,ConvPoolKernels,0,tp measured,torch measured,0.07350684609264135,0.07368051446974277,1.002362614998915,pass,
+upsample_nearest1d,ConvPoolKernels,0,tp measured,torch measured,0.02158001686135928,0.021631666459143162,1.0023933993247414,pass,
+max.dim,ReduceKernels,0,tp measured,torch measured,0.02786444965749979,0.027931287574271362,1.002398680669926,pass,
+_foreach_div.Tensor,ForeachKernels,0,tp measured,torch measured,0.04961563584705194,0.04973562123874823,1.0024182979749803,pass,
+sqrt_,UnaryKernels,0,tp measured,torch measured,0.021629516656200092,0.021682345929245155,1.002442462024685,pass,
+index_fill_.Scalar,IndexKernels,0,tp measured,torch measured,0.08695554764320453,0.08717190163830917,1.0024880988156428,pass,
+isclose,LogicalKernels,0,tp measured,torch measured,0.021531013771891594,0.02158533316105604,1.0025228440118952,pass,
+subtract_.Scalar,BinaryKernels,0,tp measured,torch measured,0.021712668240070343,0.021770511132975418,1.0026640158761477,pass,
+bitwise_and_.Tensor,BinaryKernels,0,tp measured,torch measured,0.021569523960351944,0.02162801877905925,1.0027119197815784,pass,
+round,UnaryKernels,0,tp measured,torch measured,0.021579683137436707,0.021641018489996593,1.0028422730847926,pass,
+true_divide.Tensor,BinaryKernels,0,tp measured,torch measured,0.02165418118238449,0.02172234623382489,1.0031478932805757,pass,
+erfc,UnaryKernels,0,tp measured,torch measured,0.021771015599370003,0.021839855859676998,1.003162014192346,pass,
+bitwise_or_.Scalar,BinaryKernels,0,tp measured,torch measured,0.02155750213811795,0.02162668388336897,1.003209172603012,pass,
+remainder.Scalar_Tensor,BinaryKernels,0,tp measured,torch measured,0.02797561852882306,0.028072802039484184,1.00347386459252,pass,
+xlogy.Tensor,BinaryKernels,0,tp measured,torch measured,0.02196501785268386,0.022041681222617626,1.0034902484690855,pass,
+where.self,LogicalKernels,0,tp measured,torch measured,0.021799009603758652,0.021875354771812756,1.0035022310390165,pass,
+trunc_,UnaryKernels,0,tp measured,torch measured,0.021646684035658836,0.02172285070021947,1.0035186296633316,pass,
+bitwise_xor.Tensor,BinaryKernels,0,tp measured,torch measured,0.02152568195015192,0.021602345320085686,1.0035614839107676,pass,
+nan_to_num_,UnaryKernels,0,tp measured,torch measured,0.021574685039619606,0.02165234958132108,1.0035997995594768,pass,
+rsqrt,UnaryKernels,0,tp measured,torch measured,0.02197284872333209,0.022052181884646416,1.0036105086924887,pass,
+_foreach_add.Scalar,ForeachKernels,0,tp measured,torch measured,0.03689708343396584,0.03703193118174871,1.0036546993754725,pass,
+logaddexp,BinaryKernels,0,tp measured,torch measured,0.021571503020823002,0.02165301702916622,1.0037787820470616,pass,
+sin_,UnaryKernels,0,tp measured,torch measured,0.021524828237791855,0.021606520749628544,1.0037952689301026,pass,
+any.dim,LogicalKernels,0,tp measured,torch measured,0.02802511832366387,0.028132453250388306,1.0038299544531737,pass,
+floor,UnaryKernels,0,tp measured,torch measured,0.02162967963765065,0.021714352381726105,1.0039146554869942,pass,
+rand_like,RandomKernels,0,tp measured,torch measured,0.04577323173483213,0.045952899381518364,1.003925168485526,fail: max|diff|=0.91,
+norm,ReduceKernels,0,tp measured,torch measured,0.02158566688497861,0.021670836334427197,1.0039456482814462,pass,
+tril,ShapeKernels,0,tp measured,torch measured,0.021831349780162174,0.021919352002441883,1.004031002350559,pass,
+negative,UnaryKernels,0,tp measured,torch measured,0.021502670521537464,0.021590183799465496,1.0040698794989384,pass,
+diff,ShapeKernels,0,tp measured,torch measured,0.09982043411582708,0.10023078260322411,1.004110866587906,pass,
+ones_like,CopyKernels,0,tp measured,torch measured,0.021678356764217217,0.021769354740778606,1.0041976418024263,pass,
+abs_,UnaryKernels,0,tp measured,torch measured,0.02162851548443238,0.02171935047954321,1.0041997794613415,pass,
+upsample_nearest2d,ConvPoolKernels,0,tp measured,torch measured,0.040988499919573464,0.041162168296674885,1.0042370025114895,pass,
+add_.Scalar,BinaryKernels,0,tp measured,torch measured,0.021575018763542175,0.021667165371278923,1.0042709862154306,pass,
+ceil,UnaryKernels,0,tp measured,torch measured,0.021759017060200374,0.021853515257438023,1.0043429442137115,pass,
+div_.Scalar,BinaryKernels,0,tp measured,torch measured,0.0216936847815911,0.02178801999737819,1.004348510487584,pass,
+index_fill_.int_Scalar,IndexKernels,0,tp measured,torch measured,0.08666139716903369,0.08704356538752715,1.0044099014206758,pass,
+expm1,UnaryKernels,0,tp measured,torch measured,0.02167518250644207,0.02177183050662279,1.0044589244013054,pass,
+_foreach_add_.Scalar,ForeachKernels,0,tp measured,torch measured,0.02157168152431647,0.02166935397932927,1.0045278090584964,pass,
+selu,ActivationKernels,0,tp measured,torch measured,0.021531013771891594,0.021629345913728077,1.0045670000901143,pass,
+floor_divide,BinaryKernels,0,tp measured,torch measured,0.021503337969382603,0.02160416916012764,1.0046890948227947,pass,
+fmod_.Tensor,BinaryKernels,0,tp measured,torch measured,0.02182235475629568,0.021925180529554684,1.0047119467356902,pass,
+erfinv,UnaryKernels,0,tp measured,torch measured,0.021902852070828278,0.02200703602284193,1.0047566386184206,pass,
+take,IndexKernels,0,tp measured,torch measured,0.021722353994846344,0.021826351682345074,1.0047875882845572,pass,
+gt.Tensor,BinaryKernels,0,tp measured,torch measured,0.02159218614300092,0.021697681707640488,1.0048858213772747,pass,
+_prelu_kernel,ActivationKernels,0,tp measured,torch measured,0.021516686926285427,0.02162201174845298,1.0048950297287118,pass,
+hardsigmoid_backward,ActivationKernels,0,tp measured,torch measured,0.02165434416383505,0.021761019403735798,1.0049262743352398,pass,
+addcdiv_,BinaryKernels,0,tp measured,torch measured,0.021584999437133472,0.02169352180014054,1.005027675044567,pass,
+tan_,UnaryKernels,0,tp measured,torch measured,0.021868012845516205,0.021981347041825455,1.0051826472350225,pass,
+cos,UnaryKernels,0,tp measured,torch measured,0.021617851840953033,0.021730014123022556,1.00518841015725,pass,
+ne.Tensor,BinaryKernels,0,tp measured,torch measured,0.021527513551215332,0.021639512851834297,1.0052026120133435,pass,
+greater.Scalar,BinaryKernels,0,tp measured,torch measured,0.021515685754517715,0.021629687398672104,1.0052985364006095,pass,
+rrelu_with_noise_backward,ActivationKernels,0,tp measured,torch measured,0.021580855051676433,0.0216955008606116,1.0053123849199042,pass,
+ge.Tensor,BinaryKernels,0,tp measured,torch measured,0.021612683000663917,0.02173201646655798,1.0055214554292216,pass,
+_aminmax,ReduceKernels,0,tp measured,torch measured,0.028110784478485584,0.028266610267261665,1.005543274286612,pass,
+not_equal.Scalar,BinaryKernels,0,tp measured,torch measured,0.021588352198402088,0.021708353112141292,1.00555859533124,pass,
+cumsum_,IndexKernels,0,tp measured,torch measured,0.049854799484213196,0.0501441303640604,1.0058034709364105,pass,
+std.dim,ReduceKernels,0,tp measured,torch measured,0.034453882835805416,0.03465554521729549,1.0058531104447972,pass,
+mish_backward,ActivationKernels,0,tp measured,torch measured,0.021520846833785374,0.021648011170327663,1.005908890924434,pass,
+cosh,UnaryKernels,0,tp measured,torch measured,0.021604013939698536,0.021732179448008537,1.0059324859106153,pass,
+minimum,BinaryKernels,0,tp measured,torch measured,0.021579349413514137,0.02170751492182414,1.0059392665577647,pass,
+lt.Tensor,BinaryKernels,0,tp measured,torch measured,0.021543664236863453,0.021672349733610947,1.0059732409181954,pass,
+arccosh,UnaryKernels,0,tp measured,torch measured,0.02191601476321618,0.022047020805378754,1.005977639802582,pass,
+_foreach_mul.Tensor,ForeachKernels,0,tp measured,torch measured,0.049673967684308686,0.04997446667402983,1.0060494259615196,pass,
+atan2_,BinaryKernels,0,tp measured,torch measured,0.021803169511258602,0.021936682363351185,1.0061235524506489,pass,
+exp,UnaryKernels,0,tp measured,torch measured,0.02172951741764943,0.02186518783370654,1.006243600051003,pass,
+clamp_min_.Tensor,BinaryKernels,0,tp measured,torch measured,0.021610020970304806,0.021749517569939297,1.0064551811322247,pass,
+glu,ActivationKernels,0,tp measured,torch measured,0.02147750152895848,0.021616167699297268,1.0064563454995834,pass,
+remainder.Scalar,BinaryKernels,0,tp measured,torch measured,0.028120609931647778,0.028303956302503746,1.0065199997902472,pass,
+poisson_nll_loss,LossKernels,3,tp measured,torch measured,0.056323230577011905,0.056696582275132336,1.0066287337266626,pass,
+remainder_.Scalar,BinaryKernels,0,tp measured,torch measured,0.027985785466929276,0.028172112070024014,1.0066579015019936,pass,
+absolute_,UnaryKernels,0,tp measured,torch measured,0.021506349245707195,0.02165416566034158,1.0068731523396,pass,
+grid_sampler_2d,ConvPoolKernels,0,tp measured,torch measured,0.028523453511297703,0.028720637783408165,1.0069130574259657,pass,
+erfinv_,UnaryKernels,0,tp measured,torch measured,0.021600994902352493,0.021752342581748962,1.007006514286987,pass,
+remainder.Tensor,BinaryKernels,0,tp measured,torch measured,0.021649012342095375,0.02180268056690693,1.007098163296473,pass,
+less,BinaryKernels,0,tp measured,torch measured,0.021646847017109394,0.02180285130937894,1.0072067905384208,pass,
+_foreach_lerp.ScalarList,ForeachKernels,0,tp measured,torch measured,0.04967080118755499,0.05002880158523718,1.0072074617103597,pass,
+_adaptive_avg_pool3d,ConvPoolKernels,0,tp measured,torch measured,0.03453821409493685,0.03478889508793751,1.0072580762951902,pass,
+argmin,IndexKernels,0,tp measured,torch measured,0.021417997777462006,0.021573683867851894,1.007268937648024,pass,
+rad2deg_,UnaryKernels,0,tp measured,torch measured,0.021731519761184852,0.021890186083813507,1.0073012069276468,pass,
+any,LogicalKernels,0,tp measured,torch measured,0.028090116878350575,0.02829527948051691,1.0073037290323437,pass,
+pow_.Tensor,BinaryKernels,0,tp measured,torch measured,0.021669679942230385,0.02183152052263419,1.0074685265696244,pass,
+relu,UnaryKernels,0,tp measured,torch measured,0.02163117751479149,0.021793522561589878,1.0075051414416702,pass,
+arctan,UnaryKernels,0,tp measured,torch measured,0.02164184891929229,0.02180483036985,1.0075308468867659,pass,
+expm1_,UnaryKernels,0,tp measured,torch measured,0.021622849938770134,0.021785854672392208,1.0075385406680275,pass,
+hardtanh,ActivationKernels,0,tp measured,torch measured,0.02142316661775112,0.021586000608901184,1.007600836704278,pass,
+_foreach_addcmul.ScalarList,ForeachKernels,0,tp measured,torch measured,0.049649629121025406,0.050034133406976856,1.0077443536388597,pass,
+isreal,MiscKernels,0,tp measured,torch measured,0.021584851977725823,0.021753010029594105,1.007790558491752,pass,
+index_select,IndexKernels,0,tp measured,torch measured,0.02141951893766721,0.021591510934134323,1.0080296853056143,pass,
+arcsinh_,UnaryKernels,0,tp measured,torch measured,0.021398020908236504,0.02157018364717563,1.0080457318776082,pass,
+bitwise_xor.Scalar,BinaryKernels,0,tp measured,torch measured,0.021546015826364357,0.021720677614212036,1.008106454077415,pass,
+_foreach_sub.List,ForeachKernels,0,tp measured,torch measured,0.0367247499525547,0.03702476775894562,1.0081693628078752,pass,
+asinh,UnaryKernels,0,tp measured,torch measured,0.021397997625172138,0.021578518984218437,1.0084363669072445,pass,
+exp2_,UnaryKernels,0,tp measured,torch measured,0.021576182916760445,0.021761019403735798,1.0085666907667794,pass,
+acos,UnaryKernels,0,tp measured,torch measured,0.02181885453561942,0.022008347635467846,1.008684832631295,pass,
+lerp,BinaryKernels,0,tp measured,torch measured,0.02175017725676298,0.021943682804703712,1.0088967342958348,pass,
+grid_sampler_3d_backward,ConvPoolKernels,0,tp measured,torch measured,0.11198563346018393,0.11306432231018941,1.0096323860184173,pass,
+xlogy.Scalar_Self,BinaryKernels,0,tp measured,torch measured,0.021835509687662125,0.022048852406442165,1.0097704483124836,pass,
+addmm,MatmulKernels,0,tp measured,torch measured,0.02805945308258136,0.0283343018963933,1.0097952306127649,pass,
+hardsigmoid,ActivationKernels,0,tp measured,torch measured,0.021603020528952282,0.021817348897457123,1.0099212222761904,pass,
+_foreach_sub_.Scalar,ForeachKernels,0,tp measured,torch measured,0.021432852372527122,0.021648189673821133,1.0100470668836423,pass,
+adaptive_avg_pool2d,ConvPoolKernels,0,tp measured,torch measured,0.035030231811106205,0.03538223293920358,1.010048495539381,pass,
+addmm_,MatmulKernels,0,tp measured,torch measured,0.028057629242539406,0.02834411958853404,1.0102107823693198,pass,
+less.Scalar,BinaryKernels,0,tp measured,torch measured,0.021456670947372913,0.021682516671717167,1.0105256647174292,pass,
+_aminmax.dim,ReduceKernels,0,tp measured,torch measured,0.028099616368611652,0.028395613965888817,1.0105338661351906,pass,
+celu_,ActivationKernels,0,tp measured,torch measured,0.021431688219308853,0.021658667052785557,1.0105908051271577,pass,
+upsample_nearest1d_backward,ConvPoolKernels,0,tp measured,torch measured,0.04111998714506626,0.04155616431186596,1.010607424687681,pass,
+deg2rad_,UnaryKernels,0,tp measured,torch measured,0.021653684477011364,0.0218836668257912,1.0106209337733723,pass,
+div_.Tensor,BinaryKernels,0,tp measured,torch measured,0.021602857547501724,0.021837853516141575,1.0108780038993974,pass,
+triu,ShapeKernels,0,tp measured,torch measured,0.021555515316625435,0.02179001457989216,1.0108788521091796,pass,
+reciprocal_,UnaryKernels,0,tp measured,torch measured,0.021474498013655346,0.02170985098928213,1.010959649695985,pass,
+l1_loss,LossKernels,3,tp measured,torch measured,0.02803412110855182,0.0283419465025266,1.0109803832544935,pass,
+sign,UnaryKernels,0,tp measured,torch measured,0.02138485045482715,0.021624518558382988,1.0112073780484043,pass,
+argmax,IndexKernels,0,tp measured,torch measured,0.028109449582795303,0.028427783399820328,1.0113247972389992,pass,
+_foreach_maximum.Scalar,ForeachKernels,0,tp measured,torch measured,0.03670543277015289,0.03712259543438753,1.0113651476839105,pass,
+count_nonzero,SelectKernels,0,tp measured,torch measured,0.04106000221023957,0.041527332117160164,1.0113816337497432,pass,
+hardswish_backward,ActivationKernels,0,tp measured,torch measured,0.0215458528449138,0.021797666947046917,1.0116873583025776,pass,
+vdot,MatmulKernels,4,tp measured,torch measured,0.021503687215348084,0.02175668099274238,1.011765134735299,pass,
+cumsum,IndexKernels,0,tp measured,torch measured,0.028079119510948658,0.02841829943160216,1.012079435771526,pass,
+asinh_,UnaryKernels,0,tp measured,torch measured,0.021576167394717533,0.021840849270423252,1.0122673258351953,pass,
+less_equal.Tensor,BinaryKernels,0,tp measured,torch measured,0.0216501842563351,0.021916852953533333,1.0123171560131274,pass,
+frac,UnaryKernels,0,tp measured,torch measured,0.02805409797777732,0.028403786321481068,1.012464786569889,pass,
+_foreach_div_.Tensor,ForeachKernels,0,tp measured,torch measured,0.03479723042498032,0.03524556135137876,1.0128840979848956,pass,
+cos_,UnaryKernels,0,tp measured,torch measured,0.021374830976128578,0.0216510146856308,1.012920977471619,pass,
+selu_,ActivationKernels,0,tp measured,torch measured,0.021380830245713394,0.021661849071582157,1.0131434945527948,pass,
+xlogy,BinaryKernels,0,tp measured,torch measured,0.02193801725904147,0.022227511120339234,1.0131959902246157,pass,
+sinc,UnaryKernels,0,tp measured,torch measured,0.06684456020593643,0.0677367439493537,1.0133471406000518,pass,
+square_,UnaryKernels,0,tp measured,torch measured,0.022024350861708324,0.02232319675385952,1.0135688853681846,pass,
+lerp.Tensor,BinaryKernels,3,tp measured,torch measured,0.0216148483256499,0.021909037604928017,1.0136105178646575,pass,
+log_,UnaryKernels,0,tp measured,torch measured,0.02145616648097833,0.021749517569939297,1.0136721109626472,pass,
+gelu_,UnaryKernels,0,tp measured,torch measured,0.021610851399600506,0.02190718272080024,1.0137121539415708,pass,
+avg_pool2d_backward,ConvPoolKernels,0,tp measured,torch measured,0.0497612946977218,0.050444986360768475,1.0137394267412012,pass,
+sgn_,UnaryKernels,0,tp measured,torch measured,0.02164835265527169,0.021946849301457405,1.0137884231164827,pass,
+threshold_,ActivationKernels,0,tp measured,torch measured,0.021551169144610565,0.021854019723832607,1.014052628754843,pass,
+adaptive_avg_pool3d,ConvPoolKernels,0,tp measured,torch measured,0.03468588305016359,0.03518556865553061,1.0144060223187734,pass,
+multilabel_margin_loss_forward,LossKernels,4,tp measured,torch measured,0.0411115043486158,0.04174166824668646,1.0153281644166319,pass,
+hardshrink_backward,ActivationKernels,0,tp measured,torch measured,0.02152101757625739,0.02185117918998003,1.0153413570038103,pass,
+square,UnaryKernels,0,tp measured,torch measured,0.021501847853263218,0.021841345975796383,1.0157892533167394,pass,
+mul_.Scalar,BinaryKernels,0,tp measured,torch measured,0.02159366849809885,0.021944699498514336,1.0162562003045656,pass,
+addcdiv,BinaryKernels,0,tp measured,torch measured,0.021263165399432182,0.021616346202790737,1.0166099824143768,pass,
+tanh_backward,UnaryKernels,0,tp measured,torch measured,0.021236669272184372,0.021598682117958862,1.017046592435691,pass,
+logical_or_,LogicalKernels,0,tp measured,torch measured,0.021577680793901283,0.02195218112319708,1.0173559120126405,pass,
+_foreach_pow_.ScalarList,ForeachKernels,0,tp measured,torch measured,0.04319201689213514,0.04395536767939726,1.01767342305798,pass,
+threshold,ActivationKernels,0,tp measured,torch measured,0.021419022232294083,0.02180118268976609,1.017842105644571,pass,
+masked_fill.Scalar,LogicalKernels,0,tp measured,torch measured,0.04252968356013298,0.043297202015916504,1.0180466533379757,pass,
+upsample_bilinear2d,ConvPoolKernels,0,tp measured,torch measured,0.04752542978773514,0.0484217656776309,1.0188601322260336,pass,
+floor_,UnaryKernels,0,tp measured,torch measured,0.021564347359041374,0.02198934865494569,1.0197085165077404,pass,
+mul_.Tensor,BinaryKernels,0,tp measured,torch measured,0.021448506352802117,0.021874516581495602,1.019861999790854,pass,
+_softmax,ReduceKernels,0,tp measured,torch measured,0.02149885209898154,0.021933849590520065,1.0202335217497092,pass,
+logical_not_,LogicalKernels,0,tp measured,torch measured,0.021277515528102715,0.021710673657556374,1.020357552030995,pass,
+subtract.Scalar,BinaryKernels,0,tp measured,torch measured,0.021214185593028862,0.021646684035658836,1.0203872281937656,pass,
+greater.Tensor,BinaryKernels,0,tp measured,torch measured,0.021557665119568508,0.02199736579010884,1.0203964885854546,pass,
+min.dim,ReduceKernels,0,tp measured,torch measured,0.028068944811820984,0.028642949958642323,1.0204498298981157,pass,
+mish_,ActivationKernels,0,tp measured,torch measured,0.021562515757977962,0.022076349705457687,1.0238299627579222,pass,
+log10_,UnaryKernels,0,tp measured,torch measured,0.021176831796765327,0.021691853180527687,1.0243200394046208,pass,
+_upsample_nearest_exact2d,ConvPoolKernels,0,tp measured,torch measured,0.041253670739630856,0.042323682767649494,1.0259373774220464,pass,
+softmax,ReduceKernels,0,tp measured,torch measured,0.02168167072037856,0.02229453530162573,1.0282664832037662,pass,
+_foreach_sub.Scalar,ForeachKernels,0,tp measured,torch measured,0.03599458529303471,0.037049936751524605,1.0293197282285154,pass,
+clamp_max_,BinaryKernels,0,tp measured,torch measured,0.021597502442697685,0.022289366461336613,1.0320344456714186,pass,
+scaled_dot_product_attention,FusionKernels,3,tp measured,torch measured,0.1559030187005798,0.16094425227493048,1.0323357021330848,pass,
+signbit,UnaryKernels,0,tp measured,torch measured,0.021612683000663917,0.022473364757994812,1.0398229945492865,pass,
+arctan_,UnaryKernels,0,tp measured,torch measured,0.021070179839928944,0.021941843442618847,1.041369537864032,pass,
+stack,ShapeKernels,0,tp measured,torch measured,0.0209561704347531,0.02184784971177578,1.0425497244259831,pass,
+_foreach_copy_,ForeachKernels,0,tp measured,torch measured,0.034730229526758194,0.0367155841862162,1.057165031343325,pass,
+flip,ShapeKernels,0,tp measured,torch measured,0.021719994644323986,0.023347387711207073,1.0749260344457943,pass,
+huber_loss,LossKernels,3,tp measured,torch measured,0.09547953183452289,0.10337933587531249,1.0827381941344338,pass,
+scatter_reduce_.two,IndexKernels,0,tp measured,torch measured,0.11796823237091303,0.1288047293201089,1.0918594500519767,pass,
+max_pool3d_with_indices,ConvPoolKernels,0,tp measured,torch measured,0.03679391617576281,0.04018348796914021,1.0921231590892793,pass,
+hinge_embedding_loss,LossKernels,3,tp measured,torch measured,0.09976526101430257,0.11056643755485614,1.1082659076991248,pass,
+bitwise_right_shift_.Tensor,BinaryKernels,0,tp measured,torch measured,0.08676772316296895,0.09715506651749213,1.1197143704579346,pass,
+avg_pool2d,ConvPoolKernels,0,tp measured,torch measured,0.06622356983522575,0.07447802927345037,1.1246453409075194,pass,
+margin_ranking_loss,LossKernels,3,tp measured,torch measured,0.06749291593829791,0.07607821996013324,1.1272030390520396,pass,
+bitwise_left_shift_.Tensor,BinaryKernels,0,tp measured,torch measured,0.08710771799087524,0.09878325120856364,1.1340355767202102,pass,
+max_pool3d,ConvPoolKernels,0,tp measured,torch measured,0.035455566830933094,0.0409644873191913,1.155375332582526,pass,
+var_mean,ReduceKernels,0,tp measured,torch measured,0.03452537736545006,0.0410056517769893,1.1876959762943569,pass,
+roll,ShapeKernels,0,tp measured,torch measured,0.034915562719106674,0.04177633672952652,1.1964961603401414,pass,
+grid_sampler_3d,ConvPoolKernels,0,tp measured,torch measured,0.028171281640728314,0.03434172055373589,1.2190329496435381,pass,
+gcd,IndexKernels,1,tp measured,torch measured,0.027908113164206345,0.03439588472247124,1.232469014300322,pass,
+item,CopyKernels,0,tp measured,torch measured,0.01760111190378666,0.022064017442365486,1.2535581594489316,pass,
+bitwise_left_shift.Tensor,BinaryKernels,0,tp measured,torch measured,0.08667788157860438,0.1087240797157089,1.254346296143749,pass,
+bitwise_right_shift.Tensor,BinaryKernels,0,tp measured,torch measured,0.08624320228894551,0.10822323771814506,1.254861077114908,pass,
+renorm_,NormalizationKernels,0,tp measured,torch measured,0.035134718442956604,0.044449868922432266,1.265126657969364,pass,
+_local_scalar_dense,CopyKernels,0,tp measured,torch measured,0.017255436008175213,0.021947183025379974,1.2718996503468196,pass,
+isinf,LogicalKernels,0,tp measured,torch measured,0.02172368112951517,0.028020120225846767,1.2898421800058948,pass,
+scatter.src,IndexKernels,0,tp measured,torch measured,0.04987213760614395,0.06492388589928548,1.3018067605605748,pass,
+adaptive_max_pool3d,ConvPoolKernels,0,tp measured,torch measured,0.02810795170565446,0.03688258584588766,1.3121762208830041,pass,
+_foreach_norm.Scalar,ForeachKernels,0,tp measured,torch measured,0.03705626198401054,0.049831136129796505,1.3447426551360797,pass,
+scatter_.src,IndexKernels,0,tp measured,torch measured,0.04320802011837562,0.05837026983499527,1.3509128554161964,pass,
+scatter_add_,IndexKernels,0,tp measured,torch measured,0.04321186958501736,0.05843976978212595,1.3524008644696197,pass,
+_upsample_nearest_exact1d,ConvPoolKernels,0,tp measured,torch measured,0.03670124957958857,0.04969912891586622,1.3541535910947955,pass,
+gcd_,IndexKernels,1,tp measured,torch measured,0.022044529517491657,0.029983317169050377,1.3601250661874882,pass,
+index_add,IndexKernels,0,tp measured,torch measured,0.05851826475312313,0.08041895149896543,1.374253864810191,pass,
+fft_fft,SpectralKernels,0,tp measured,torch measured,0.052105666448672615,0.07202082003156345,1.3822070600038965,pass,
+fft_rfft,SpectralKernels,0,tp measured,torch measured,0.05145564985771974,0.0717079887787501,1.3935882449649397,pass,
+copysign.Tensor,BinaryKernels,0,tp measured,torch measured,0.07370116654783487,0.1039390064155062,1.410276272195038,pass,
+_foreach_sub.ScalarList,ForeachKernels,0,tp measured,torch measured,0.03678309731185436,0.05188049593319496,1.4104439192094638,pass,
+_foreach_mul.ScalarList,ForeachKernels,0,tp measured,torch measured,0.03681108355522156,0.05193316998581091,1.410802534728547,pass,
+_foreach_div.ScalarList,ForeachKernels,0,tp measured,torch measured,0.03683509615560373,0.052100831332306065,1.4144345140898988,pass,
+_foreach_add.ScalarList,ForeachKernels,0,tp measured,torch measured,0.03680459534128507,0.05211383104324341,1.415959897398611,pass,
+index_add_,IndexKernels,0,tp measured,torch measured,0.03658475664754709,0.05183999892324209,1.4169835656599297,pass,
+pairwise_distance,ReduceKernels,0,tp measured,torch measured,0.034731548900405564,0.049752804140249886,1.43249597888417,pass,
+_foreach_max,ForeachKernels,0,tp measured,torch measured,0.03482540293286244,0.050032472548385463,1.436666006272482,pass,
+where.Scalar,LogicalKernels,0,tp measured,torch measured,0.03455905243754387,0.049729133024811745,1.4389611264569158,pass,
+renorm,NormalizationKernels,0,tp measured,torch measured,0.034921569749712944,0.050565460696816444,1.4479721575869908,pass,
+fft_ifft,SpectralKernels,0,tp measured,torch measured,0.05172598175704479,0.0782814109697938,1.5133866639299176,pass,
+masked_fill,LogicalKernels,0,tp measured,torch measured,0.028555630706250668,0.043265032581985,1.5151138851405066,pass,
+vander,ShapeKernels,4,tp measured,torch measured,0.028289613934854668,0.043311032156149544,1.5309870348844705,pass,
+scatter_reduce.two,IndexKernels,0,tp measured,torch measured,0.0903102879722913,0.1388212355474631,1.53715859692592,pass,
+_assert_async,MiscKernels,0,tp measured,torch measured,0.018538138829171658,0.028563135613997776,1.5407768750253807,pass,
+where.ScalarSelf,LogicalKernels,0,tp measured,torch measured,0.02812044695019722,0.04337834349522988,1.542590826243096,pass,
+scatter_reduce,IndexKernels,0,tp measured,torch measured,0.08976010140031576,0.13872557319700718,1.5455148894976534,pass,
+where.ScalarOther,LogicalKernels,0,tp measured,torch measured,0.027700955979526043,0.04356203911205133,1.572582518244075,pass,
+lcm,IndexKernels,1,tp measured,torch measured,0.06663091480731964,0.10542186597983043,1.5821764759599168,pass,
+hypot,BinaryKernels,0,tp measured,torch measured,0.06621837771187226,0.10500034938255946,1.5856678011568681,pass,
+scatter_add,IndexKernels,0,tp measured,torch measured,0.04986446195592483,0.08039494665960471,1.6122694100392732,pass,
+hypot_,BinaryKernels,0,tp measured,torch measured,0.05989363417029381,0.09697788239767154,1.61916844320946,pass,
+lcm_,IndexKernels,1,tp measured,torch measured,0.05916344622770945,0.09774723245451848,1.6521558274057766,pass,
+ger,MatmulKernels,4,tp measured,torch measured,0.021520016404489677,0.036115750359992184,1.6782399084257866,pass,
+linalg_vector_norm,ReduceKernels,0,tp measured,torch measured,0.021872684980432194,0.036717578768730164,1.6786955420232383,pass,
+linalg_norm,ReduceKernels,0,tp measured,torch measured,0.021853515257438023,0.036800249169270195,1.6839510136358922,pass,
+logit_backward,UnaryKernels,0,tp measured,torch measured,0.022045522928237915,0.037155416794121265,1.685395121497854,pass,
+rot90,ShapeKernels,0,tp measured,torch measured,0.02183651862045129,0.036845915019512177,1.6873529915617425,pass,
+bitwise_right_shift.Scalar_Tensor,BinaryKernels,0,tp measured,torch measured,0.05282467075934013,0.08913926625003417,1.6874552168273216,pass,
+deg2rad,UnaryKernels,0,tp measured,torch measured,0.021803022051850956,0.03682025708258152,1.6887685108521773,pass,
+copy_,CopyKernels,0,tp measured,torch measured,0.02175701471666495,0.03674925149728855,1.6890760049511837,pass,
+frobenius_norm.dim,ReduceKernels,0,tp measured,torch measured,0.02170950174331665,0.036700752874215446,1.6905387008945936,pass,
+clone,CopyKernels,0,tp measured,torch measured,0.021725016025205452,0.0367649287606279,1.6922854610543479,pass,
+_foreach_clamp_max_.ScalarList,ForeachKernels,0,tp measured,torch measured,0.021682345929245155,0.0367247499525547,1.6937627539195539,pass,
+logit,UnaryKernels,0,tp measured,torch measured,0.02197768383969863,0.03725876255581776,1.695299778974738,pass,
+diag,ShapeKernels,0,tp measured,torch measured,0.021743510539333027,0.03687709880371889,1.6960048257621456,pass,
+angle,UnaryKernels,0,tp measured,torch measured,0.021863689956565697,0.03709059674292803,1.6964472518871256,pass,
+_amp_update_scale_,AmpKernels,0,tp measured,torch measured,0.02174651405463616,0.03689610554526249,1.6966445956609113,pass,
+linalg_cross,MatmulKernels,3,tp measured,torch measured,0.021707677903274696,0.03683408722281456,1.6968230036828573,pass,
+rad2deg,UnaryKernels,0,tp measured,torch measured,0.02169099946816762,0.03681293067832788,1.6971523480212276,pass,
+im2col,ShapeKernels,3,tp measured,torch measured,0.021643688281377155,0.03675358214726051,1.6981201017797107,pass,
+_foreach_minimum_.ScalarList,ForeachKernels,0,tp measured,torch measured,0.021645015416045982,0.0367844399685661,1.6994416156108112,pass,
+_foreach_lerp_.Scalar,ForeachKernels,0,tp measured,torch measured,0.0216148483256499,0.036734583166738353,1.6995068673762646,pass,
+_foreach_maximum_.ScalarList,ForeachKernels,0,tp measured,torch measured,0.02162884920835495,0.03677157995601495,1.700117264760002,pass,
+nansum,ReduceKernels,0,tp measured,torch measured,0.02168818221737941,0.036879582330584526,1.7004459830216558,pass,
+log_softmax,ReduceKernels,0,tp measured,torch measured,0.021597673185169697,0.03672891762107611,1.700596045980382,pass,
+mean.dim,ReduceKernels,0,tp measured,torch measured,0.021586349854866665,0.03673875083525976,1.7019436394883116,pass,
+upsample_nearest3d,ConvPoolKernels,0,tp measured,torch measured,0.021730184865494568,0.037040095776319504,1.7045458198165444,pass,
+sum.dim_IntList,ReduceKernels,0,tp measured,torch measured,0.02158968709409237,0.0368044168377916,1.7047221053918131,pass,
+_foreach_zero_,ForeachKernels,0,tp measured,torch measured,0.021593024333318073,0.03683526689807574,1.7058873425728909,pass,
+_foreach_div_.ScalarList,ForeachKernels,0,tp measured,torch measured,0.02165650948882103,0.03695124760270119,1.706242071086073,pass,
+_foreach_clamp_min_.ScalarList,ForeachKernels,0,tp measured,torch measured,0.021573520886401337,0.03681292291730642,1.706393829322088,pass,
+_foreach_neg_,ForeachKernels,0,tp measured,torch measured,0.021640521784623463,0.036984922674794994,1.7090587298627151,pass,
+hardtanh_backward,ActivationKernels,0,tp measured,torch measured,0.021579000167548656,0.03688774692515532,1.7094279919710347,pass,
+constant_pad_nd,ShapeKernels,0,tp measured,torch measured,0.021519185975193977,0.03683241860320171,1.7116083594267881,pass,
+bitwise_left_shift.Scalar_Tensor,BinaryKernels,0,tp measured,torch measured,0.05265184833357731,0.09038445229331653,1.7166434826880759,pass,
+_foreach_sqrt_,ForeachKernels,0,tp measured,torch measured,0.02166001747051875,0.03723043482750654,1.7188552538418098,pass,
+_foreach_mul_.ScalarList,ForeachKernels,0,tp measured,torch measured,0.0214620182911555,0.03689909353852272,1.7192741632192552,pass,
+gelu_backward,UnaryKernels,0,tp measured,torch measured,0.021616679926713307,0.03717110181848208,1.7195564695643681,pass,
+bitwise_left_shift_.Tensor_Scalar,BinaryKernels,0,tp measured,torch measured,0.044206056433419384,0.07786975086977084,1.7615177003416664,pass,
+bitwise_right_shift_.Tensor_Scalar,BinaryKernels,0,tp measured,torch measured,0.04174749677379926,0.07628840394318104,1.8273767252809192,pass,
+upsample_bilinear2d_backward,ConvPoolKernels,0,tp measured,torch measured,0.04738893670340379,0.08677307050675154,1.8310828759430449,pass,
+fake_quantize_per_tensor_affine_cachemask,FakeQuantKernels,0,tp measured,torch measured,0.04993746988475323,0.09225915030886729,1.8474934857890268,pass,
+fake_quantize_per_tensor_affine,FakeQuantKernels,0,tp measured,torch measured,0.049566469776133694,0.0919556322818001,1.855198336640001,pass,
+bitwise_right_shift.Tensor_Scalar,BinaryKernels,0,tp measured,torch measured,0.046438902306059994,0.0894756056368351,1.92673816980293,pass,
+is_pinned,ShapeKernels,0,tp measured,torch measured,0.001061017004152139,0.002086535096168518,1.966542560584006,pass,
+_choose_qparams_per_tensor,QuantizerKernels,0,tp measured,torch measured,0.9220783831551671,1.8309698983406026,1.9856987559727746,pass,
+diagflat,ShapeKernels,0,tp measured,torch measured,0.021654499384264152,0.04320835384229819,1.9953522395302634,pass,
+any.dims,LogicalKernels,0,tp measured,torch measured,0.028093780080477398,0.0564725681518515,2.010144878691307,pass,
+all.dims,LogicalKernels,0,tp measured,torch measured,0.028074121413131554,0.05646825302392244,2.0113987609068915,pass,
+permute,ShapeKernels,0,tp measured,torch measured,0.003127381205558777,0.006398783686260383,2.046051717292039,pass,
+to_sparse_csc,SparseKernels,3,tp measured,torch measured,0.0860645513360699,0.17713516329725584,2.0581663477866523,pass,
+bitwise_left_shift.Tensor_Scalar,BinaryKernels,0,tp measured,torch measured,0.04445222051193317,0.09160063539942105,2.060653761375788,pass,
+_upsample_nearest_exact2d_backward,ConvPoolKernels,0,tp measured,torch measured,0.041241501457989216,0.08673271319518487,2.1030445092678165,pass,
+slice_scatter,ShapeKernels,0,tp measured,torch measured,0.02805878563473622,0.05943794579555591,2.118336358861266,pass,
+heaviside_,BinaryKernels,0,tp measured,torch measured,0.04365320007006327,0.09628453602393468,2.2056695928224794,pass,
+diagonal,ShapeKernels,3,tp measured,torch measured,0.0028025436525543532,0.006644769261280696,2.370977970396422,pass,
+max_pool2d_with_indices,ConvPoolKernels,0,tp measured,torch measured,0.028229784220457077,0.06762427122642596,2.3954937345012066,pass,
+rrelu_with_noise,ActivationKernels,0,tp measured,torch measured,0.021588165933887165,0.051911819415787853,2.404642412642444,pass,
+is_signed,ShapeKernels,0,tp measured,torch measured,0.0007078362007935842,0.0017215342571338017,2.4321082408666284,pass,
+is_distributed,ShapeKernels,0,tp measured,torch measured,0.0006883482759197553,0.0016783441727360089,2.4382194761706106,pass,
+is_contiguous,ShapeKernels,0,tp measured,torch measured,0.0006988489379485449,0.0017138663679361343,2.4524132110254757,pass,
+empty_like,CopyKernels,0,tp measured,torch measured,0.003238899322847525,0.00818563469996055,2.527289021371628,fail: max|diff|=4.09e+31,
+fmin,BinaryKernels,0,tp measured,torch measured,0.04109865209708611,0.10495303043474753,2.553685463621049,pass,
+fmax,BinaryKernels,0,tp measured,torch measured,0.04106932319700718,0.105463364161551,2.5679352848268113,pass,
+size,ShapeKernels,0,tp measured,torch measured,0.0006943397844831148,0.001977368568380674,2.8478399374056895,pass,
+is_complex,ShapeKernels,0,tp measured,torch measured,0.0005949987098574638,0.001726361612478892,2.9014543794430314,pass,
+dim,ShapeKernels,0,tp measured,torch measured,0.0005413467685381571,0.001575704663991928,2.9107122376419317,pass,
+is_floating_point,ShapeKernels,0,tp measured,torch measured,0.0005996708447734515,0.0017511813590923946,2.9202376176116585,pass,
+max_pool1d_with_indices,ConvPoolKernels,0,tp measured,torch measured,0.02808228600770235,0.08213333785533905,2.9247383148512798,pass,
+max_pool1d,ConvPoolKernels,0,tp measured,torch measured,0.028041951979200046,0.08221631869673729,2.931904268209316,pass,
+stride,ShapeKernels,0,tp measured,torch measured,0.000645848922431469,0.0019368637974063556,2.9989425237631737,pass,
+numel,ShapeKernels,0,tp measured,torch measured,0.0005526623378197352,0.0016591977328062057,3.002190703552872,pass,
+linalg_diagonal,ShapeKernels,3,tp measured,torch measured,0.0027750308314959207,0.008494298284252485,3.0609743819219157,pass,
+max_pool2d,ConvPoolKernels,0,tp measured,torch measured,0.021800678223371506,0.06700758046160142,3.073646598286363,pass,
+_foreach_copy,ForeachKernels,0,tp measured,torch measured,0.03472354728728533,0.14500900482138,4.176099971055599,pass,
+copysign.Scalar,BinaryKernels,0,tp measured,torch measured,0.02157885270814101,0.09527303433666627,4.415111202864034,pass,
+heaviside,BinaryKernels,0,tp measured,torch measured,0.021625333465635777,0.1050224993377924,4.8564568728931174,pass,
+fake_quantize_per_channel_affine,FakeQuantKernels,4,tp measured,torch measured,0.02206651649127404,0.1412647698695461,6.401770298697018,pass,
+fake_quantize_per_channel_affine_cachemask,FakeQuantKernels,4,tp measured,torch measured,0.022007346463700134,0.14127943820009628,6.4196489310116815,pass,
+repeat,ShapeKernels,0,tp measured,torch measured,0.002999052715798219,0.01948447898030281,6.4968777899980585,pass,
+pixel_unshuffle,ShapeKernels,3,tp measured,torch measured,0.005345752773185571,0.03675208427011967,6.875006351672123,pass,
+pixel_shuffle,ShapeKernels,3,tp measured,torch measured,0.005210245338579019,0.036763601625959076,7.056021211466704,pass,
+fmod.Scalar,BinaryKernels,0,tp measured,torch measured,0.02166434812049071,0.28569971521695453,13.18755189992226,pass,
+floor_divide.Scalar,BinaryKernels,0,tp measured,torch measured,0.021991684722403686,0.2905509977911909,13.21185718414727,pass,
+fmod_.Scalar,BinaryKernels,0,tp measured,torch measured,0.021762680262327194,0.29336050307999056,13.479980385863557,pass,
+floor_divide_.Scalar,BinaryKernels,0,tp measured,torch measured,0.021661523108681042,0.29239153179029626,13.498198179476947,pass,
+corrcoef,MiscKernels,0,tp measured,torch measured,0.07399468837926786,1.0402495351930459,14.058435246880604,pass,
+linalg_slogdet,MatmulKernels,3,tp measured,torch measured,0.08633773153026898,1.8310557352378964,21.208059359261135,pass,
+dequantize.self,QuantizerKernels,0,tp measured,torch measured,0.0008463471507032713,0.056921069820721946,67.25499078412852,pass,
+log_sigmoid_backward,ActivationKernels,0,tp failed,torch measured,,0.02161468534419934,,,TypeError: log_sigmoid_backward() takes 2 positional arguments but 3 were given
+tanhshrink,ActivationKernels,,no reference,no reference,,,,,aten name has no callable entry
+choose_scale_float8,AffineQuantKernels,,no reference,no reference,,,,,aten name has no callable entry
+dequantize_affine,AffineQuantKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantize_affine,AffineQuantKernels,,no reference,no reference,,,,,aten name has no callable entry
+_scaled_dot_product_attention_math,AttentionKernels,3,tp failed,torch measured,,0.18550396586457887,,,TypeError: where condition must be a boolean tensor
+_transform_bias_rescale_qkv,AttentionKernels,,bad inputs,,,,,,"RuntimeError: Expected D % num_head == 0 to be true, but got false.  (Could this error message be improved?  If so, please report an enhancement request to PyTorch.)"
+_transform_bias_rescale_qkv,AttentionKernels,3,,torch measured,,0.026636268012225628,,,missing TensorPlay case
+fused_rope,AttentionKernels,,no reference,no reference,,,,,aten name has no callable entry
+rotary_embedding,AttentionKernels,,no reference,no reference,,,,,aten name has no callable entry
+rotary_embedding_backward,AttentionKernels,,no reference,no reference,,,,,aten name has no callable entry
+scaled_dot_product_attention_backward,AttentionKernels,,no reference,no reference,,,,,aten name has no callable entry
+__iand__.Scalar,BinaryKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: ""bitwise_and_cpu"" not implemented for 'Float'"
+__iand__.Tensor,BinaryKernels,1,no reference,torch measured,,0.021919018278519314,,,no binding on this side
+__ilshift__.Scalar,BinaryKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: ""lshift_cpu"" not implemented for 'Float'"
+__ilshift__.Tensor,BinaryKernels,1,no reference,torch measured,,0.0411000025148193,,,no binding on this side
+__ior__.Scalar,BinaryKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: ""bitwise_or_cpu"" not implemented for 'Float'"
+__ior__.Tensor,BinaryKernels,1,no reference,torch measured,,0.02166118162373702,,,no binding on this side
+__irshift__.Scalar,BinaryKernels,,bad inputs,,,,,,"NotImplementedError: ""rshift_cpu"" not implemented for 'Float'"
+__irshift__.Scalar,BinaryKernels,1,,torch measured,,0.07174282024304073,,,missing TensorPlay case
+__irshift__.Tensor,BinaryKernels,1,no reference,torch measured,,0.08558221161365509,,,no binding on this side
+__ixor__.Scalar,BinaryKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: ""bitwise_xor_cpu"" not implemented for 'Float'"
+__ixor__.Tensor,BinaryKernels,1,no reference,torch measured,,0.021620350889861584,,,no binding on this side
+__lshift__.Scalar,BinaryKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: ""lshift_cpu"" not implemented for 'Float'"
+__rshift__.Scalar,BinaryKernels,,bad inputs,,,,,,"NotImplementedError: ""rshift_cpu"" not implemented for 'Float'"
+__rshift__.Scalar,BinaryKernels,0,,torch measured,,0.08272232953459024,,,missing TensorPlay case
+clamp,BinaryKernels,,bad inputs,bad inputs,,,,,RuntimeError: torch.clamp: At least one of 'min' or 'max' must not be None
+clamp_,BinaryKernels,,bad inputs,bad inputs,,,,,RuntimeError: torch.clamp: At least one of 'min' or 'max' must not be None
+clamp_backward,BinaryKernels,,no reference,no reference,,,,,aten name has no callable entry
+clip_,BinaryKernels,,bad inputs,bad inputs,,,,,RuntimeError: torch.clamp: At least one of 'min' or 'max' must not be None
+float_power_.Scalar,BinaryKernels,,bad inputs,bad inputs,,,,,RuntimeError: the base given to float_power_ has dtype Float but the operation's result requires dtype Double
+float_power_.Tensor,BinaryKernels,,bad inputs,bad inputs,,,,,RuntimeError: the base given to float_power_ has dtype Float but the operation's result requires dtype Double
+fused_mul_add,BinaryKernels,,no reference,no reference,,,,,aten name has no callable entry
+fused_mul_add.Scalar,BinaryKernels,,no reference,no reference,,,,,aten name has no callable entry
+squared_difference,BinaryKernels,,no reference,no reference,,,,,aten name has no callable entry
+xlog1py,BinaryKernels,,no reference,no reference,,,,,aten name has no callable entry
+_conv_depthwise2d,ConvPoolKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::_conv_depthwise2d' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selecti"
+adaptive_avg_pool2d_backward,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+adaptive_avg_pool3d_backward,ConvPoolKernels,3,tp failed,torch measured,,0.03446821744243304,,,TypeError: adaptive_avg_pool3d_backward() got an unexpected keyword argument 'grad_input'
+adaptive_max_pool1d,ConvPoolKernels,0,tp failed,torch measured,,0.043179032703240715,,,"RuntimeError: Expected status == ACL_SUCCESS to be true, but got false. aclnn aclnnAdaptiveMaxPool2d workspace query failed: [PID: 439332] 2026-12-10-21:26:45.950.733 AclNN_Parameter_Error(EZ1001): Te"
+adaptive_max_pool2d,ConvPoolKernels,0,tp failed,torch measured,,0.028438788528243702,,,"RuntimeError: Expected status == ACL_SUCCESS to be true, but got false. aclnn aclnnAdaptiveMaxPool2d workspace query failed: [PID: 439332] 2026-12-10-21:26:45.946.941 AclNN_Parameter_Error(EZ1001): Te"
+adaptive_max_pool2d_backward,ConvPoolKernels,3,tp failed,torch measured,,0.028087447086970013,,,TypeError: adaptive_max_pool2d_backward() takes 2 positional arguments but 3 were given
+adaptive_max_pool2d_with_indices,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+adaptive_max_pool2d_with_indices_backward,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+adaptive_max_pool3d_backward,ConvPoolKernels,3,tp measured,,0.08300366656233867,,,pass,missing torch_npu case
+adaptive_max_pool3d_backward,ConvPoolKernels,,,bad inputs,,,,,"RuntimeError: adaptive_max_pool3d_backward:../third_party/op-plugin/op_plugin/ops/opapi/AdaptiveMaxPool3dBackwardKernelNpuOpApi.cpp:67 NPU function error: call aclnnAdaptiveMaxPool3dBackward failed, e"
+conv1d_grad_bias,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv1d_grad_input,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv1d_grad_weight,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv2d_grad_bias,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv2d_grad_input,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv2d_grad_weight,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv2d_relu,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv3d_grad_bias,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv3d_grad_input,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv3d_grad_weight,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv_depthwise3d,ConvPoolKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::conv_depthwise3d' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selectiv"
+conv_transpose1d_grad_bias,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv_transpose1d_grad_input,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv_transpose1d_grad_weight,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv_transpose2d_grad_bias,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv_transpose2d_grad_input,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv_transpose2d_grad_weight,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv_transpose3d_grad_bias,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv_transpose3d_grad_input,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+conv_transpose3d_grad_weight,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+convolution_backward_overrideable,ConvPoolKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: convolution_backward_overrideable: You are likely triggering this with tensor backend other than CPU/CUDA/MKLDNN, if this is intended, please use TORCH_LIBRARY_IMPL to override th"
+convolution_overrideable,ConvPoolKernels,,bad inputs,,,,,,"NotImplementedError: convolution_overrideable not implemented. You are likely triggering this with tensor backend other than CPU/CUDA/MKLDNN, if this is intended, please use TORCH_LIBRARY_IMPL to over"
+convolution_overrideable,ConvPoolKernels,0,,torch measured,,0.04150833313663801,,,missing TensorPlay case
+deform_conv2d,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+deform_conv2d_backward,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+max_pool2d_backward,ConvPoolKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::max_pool2d_backward' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selec"
+max_pool2d_with_indices_backward,ConvPoolKernels,,bad inputs,bad inputs,,,,,RuntimeError: Expected a tensor of dimension 4 and tensor.size[2] == 7 but got: dimension 4 and tensor.size[2] = 4
+max_pool3d_backward,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+max_pool3d_with_indices_backward,ConvPoolKernels,3,tp measured,,0.08603204817821582,,,pass,missing torch_npu case
+max_pool3d_with_indices_backward,ConvPoolKernels,,,bad inputs,,,,,RuntimeError: max_pool3d_with_indices_backward:../third_party/op-plugin/op_plugin/ops/opapi/MaxPool3dWithIndicesBackwardKernelNpuOpApi.cpp:86 NPU function error: call aclnnMaxPool3dWithArgmaxBackward 
+max_unpool2d,ConvPoolKernels,3,tp failed,,,,,,"RuntimeError: Expected status == ACL_SUCCESS to be true, but got false. aclnn aclnnMaxUnpool2d workspace query failed: [PID: 439332] 2026-12-10-21:26:45.890.865 AclNN_Parameter_Error(EZ1001): The outp"
+max_unpool2d,ConvPoolKernels,5,,torch measured,,0.029076139132181805,,,missing TensorPlay case
+max_unpool2d_backward,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+max_unpool3d,ConvPoolKernels,3,tp measured,,0.06425653118640184,,,fail: max|diff|=2.34,missing torch_npu case
+max_unpool3d,ConvPoolKernels,,,bad inputs,,,,,"RuntimeError: max_unpool3d:../third_party/op-plugin/op_plugin/ops/opapi/StructKernelNpuOpApi.cpp:2256 NPU function error: call aclnnMaxUnpool3d failed, error code is 161002
+[ERROR] 2026-12-10-21:26:55"
+max_unpool3d_backward,ConvPoolKernels,,no reference,no reference,,,,,aten name has no callable entry
+upsample_linear1d,ConvPoolKernels,0,tp failed,torch measured,,0.028139282949268818,,,"RuntimeError: Expected status == ACL_SUCCESS to be true, but got false. aclnn aclnnUpsampleLinear1d workspace query failed: [PID: 439332] 2026-12-10-21:26:46.115.472 AclNN_Parameter_Error(EZ1001): Sca"
+contiguous,CopyKernels,,bad inputs,bad inputs,,,,,"RuntimeError: aten::contiguous() Expected a value of type 'int' for argument 'memory_format' but instead found type 'NoneType'.
+Position: 1
+Value: None
+Declaration: aten::contiguous(Tensor(a) self, *,"
+empty,CopyKernels,0,host fallback,torch measured,,0.0059376005083322525,,,result left the device; the call ran on the host
+empty.memory_format,CopyKernels,0,host fallback,torch measured,,0.005974100592235724,,,result left the device; the call ran on the host
+full,CopyKernels,0,host fallback,torch measured,,0.008030965303381285,,,result left the device; the call ran on the host
+ones,CopyKernels,0,host fallback,torch measured,,0.007728952914476395,,,result left the device; the call ran on the host
+zeros,CopyKernels,0,host fallback,torch measured,,0.0077233028908570605,,,result left the device; the call ran on the host
+einsum,EinsumKernels,,bad inputs,bad inputs,,,,,RuntimeError: einsum(): expected contraction path given in path parameter to have size 4 but got 2
+embedding_bag,EmbeddingKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Expected tensor for argument #1 'indices' to have one of the following scalar types: Long, Int; but got torch.FloatTensor instead (while checking arguments for embedding_bag)"
+embedding_bag.padding_idx,EmbeddingKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Expected tensor for argument #1 'indices' to have one of the following scalar types: Long, Int; but got torch.FloatTensor instead (while checking arguments for embedding_bag)"
+_fake_quantize_per_tensor_affine_cachemask_tensor_qparams,FakeQuantKernels,,bad inputs,bad inputs,,,,,RuntimeError: a Tensor with 48 elements cannot be converted to Scalar
+_fused_moving_avg_obs_fq_helper,FakeQuantKernels,,bad inputs,bad inputs,,,,,RuntimeError: Error in fused_moving_avg_obs_fake_quant_cpu: ch_axis must be < self.dim()
+fake_quantize_per_tensor_affine.tensor_qparams,FakeQuantKernels,,bad inputs,bad inputs,,,,,RuntimeError: a Tensor with 4 elements cannot be converted to Scalar
+fused_moving_avg_obs_fake_quant,FakeQuantKernels,,bad inputs,bad inputs,,,,,RuntimeError: Error in fused_moving_avg_obs_fake_quant_cpu: ch_axis must be < self.dim()
+_amp_foreach_non_finite_check_and_unscale_,ForeachKernels,,bad inputs,bad inputs,,,,,RuntimeError: inv_scale must be a 1-element tensor.
+_foreach_,ForeachKernels,,no reference,no reference,,,,,aten name has no callable entry
+_foreach_addcdiv.Tensor,ForeachKernels,,bad inputs,bad inputs,,,,,TypeError: 'float' object cannot be interpreted as an integer
+_foreach_addcdiv_.Tensor,ForeachKernels,,bad inputs,bad inputs,,,,,TypeError: 'float' object cannot be interpreted as an integer
+_foreach_addcmul.Tensor,ForeachKernels,,bad inputs,bad inputs,,,,,TypeError: 'float' object cannot be interpreted as an integer
+_foreach_addcmul_.Tensor,ForeachKernels,,bad inputs,bad inputs,,,,,TypeError: 'float' object cannot be interpreted as an integer
+_foreach_clone,ForeachKernels,,no reference,no reference,,,,,aten name has no callable entry
+_foreach_mm,ForeachKernels,,no reference,no reference,,,,,aten name has no callable entry
+_foreach_powsum.Scalar,ForeachKernels,,no reference,no reference,,,,,aten name has no callable entry
+_foreach_sub.Tensor,ForeachKernels,,no reference,no reference,,,,,aten name has no callable entry
+_foreach_sub_.Tensor,ForeachKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_add,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_cos,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_div,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_exp,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_log,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_mm,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_mul,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_neg,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_pow,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_relu,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_sigmoid,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_sin,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_sqrt,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_sub,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+forward_tanh,ForwardKernels,,no reference,no reference,,,,,aten name has no callable entry
+add_relu,FusionKernels,,no reference,no reference,,,,,aten name has no callable entry
+fused_swiglu,FusionKernels,,no reference,no reference,,,,,aten name has no callable entry
+fused_swiglu_backward,FusionKernels,,no reference,no reference,,,,,aten name has no callable entry
+silu_and_mul,FusionKernels,,no reference,no reference,,,,,aten name has no callable entry
+silu_and_mul_backward,FusionKernels,,no reference,no reference,,,,,aten name has no callable entry
+silu_mul,FusionKernels,,no reference,no reference,,,,,aten name has no callable entry
+silu_mul_backward,FusionKernels,,no reference,no reference,,,,,aten name has no callable entry
+_index_put_impl_,IndexKernels,,bad inputs,bad inputs,,,,,"RuntimeError: aten::_index_put_impl_() Expected a value of type 'List[Optional[Tensor]]' for argument 'indices' but instead found type 'list'.
+Position: 1
+Value: [0, 1]
+Declaration: aten::_index_put_i"
+index_put,IndexKernels,,bad inputs,bad inputs,,,,,"RuntimeError: aten::index_put() Expected a value of type 'List[Optional[Tensor]]' for argument 'indices' but instead found type 'list'.
+Position: 1
+Value: [0, 1]
+Declaration: aten::index_put(Tensor se"
+index_put_,IndexKernels,,bad inputs,bad inputs,,,,,"RuntimeError: aten::index_put_() Expected a value of type 'List[Optional[Tensor]]' for argument 'indices' but instead found type 'list'.
+Position: 1
+Value: [0, 1]
+Declaration: aten::index_put_(Tensor("
+repeat_interleave.Tensor,IndexKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: ""repeat_interleave_cpu"" not implemented for 'Float'"
+masked_fill.Tensor,LogicalKernels,,bad inputs,bad inputs,,,,,"RuntimeError: masked_fill_ only supports a 0-dimensional value tensor, but got tensor with 2 dimension(s)."
+masked_fill_.Tensor,LogicalKernels,,bad inputs,bad inputs,,,,,"RuntimeError: masked_fill_ only supports a 0-dimensional value tensor, but got tensor with 2 dimension(s)."
+_ctc_loss,LossKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Expected 3-dimensional tensor, but got 2-dimensional tensor for argument #1 'log_probs' (while checking arguments for ctc_loss_allocate_outputs)"
+binary_cross_entropy,LossKernels,,bad inputs,bad inputs,,,,,RuntimeError: The size of tensor a (8) must match the size of tensor b (4) at non-singleton dimension 1
+binary_cross_entropy_backward,LossKernels,,bad inputs,bad inputs,,,,,RuntimeError: The size of tensor a (8) must match the size of tensor b (4) at non-singleton dimension 1
+binary_cross_entropy_with_logits,LossKernels,,bad inputs,bad inputs,,,,,RuntimeError: The size of tensor a (8) must match the size of tensor b (4) at non-singleton dimension 1
+binary_cross_entropy_with_logits_backward,LossKernels,,no reference,no reference,,,,,aten name has no callable entry
+binary_cross_entropy_with_logits_target_backward,LossKernels,,no reference,no reference,,,,,aten name has no callable entry
+cosine_embedding_loss,LossKernels,,bad inputs,bad inputs,,,,,RuntimeError: The size of tensor a (4) must match the size of tensor b (6) at non-singleton dimension 0
+cosine_embedding_loss_backward,LossKernels,,no reference,no reference,,,,,aten name has no callable entry
+ctc_loss.IntList,LossKernels,,bad inputs,bad inputs,,,,,RuntimeError: input_lengths must be of size batch_size
+ctc_loss.Tensor,LossKernels,,bad inputs,bad inputs,,,,,RuntimeError: input_lengths must be integral
+hinge_embedding_loss_backward,LossKernels,,no reference,no reference,,,,,aten name has no callable entry
+huber_loss_backward,LossKernels,,bad inputs,bad inputs,,,,,RuntimeError: The size of tensor a (8) must match the size of tensor b (4) at non-singleton dimension 1
+kl_div,LossKernels,,bad inputs,bad inputs,,,,,RuntimeError: kl_div: Integral inputs not supported.
+kl_div_backward,LossKernels,,no reference,no reference,,,,,aten name has no callable entry
+l1_loss_backward,LossKernels,,no reference,no reference,,,,,aten name has no callable entry
+margin_ranking_loss_backward,LossKernels,,no reference,no reference,,,,,aten name has no callable entry
+mse_loss_backward,LossKernels,,bad inputs,bad inputs,,,,,RuntimeError: The size of tensor a (8) must match the size of tensor b (4) at non-singleton dimension 1
+multi_margin_loss,LossKernels,,bad inputs,bad inputs,,,,,"RuntimeError: inconsistent target size, expected 6 but got [4]"
+multi_margin_loss_backward,LossKernels,,bad inputs,bad inputs,,,,,"RuntimeError: inconsistent target size, expected 6 but got [4, 4]"
+multilabel_soft_margin_loss,LossKernels,,no reference,no reference,,,,,aten name has no callable entry
+multilabel_soft_margin_loss_backward,LossKernels,,no reference,no reference,,,,,aten name has no callable entry
+multilabel_soft_margin_loss_target_backward,LossKernels,,no reference,no reference,,,,,aten name has no callable entry
+poisson_nll_loss_backward,LossKernels,,no reference,no reference,,,,,aten name has no callable entry
+smooth_l1_loss,LossKernels,3,tp measured,,0.028421954872707527,,,pass,missing torch_npu case
+smooth_l1_loss,LossKernels,,,bad inputs,,,,,"RuntimeError: smooth_l1_loss:../third_party/op-plugin/op_plugin/ops/opapi/SmoothL1LossKernelNpuOpApi.cpp:42 NPU function error: call aclnnSmoothL1Loss failed, error code is 161002
+[ERROR] 2026-12-10-2"
+smooth_l1_loss_backward,LossKernels,3,tp measured,,0.11143011506646872,,,pass,missing torch_npu case
+smooth_l1_loss_backward,LossKernels,,,bad inputs,,,,,RuntimeError: The size of tensor a (8) must match the size of tensor b (4) at non-singleton dimension 1
+soft_margin_loss,LossKernels,3,tp measured,,0.028598448261618614,,,pass,missing torch_npu case
+soft_margin_loss,LossKernels,,,bad inputs,,,,,"RuntimeError: soft_margin_loss:../third_party/op-plugin/op_plugin/ops/opapi/StructKernelNpuOpApi.cpp:3176 NPU function error: call aclnnSoftMarginLoss failed, error code is 161002
+[ERROR] 2026-12-10-2"
+soft_margin_loss_backward,LossKernels,3,tp measured,,0.10748788093527158,,,pass,missing torch_npu case
+soft_margin_loss_backward,LossKernels,,,bad inputs,,,,,RuntimeError: The size of tensor a (8) must match the size of tensor b (4) at non-singleton dimension 1
+_cholesky_solve_helper,MatmulKernels,0,tp measured,,0.15132025194664797,,,fail: max|diff|=4.76e+16,missing torch_npu case
+_cholesky_solve_helper,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+_compute_linear_combination,MatmulKernels,0,tp measured,,0.06790959741920233,,,fail: max|diff|=1.92e+30,missing torch_npu case
+_compute_linear_combination,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+_linalg_svd,MatmulKernels,,bad inputs,bad inputs,,,,,RuntimeError: torch.linalg.svd: keyword argument `driver=` is only supported on CUDA inputs with cuSOLVER backend.
+_linalg_svd.U,MatmulKernels,,bad inputs,bad inputs,,,,,RuntimeError: torch.linalg.svd: keyword argument `driver=` is only supported on CUDA inputs with cuSOLVER backend.
+addbmm,MatmulKernels,,bad inputs,bad inputs,,,,,"IndexError: Dimension out of range (expected to be in range of [-2, 1], but got 2)"
+addbmm_,MatmulKernels,,bad inputs,bad inputs,,,,,"IndexError: Dimension out of range (expected to be in range of [-2, 1], but got 2)"
+addmv,MatmulKernels,,bad inputs,bad inputs,,,,,"RuntimeError: vector + matrix @ vector expected, got 2, 2, 1"
+addmv_,MatmulKernels,,bad inputs,bad inputs,,,,,"RuntimeError: vector + matrix @ vector expected, got 2, 2, 1"
+baddbmm,MatmulKernels,,bad inputs,bad inputs,,,,,"RuntimeError: The expanded size of the tensor (3) must match the existing size (4) at non-singleton dimension 2.  Target sizes: [2, 4, 3].  Tensor sizes: [6, 4]"
+baddbmm_,MatmulKernels,,bad inputs,bad inputs,,,,,"RuntimeError: The expanded size of the tensor (3) must match the existing size (4) at non-singleton dimension 2.  Target sizes: [2, 4, 3].  Tensor sizes: [6, 4]"
+bmm,MatmulKernels,,bad inputs,bad inputs,,,,,RuntimeError: batch1 must be a 3D tensor
+chain_matmul,MatmulKernels,,bad inputs,bad inputs,,,,,"RuntimeError: multi_dot(): tensors 0 and 1 with shapes [4, 5] and [4, 5] cannot be multiplied"
+chain_matmul.out,MatmulKernels,,no reference,no reference,,,,,"out variant, covered by its functional form"
+cholesky,MatmulKernels,,bad inputs,bad inputs,,,,,"RuntimeError: cholesky: A must be batches of square matrices, but they are 6 by 8 matrices"
+cholesky_inverse,MatmulKernels,3,tp measured,,0.09273933246731758,,,pass,missing torch_npu case
+cholesky_inverse,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+cholesky_solve,MatmulKernels,3,tp measured,,0.10837823307762544,,,pass,missing torch_npu case
+cholesky_solve,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+cross,MatmulKernels,3,tp measured,,0.021806017806132633,,,pass,missing torch_npu case
+cross,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+grouped_mm,MatmulKernels,,no reference,no reference,,,,,aten name has no callable entry
+inner,MatmulKernels,0,tp measured,,0.02156051341444254,,,pass,missing torch_npu case
+inner,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+inner_backward_other,MatmulKernels,,no reference,no reference,,,,,aten name has no callable entry
+inner_backward_self,MatmulKernels,,no reference,no reference,,,,,aten name has no callable entry
+kron,MatmulKernels,0,tp measured,,0.021834516276915867,,,pass,missing torch_npu case
+kron,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+linalg_cholesky,MatmulKernels,,bad inputs,bad inputs,,,,,"RuntimeError: linalg.cholesky: A must be batches of square matrices, but they are 6 by 8 matrices"
+linalg_cholesky_ex,MatmulKernels,3,tp failed,,,,,,"RuntimeError: Calling linalg.cholesky on a CPU tensor requires a LAPACK library. TensorPlay resolves one at runtime from numpy's bundled OpenBLAS (install numpy and import it first, or set TP_LAPACK_L"
+linalg_cholesky_ex,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+linalg_cond,MatmulKernels,0,tp measured,,0.10597937119503816,,,pass,missing torch_npu case
+linalg_cond,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+linalg_cond.p_str,MatmulKernels,,bad inputs,bad inputs,,,,,"RuntimeError: linalg.cond(ord=sum): A must be batches of square matrices, but they are 6 by 8 matrices"
+linalg_matrix_norm,MatmulKernels,0,tp measured,,0.03460588244100412,,,pass,missing torch_npu case
+linalg_matrix_norm,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+linalg_matrix_norm.str_ord,MatmulKernels,,bad inputs,bad inputs,,,,,RuntimeError: linalg.matrix_norm: Order sum not supported.
+linalg_matrix_power,MatmulKernels,3,tp measured,,0.028080617388089497,,,pass,missing torch_npu case
+linalg_matrix_power,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+linalg_matrix_rank,MatmulKernels,0,tp measured,,0.09523870733877023,,,pass,missing torch_npu case
+linalg_matrix_rank,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+linalg_matrix_rank.atol_rtol_float,MatmulKernels,0,tp measured,,0.09531636411945026,,,pass,missing torch_npu case
+linalg_matrix_rank.atol_rtol_float,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+linalg_matrix_rank.atol_rtol_tensor,MatmulKernels,0,tp failed,,,,,,"RuntimeError: Calling linalg.svd on a CPU tensor requires a LAPACK library. TensorPlay resolves one at runtime from numpy's bundled OpenBLAS (install numpy and import it first, or set TP_LAPACK_LIB to"
+linalg_matrix_rank.atol_rtol_tensor,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+linalg_matrix_rank.tol_tensor,MatmulKernels,0,tp failed,,,,,,"RuntimeError: Calling linalg.svd on a CPU tensor requires a LAPACK library. TensorPlay resolves one at runtime from numpy's bundled OpenBLAS (install numpy and import it first, or set TP_LAPACK_LIB to"
+linalg_matrix_rank.tol_tensor,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+linalg_matrix_sqrth,MatmulKernels,,no reference,no reference,,,,,aten name has no callable entry
+linalg_multi_dot,MatmulKernels,,bad inputs,bad inputs,,,,,"RuntimeError: multi_dot(): tensors 0 and 1 with shapes [4, 5] and [4, 5] cannot be multiplied"
+linalg_polar,MatmulKernels,,no reference,no reference,,,,,aten name has no callable entry
+linalg_qr,MatmulKernels,0,tp measured,,0.08648304889599483,,,pass,missing torch_npu case
+linalg_qr,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+linalg_solve_triangular,MatmulKernels,3,tp measured,,0.06388003627459209,,,pass,missing torch_npu case
+linalg_solve_triangular,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+linalg_tensorinv,MatmulKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Expected self to satisfy the requirement prod(self.shape[ind:]) == prod(self.shape[:ind]), but got 8 != 6"
+linalg_tensorsolve,MatmulKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Expected self to satisfy the requirement prod(self.shape[other.ndim:]) == prod(self.shape[:other.ndim]), but got 1 != 48"
+linear,MatmulKernels,,bad inputs,bad inputs,,,,,RuntimeError: mat1 and mat2 shapes cannot be multiplied (1x4 and 5x6)
+matmul_backward_other,MatmulKernels,,no reference,no reference,,,,,aten name has no callable entry
+matmul_backward_self,MatmulKernels,,no reference,no reference,,,,,aten name has no callable entry
+matrix_power,MatmulKernels,3,tp measured,,0.028086950381596882,,,pass,missing torch_npu case
+matrix_power,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+mv,MatmulKernels,0,tp measured,,0.02161868227024873,,,pass,missing torch_npu case
+mv,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+nuclear_norm,MatmulKernels,0,tp measured,,0.0937393323207895,,,pass,missing torch_npu case
+nuclear_norm,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+outer,MatmulKernels,4,tp measured,,0.021445999542872112,,,pass,missing torch_npu case
+outer,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+svd,MatmulKernels,0,tp measured,,0.08710471447557211,,,fail: max|diff|=0.801,missing torch_npu case
+svd,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+triangular_solve,MatmulKernels,3,tp measured,,0.09295631510516007,,,pass,missing torch_npu case
+triangular_solve,MatmulKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507035"
+_assert_async.msg,MiscKernels,0,tp failed,torch measured,,0.030124979093670845,,,TypeError: _assert_async() takes 1 positional argument but 2 were given
+_cumulative_trapezoid_backward,MiscKernels,,no reference,no reference,,,,,aten name has no callable entry
+_functional_assert_async.msg,MiscKernels,,bad inputs,bad inputs,,,,,RuntimeError: Boolean value of Tensor with more than one value is ambiguous
+_trapezoid_backward,MiscKernels,,no reference,no reference,,,,,aten name has no callable entry
+arange,MiscKernels,0,host fallback,torch measured,,0.007094955071806908,,,result left the device; the call ran on the host
+arange.end,MiscKernels,,no reference,no reference,,,,,aten name has no callable entry
+box_iou,MiscKernels,,no reference,no reference,,,,,aten name has no callable entry
+cov,MiscKernels,,bad inputs,bad inputs,,,,,RuntimeError: cov(): expected fweights to have one or fewer dimensions but got fweights with 2 dimensions
+eye,MiscKernels,0,host fallback,torch measured,,0.006475602276623249,,,result left the device; the call ran on the host
+linspace,MiscKernels,0,host fallback,torch measured,,0.006088094475368659,,,result left the device; the call ran on the host
+logspace,MiscKernels,0,host fallback,torch measured,,0.006717784951130549,,,result left the device; the call ran on the host
+mse_loss,MiscKernels,3,tp measured,,0.0820678115511934,,,pass,missing torch_npu case
+mse_loss,MiscKernels,,,bad inputs,,,,,"RuntimeError: mse_loss:../third_party/op-plugin/op_plugin/ops/opapi/MseLossKernelNpuOpApi.cpp:48 NPU function error: call aclnnMseLoss failed, error code is 161002
+[ERROR] 2026-12-10-21:31:02 (PID:442"
+_fused_rms_norm,NormalizationKernels,,bad inputs,bad inputs,,,,,"RuntimeError: aten::_fused_rms_norm() is missing value for argument 'eps'. Declaration: aten::_fused_rms_norm(Tensor input, int[] normalized_shape, Tensor? weight, float? eps) -> (Tensor, Tensor)"
+_fused_rms_norm_backward,NormalizationKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::_fused_rms_norm_backward' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the "
+batch_norm,NormalizationKernels,0,tp failed,torch measured,,0.03716241723547379,,,TypeError: batch_norm() takes 8 positional arguments but 9 were given
+batch_norm_backward,NormalizationKernels,5,tp failed,torch measured,,1.3706179335713387,,,TypeError: batch_norm_backward() takes from 2 to 7 positional arguments but 11 were given
+batch_norm_backward_elemt,NormalizationKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::batch_norm_backward_elemt' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the"
+batch_norm_backward_reduce,NormalizationKernels,,bad inputs,,,,,,"NotImplementedError: Could not run 'aten::batch_norm_backward_reduce' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during th"
+batch_norm_backward_reduce,NormalizationKernels,5,,torch measured,,0.056517403572797775,,,missing TensorPlay case
+batch_norm_elemt,NormalizationKernels,,bad inputs,,,,,,"NotImplementedError: Could not run 'aten::batch_norm_elemt' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selectiv"
+batch_norm_elemt,NormalizationKernels,0,,torch measured,,0.047672586515545845,,,missing TensorPlay case
+batch_norm_gather_stats_with_counts,NormalizationKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::batch_norm_gather_stats_with_counts' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted "
+batch_norm_stats,NormalizationKernels,,bad inputs,,,,,,"NotImplementedError: Could not run 'aten::batch_norm_stats' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selectiv"
+batch_norm_stats,NormalizationKernels,0,,torch measured,,0.034914546025296055,,,missing TensorPlay case
+cross_entropy_loss,NormalizationKernels,,bad inputs,bad inputs,,,,,ValueError: Expected input batch_size (6) to match target batch_size (4).
+group_norm,NormalizationKernels,0,tp failed,torch measured,,0.05349084579696258,,,TypeError: group_norm() takes from 2 to 5 positional arguments but 6 were given
+group_norm_backward,NormalizationKernels,,no reference,no reference,,,,,aten name has no callable entry
+instance_norm,NormalizationKernels,0,tp failed,torch measured,,0.16802582734574875,,,TypeError: instance_norm() takes from 1 to 8 positional arguments but 9 were given
+instance_norm_backward,NormalizationKernels,,no reference,no reference,,,,,aten name has no callable entry
+layer_norm,NormalizationKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Expected weight to be of same shape as normalized_shape, but got weight of shape [4] and normalized_shape = [0, 1]"
+layer_norm_backward,NormalizationKernels,,no reference,no reference,,,,,aten name has no callable entry
+native_batch_norm_backward,NormalizationKernels,0,tp failed,,,,,,"RuntimeError: Expected status == ACL_SUCCESS to be true, but got false. aclnn aclnnBatchNormBackward workspace query failed: [PID: 442908] 2026-12-10-21:31:10.662.906 AclNN_Parameter_Error(EZ1001): Ex"
+native_batch_norm_backward,NormalizationKernels,,,bad inputs,,,,,"RuntimeError: native_batch_norm_backward:../third_party/op-plugin/op_plugin/ops/opapi/BatchNormBackwardKernelNpuOpApi.cpp:46 NPU function error: call aclnnBatchNormBackward failed, error code is 16100"
+native_group_norm,NormalizationKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Expected weight to be a vector of size equal to the number of channels in input, but got weight of shape [4] and input of shape [2, 4, 5, 5]"
+native_group_norm_backward,NormalizationKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Expected dY.numel() == N * C * HxW to be true, but got false.  (Could this error message be improved?  If so, please report an enhancement request to PyTorch.)"
+native_layer_norm,NormalizationKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Expected weight to be of same shape as normalized_shape, but got weight of shape [4] and normalized_shape = [0, 1]"
+native_layer_norm_backward,NormalizationKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Expected weight to be of same shape as normalized_shape, but got weight of shape [4] and normalized_shape = [0, 1]"
+nll_loss,NormalizationKernels,,bad inputs,bad inputs,,,,,"RuntimeError: size mismatch (got input: [6, 8], target: [4])"
+nll_loss2d,NormalizationKernels,,bad inputs,bad inputs,,,,,RuntimeError: only batches of spatial targets supported (3D tensors) but got targets of dimension: 2
+nll_loss2d_backward,NormalizationKernels,,bad inputs,bad inputs,,,,,RuntimeError: only batches of spatial targets supported (3D tensors) but got targets of dimension: 2
+nll_loss2d_forward,NormalizationKernels,,bad inputs,bad inputs,,,,,RuntimeError: only batches of spatial targets supported (3D tensors) but got targets of dimension: 2
+nll_loss_backward,NormalizationKernels,,bad inputs,bad inputs,,,,,"RuntimeError: 0D or 1D target tensor expected, multi-target not supported"
+nll_loss_forward,NormalizationKernels,,bad inputs,bad inputs,,,,,"RuntimeError: 0D or 1D target tensor expected, multi-target not supported"
+rms_norm,NormalizationKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Expected weight to be of same shape as normalized_shape, but got weight of shape [4] and normalized_shape = [0, 1]"
+quantize_per_channel,QuantizeKernels,,bad inputs,bad inputs,,,,,"RuntimeError: aten::quantize_per_channel() is missing value for argument 'dtype'. Declaration: aten::quantize_per_channel(Tensor self, Tensor scales, Tensor zero_points, int axis, ScalarType dtype) ->"
+quantize_per_tensor,QuantizeKernels,,bad inputs,bad inputs,,,,,"RuntimeError: aten::quantize_per_tensor() is missing value for argument 'dtype'. Declaration: aten::quantize_per_tensor(Tensor self, float scale, int zero_point, ScalarType dtype) -> Tensor"
+quantized_add,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_batch_norm,QuantizedKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::quantized_batch_norm' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the sele"
+quantized_batch_norm_relu,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_cat,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_cat_relu,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_clamp,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_conv1d,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_conv2d,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_conv2d_prepack,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_conv2d_unpack,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_conv3d,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_div,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_elu,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_group_norm,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_hardsigmoid,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_hardswish,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_instance_norm,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_layer_norm,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_leaky_relu,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_linear,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_linear_dynamic,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_max_pool1d,QuantizedKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::quantized_max_pool1d' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the sele"
+quantized_max_pool2d,QuantizedKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::quantized_max_pool2d' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the sele"
+quantized_max_pool3d,QuantizedKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::quantized_max_pool3d' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the sele"
+quantized_mul,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_relu,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_relu6,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_sigmoid,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_sub,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+quantized_tanh,QuantizedKernels,,no reference,no reference,,,,,aten name has no callable entry
+_empty_affine_quantized,QuantizerKernels,,bad inputs,bad inputs,,,,,RuntimeError: Creation of quantized tensor requires quantized dtype like torch.quint8
+_empty_per_channel_affine_quantized,QuantizerKernels,,bad inputs,bad inputs,,,,,RuntimeError: Creation of quantized tensor requires quantized dtype like torch.quint8
+_make_per_channel_quantized_tensor,QuantizerKernels,,bad inputs,bad inputs,,,,,RuntimeError: Creation of quantized tensor requires quantized dtype like torch.quint8
+_make_per_tensor_quantized_tensor,QuantizerKernels,,bad inputs,bad inputs,,,,,RuntimeError: Creation of quantized tensor requires quantized dtype like torch.quint8
+empty_quantized,QuantizerKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::empty_quantized' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selective"
+int_repr,QuantizerKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::int_repr' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selective/custom"
+q_per_channel_axis,QuantizerKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::q_per_channel_axis' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the select"
+q_per_channel_scales,QuantizerKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::q_per_channel_scales' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the sele"
+q_per_channel_zero_points,QuantizerKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::q_per_channel_zero_points' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the"
+q_scale,QuantizerKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::q_scale' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selective/custom "
+q_zero_point,QuantizerKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::q_zero_point' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selective/cu"
+qscheme,QuantizerKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::qscheme' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selective/custom "
+quantize_per_tensor_dynamic,QuantizerKernels,,bad inputs,bad inputs,,,,,"RuntimeError: aten::quantize_per_tensor_dynamic() Expected a value of type 'int' for argument 'dtype' but instead found type 'NoneType'.
+Position: 1
+Value: None
+Declaration: aten::quantize_per_tensor_"
+gru,RNNKernels,,bad inputs,bad inputs,,,,,RuntimeError: got an incorrect number of RNN parameters
+lstm,RNNKernels,,bad inputs,bad inputs,,,,,RuntimeError: lstm expects two hidden states
+rnn_relu,RNNKernels,,bad inputs,bad inputs,,,,,RuntimeError: got an incorrect number of RNN parameters
+rnn_tanh,RNNKernels,,bad inputs,bad inputs,,,,,RuntimeError: got an incorrect number of RNN parameters
+_alpha_dropout_backward,RandomKernels,,no reference,no reference,,,,,aten name has no callable entry
+_feature_dropout_backward,RandomKernels,,no reference,no reference,,,,,aten name has no callable entry
+bernoulli,RandomKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Expected p_in >= 0 && p_in <= 1 to be true, but got false.  (Could this error message be improved?  If so, please report an enhancement request to PyTorch.)"
+bernoulli.p,RandomKernels,0,tp measured,,0.036701420322060585,,,pass,missing torch_npu case
+bernoulli.p,RandomKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507018"
+bernoulli_.Tensor,RandomKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Expected p_in >= 0 && p_in <= 1 to be true, but got false.  (Could this error message be improved?  If so, please report an enhancement request to PyTorch.)"
+bernoulli_.float,RandomKernels,0,tp measured,,0.03694424716134866,,,pass,missing torch_npu case
+bernoulli_.float,RandomKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507018"
+cauchy_,RandomKernels,0,tp measured,,0.09394849961002667,,,fail: max|diff|=64.5,missing torch_npu case
+cauchy_,RandomKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507018"
+exponential_,RandomKernels,0,tp measured,,0.07994861031572024,,,fail: max|diff|=3.54,missing torch_npu case
+exponential_,RandomKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507018"
+geometric_,RandomKernels,,bad inputs,bad inputs,,,,,"RuntimeError: geometric_ expects p to be in (0, 1), but got p=1"
+log_normal_,RandomKernels,0,tp measured,,0.05253116444995006,,,fail: max|diff|=36.8,missing torch_npu case
+log_normal_,RandomKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507018"
+multinomial,RandomKernels,,bad inputs,bad inputs,,,,,"RuntimeError: probability tensor contains either `inf`, `nan` or element < 0"
+native_alpha_dropout,RandomKernels,,no reference,no reference,,,,,aten name has no callable entry
+native_dropout,RandomKernels,0,tp measured,,0.02846644880870978,,,pass,missing torch_npu case
+native_dropout,RandomKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507018"
+native_dropout_backward,RandomKernels,0,tp measured,,0.03490255524714788,,,pass,missing torch_npu case
+native_dropout_backward,RandomKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507018"
+native_dropout_double_backward,RandomKernels,,no reference,no reference,,,,,aten name has no callable entry
+native_feature_dropout,RandomKernels,,no reference,no reference,,,,,aten name has no callable entry
+normal_,RandomKernels,0,tp measured,,0.045880403680106006,,,fail: max|diff|=3.36,missing torch_npu case
+normal_,RandomKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507018"
+rand,RandomKernels,0,host fallback,torch measured,,0.006513786502182484,,,result left the device; the call ran on the host
+randint,RandomKernels,0,host fallback,torch measured,,0.008913300310571989,,,result left the device; the call ran on the host
+randint_like,RandomKernels,0,tp measured,,0.0747156950334708,,,pass,missing torch_npu case
+randint_like,RandomKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507018"
+randn,RandomKernels,0,host fallback,torch measured,,0.006369765227039655,,,result left the device; the call ran on the host
+random_,RandomKernels,0,tp measured,,0.0458007367948691,,,fail: max|diff|=1.63e+07,missing torch_npu case
+random_,RandomKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507018"
+randperm,RandomKernels,0,host fallback,torch measured,,0.007867471625407537,,,result left the device; the call ran on the host
+uniform_,RandomKernels,0,tp measured,,0.04593773434559504,,,pass,missing torch_npu case
+uniform_,RandomKernels,,,bad inputs,,,,,"RuntimeError: ACL stream synchronize failed, error code:507018"
+_log_softmax_backward_data,ReduceKernels,0,tp failed,torch measured,,0.02171351419140895,,,"TypeError: _log_softmax_backward_data() received an invalid combination of arguments - got (Tensor, Tensor, int, int), but expected one of:
+ * _log_softmax_backward_data(Tensor grad_output, Tensor out"
+_softmax_backward_data,ReduceKernels,0,tp failed,torch measured,,0.021830022645493347,,,"TypeError: _softmax_backward_data() received an invalid combination of arguments - got (Tensor, Tensor, int, int), but expected one of:
+ * _softmax_backward_data(Tensor grad_output, Tensor output, int"
+_sum_dim_backward,ReduceKernels,,no reference,no reference,,,,,aten name has no callable entry
+linalg__powsum,ReduceKernels,,no reference,no reference,,,,,aten name has no callable entry
+linalg_norm.ord_str,ReduceKernels,,bad inputs,bad inputs,,,,,RuntimeError: linalg.matrix_norm: Order sum not supported.
+mean_dim_backward,ReduceKernels,,no reference,no reference,,,,,aten name has no callable entry
+nanmean,ReduceKernels,0,tp failed,torch measured,,0.06724673633774121,,,"TypeError: nanmean() received an invalid combination of arguments - got (Tensor, list, bool), but expected one of:
+ * nanmean(Tensor self, int? dim=None, bool keepdim=False, *, DType? dtype=None): nan"
+native_norm,ReduceKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::native_norm' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selective/cus"
+native_norm.ScalarOpt_dim_dtype,ReduceKernels,,bad inputs,bad inputs,,,,,"RuntimeError: aten::native_norm() is missing value for argument 'dtype'. Declaration: aten::native_norm.ScalarOpt_dim_dtype(Tensor self, Scalar? p, int[1] dim, bool keepdim, ScalarType? dtype) -> Tens"
+norm.dim,ReduceKernels,,no reference,no reference,,,,,aten name has no callable entry
+prod.dim_IntList,ReduceKernels,,no reference,no reference,,,,,aten name has no callable entry
+sum_abs_error,ReduceKernels,,no reference,no reference,,,,,aten name has no callable entry
+sum_squared_error,ReduceKernels,,no reference,no reference,,,,,aten name has no callable entry
+_convert_indices_from_coo_to_csr,SelectKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Input is supposed to be a vector, but got 2 dimensional tensor."
+bincount,SelectKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: ""bincount_cpu"" not implemented for 'Float'"
+nanmedian.dim_values,SelectKernels,0,tp failed,,,,,,TypeError: nanmedian() got an unexpected keyword argument 'values'
+nanmedian.dim_values,SelectKernels,,,bad inputs,,,,,"RuntimeError: _copy_from_and_resize now only support copy with same size, or dst.numel() == 0!
+[ERROR] 2026-12-10-21:34:03 (PID:446427, Device:0, RankID:-1) ERR01007 OPS feature not supported"
+one_hot,SelectKernels,,bad inputs,,,,,,RuntimeError: one_hot is only applicable to index tensor of type LongTensor.
+one_hot,SelectKernels,1,,torch measured,,0.05027548565218846,,,missing TensorPlay case
+unique,SelectKernels,,no reference,no reference,,,,,aten name has no callable entry
+_chunk_cat,ShapeKernels,0,tp failed,torch measured,,0.037023269881804786,,,NotImplementedError: Kernel not found for op: _chunk_cat on backend: CPU
+_version,ShapeKernels,0,no reference,torch measured,,0.0017481856048107147,,,no binding on this side
+block_diag,ShapeKernels,,bad inputs,bad inputs,,,,,RuntimeError: aten::block_diag() expected at most 1 argument(s) but received 3 argument(s). Declaration: aten::block_diag(Tensor[] tensors) -> Tensor
+broadcast_tensors,ShapeKernels,,bad inputs,bad inputs,,,,,RuntimeError: aten::broadcast_tensors() expected at most 1 argument(s) but received 3 argument(s). Declaration: aten::broadcast_tensors(Tensor[] tensors) -> Tensor[]
+broadcast_to,ShapeKernels,,bad inputs,bad inputs,,,,,"RuntimeError: The expanded size of the tensor (1) must match the existing size (8) at non-singleton dimension 1.  Target sizes: [0, 1].  Tensor sizes: [6, 8]"
+cartesian_prod,ShapeKernels,,bad inputs,bad inputs,,,,,RuntimeError: aten::cartesian_prod() expected at most 1 argument(s) but received 3 argument(s). Declaration: aten::cartesian_prod(Tensor[] tensors) -> Tensor
+circular_pad_nd,ShapeKernels,,no reference,no reference,,,,,aten name has no callable entry
+circular_pad_nd_backward,ShapeKernels,,no reference,no reference,,,,,aten name has no callable entry
+col2im,ShapeKernels,,bad inputs,bad inputs,,,,,"RuntimeError: Expected size of input's dimension 1 to be divisible by the product of kernel_size, but got input.size(1)=6 and kernel_size=(2, 2)."
+col2im_backward,ShapeKernels,,no reference,no reference,,,,,aten name has no callable entry
+constant_pad_nd_backward,ShapeKernels,,no reference,no reference,,,,,aten name has no callable entry
+diagonal_backward,ShapeKernels,,bad inputs,,,,,,"IndexError: Dimension out of range (expected to be in range of [-2, 1], but got 2)"
+diagonal_backward,ShapeKernels,7,,torch measured,,0.03676941463102897,,,missing TensorPlay case
+diagonal_scatter,ShapeKernels,,bad inputs,bad inputs,,,,,"IndexError: Dimension out of range (expected to be in range of [-2, 1], but got 2)"
+expand,ShapeKernels,,bad inputs,bad inputs,,,,,"RuntimeError: The expanded size of the tensor (1) must match the existing size (8) at non-singleton dimension 1.  Target sizes: [0, 1].  Tensor sizes: [6, 8]"
+im2col_backward,ShapeKernels,,no reference,no reference,,,,,aten name has no callable entry
+is_coalesced,ShapeKernels,,bad inputs,bad inputs,,,,,RuntimeError: is_coalesced expected sparse coordinate tensor layout but got Strided
+is_contiguous.memory_format,ShapeKernels,,bad inputs,bad inputs,,,,,"RuntimeError: aten::is_contiguous() is missing value for argument 'memory_format'. Declaration: aten::is_contiguous.memory_format(Tensor self, MemoryFormat memory_format) -> bool"
+is_quantized,ShapeKernels,,no reference,no reference,,,,,aten name has no callable entry
+linalg_vander,ShapeKernels,,bad inputs,bad inputs,,,,,RuntimeError: N must be greater than 1.
+permute_backward,ShapeKernels,,no reference,no reference,,,,,aten name has no callable entry
+reflection_pad1d,ShapeKernels,,bad inputs,bad inputs,,,,,"RuntimeError: padding size is expected to be 2, but got: 1"
+reflection_pad1d_backward,ShapeKernels,,bad inputs,bad inputs,,,,,"RuntimeError: false INTERNAL ASSERT FAILED at ""/pytorch/aten/src/ATen/native/cpu/PaddingKernel.cpp"":387, please report a bug to PyTorch. expect input dim to be 1d, 2d, or 3d."
+reflection_pad2d,ShapeKernels,,bad inputs,bad inputs,,,,,"RuntimeError: padding size is expected to be 4, but got: 2"
+reflection_pad2d_backward,ShapeKernels,,bad inputs,bad inputs,,,,,"IndexError: Dimension out of range (expected to be in range of [-2, 1], but got 2)"
+reflection_pad3d,ShapeKernels,,bad inputs,bad inputs,,,,,"RuntimeError: padding size is expected to be 6, but got: 3"
+reflection_pad3d_backward,ShapeKernels,,bad inputs,bad inputs,,,,,RuntimeError: padding size is expected to be 6
+reflection_pad_nd,ShapeKernels,,no reference,no reference,,,,,aten name has no callable entry
+reflection_pad_nd_backward,ShapeKernels,,no reference,no reference,,,,,aten name has no callable entry
+replication_pad1d,ShapeKernels,,bad inputs,bad inputs,,,,,RuntimeError: padding size is expected to be 2
+replication_pad1d_backward,ShapeKernels,,bad inputs,bad inputs,,,,,RuntimeError: padding size is expected to be 2
+replication_pad2d,ShapeKernels,,bad inputs,bad inputs,,,,,RuntimeError: padding size is expected to be 4
+replication_pad2d_backward,ShapeKernels,,bad inputs,bad inputs,,,,,RuntimeError: padding size is expected to be 4
+replication_pad3d,ShapeKernels,,bad inputs,bad inputs,,,,,RuntimeError: padding size is expected to be 6
+replication_pad3d_backward,ShapeKernels,,bad inputs,bad inputs,,,,,RuntimeError: padding size is expected to be 6
+replication_pad_nd,ShapeKernels,,no reference,no reference,,,,,aten name has no callable entry
+replication_pad_nd_backward,ShapeKernels,,no reference,no reference,,,,,aten name has no callable entry
+select_backward,ShapeKernels,,bad inputs,bad inputs,,,,,"IndexError: select(): index 1 out of range for tensor of size [0, 1] at dimension 1"
+select_scatter,ShapeKernels,,bad inputs,bad inputs,,,,,"RuntimeError: expected src to have a size equal to the slice of self. src size = [6, 8], slice size = [6]"
+size.int,ShapeKernels,0,tp failed,torch measured,,0.0026492013906439147,,,TypeError: size() takes 1 positional argument but 2 were given
+slice_backward,ShapeKernels,,bad inputs,,,,,,RuntimeError: The size of tensor a (0) must match the size of tensor b (6) at non-singleton dimension 0
+slice_backward,ShapeKernels,0,,torch measured,,0.02373104604581992,,,missing TensorPlay case
+squeeze_backward,ShapeKernels,,no reference,no reference,,,,,aten name has no callable entry
+stride.int,ShapeKernels,0,tp failed,torch measured,,0.002629379741847515,,,TypeError: stride() takes 1 positional argument but 2 were given
+trace_backward,ShapeKernels,,bad inputs,bad inputs,,,,,"RuntimeError: index_fill_ only supports a 0-dimensional value tensor, but got tensor with 2 dimension(s)."
+unfold_backward,ShapeKernels,,bad inputs,,,,,,"RuntimeError: output with shape [0, 1, 1] doesn't match the broadcast shape [0, 6, 8]"
+unfold_backward,ShapeKernels,5,,torch measured,,0.020808835203448933,,,missing TensorPlay case
+snn_lif_seq,SnnKernels,,no reference,no reference,,,,,aten name has no callable entry
+snn_lif_step,SnnKernels,,no reference,no reference,,,,,aten name has no callable entry
+snn_surrogate_grad,SnnKernels,,no reference,no reference,,,,,aten name has no callable entry
+_coalesce,SparseKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::_coalesce' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selective/custo"
+_nnz,SparseKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::_nnz' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selective/custom bui"
+_sparse_addmm,SparseKernels,,bad inputs,bad inputs,,,,,RuntimeError: mat1 and mat2 shapes cannot be multiplied (6x8 and 6x8)
+_sparse_mm,SparseKernels,,bad inputs,bad inputs,,,,,RuntimeError: mat1 and mat2 shapes cannot be multiplied (8x6 and 8x6)
+_sparse_mm.reduce,SparseKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::_sparse_mm_reduce_impl' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the se"
+_sparse_sum,SparseKernels,,bad inputs,bad inputs,,,,,RuntimeError: coalesce expected sparse coordinate tensor layout but got Strided
+_sparse_sum.dim,SparseKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::_indices' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selective/custom"
+_sparse_sum.dim_dtype,SparseKernels,,bad inputs,bad inputs,,,,,"RuntimeError: aten::_sparse_sum() is missing value for argument 'dtype'. Declaration: aten::_sparse_sum.dim_dtype(Tensor self, int[1] dim, *, ScalarType dtype) -> Tensor"
+_sparse_sum.dtype,SparseKernels,,bad inputs,bad inputs,,,,,"RuntimeError: aten::_sparse_sum() is missing value for argument 'dtype'. Declaration: aten::_sparse_sum.dtype(Tensor self, *, ScalarType dtype) -> Tensor"
+_sparse_sum_backward,SparseKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::_sparse_sum_backward' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the sele"
+_spdiags,SparseKernels,,bad inputs,bad inputs,,,,,RuntimeError: Offsets must be scalar or vector
+_to_sparse.sparse_dim,SparseKernels,0,no reference,torch measured,,0.9967549315964183,,,no binding on this side
+_to_sparse_bsc,SparseKernels,,bad inputs,bad inputs,,,,,"RuntimeError: dense_to_sparse_bsc: blocksize needs to be positive, but got [0, 1]"
+_to_sparse_bsr,SparseKernels,,bad inputs,bad inputs,,,,,"RuntimeError: dense_to_sparse_bsr: blocksize needs to be positive, but got [0, 1]"
+_to_sparse_csc,SparseKernels,3,no reference,torch measured,,0.17607898140947023,,,no binding on this side
+coalesce,SparseKernels,,bad inputs,bad inputs,,,,,RuntimeError: coalesce expected sparse coordinate tensor layout but got Strided
+smm,SparseKernels,,bad inputs,bad inputs,,,,,RuntimeError: tensor.sspaddmm(...) can only be called on sparse tensors
+sparse_add,SparseKernels,,no reference,no reference,,,,,aten name has no callable entry
+sparse_coo_tensor,SparseKernels,,no reference,no reference,,,,,aten name has no callable entry
+sparse_mask,SparseKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::sparse_mask' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the selective/cus"
+sparse_mm,SparseKernels,,no reference,no reference,,,,,aten name has no callable entry
+sparse_mul,SparseKernels,,no reference,no reference,,,,,aten name has no callable entry
+sparse_sampled_addmm,SparseKernels,,bad inputs,bad inputs,,,,,"NotImplementedError: Could not run 'aten::sparse_sampled_addmm' with arguments from the 'CPU' backend. This could be because the operator doesn't exist for this backend, or was omitted during the sele"
+sparse_sampled_addmm.out,SparseKernels,,no reference,no reference,,,,,"out variant, covered by its functional form"
+sparse_sum,SparseKernels,,no reference,no reference,,,,,aten name has no callable entry
+spdiags,SparseKernels,,no reference,no reference,,,,,aten name has no callable entry
+to_dense,SparseKernels,0,tp failed,torch measured,,0.0036668963730335236,,,TypeError: to_dense() got an unexpected keyword argument 'masked_grad'
+to_sparse,SparseKernels,,bad inputs,bad inputs,,,,,"RuntimeError: dense_to_sparse: blocksize needs to be positive, but got [0, 1]"
+to_sparse.sparse_dim,SparseKernels,0,tp failed,torch measured,,0.9986909727255503,,,TypeError: to_sparse: too many positional arguments
+to_sparse_bsc,SparseKernels,,bad inputs,bad inputs,,,,,"RuntimeError: dense_to_sparse_bsc: blocksize needs to be positive, but got [0, 1]"
+to_sparse_bsr,SparseKernels,,bad inputs,bad inputs,,,,,"RuntimeError: dense_to_sparse_bsr: blocksize needs to be positive, but got [0, 1]"
+to_sparse_csr,SparseKernels,3,tp failed,torch measured,,0.16632698631534973,,,TypeError: to_sparse_csr() takes 1 positional argument but 2 were given
+fft_fft2,SpectralKernels,,bad inputs,bad inputs,,,,,RuntimeError: Invalid number of data points (0) specified
+fft_fft2_backward,SpectralKernels,,no reference,no reference,,,,,aten name has no callable entry
+fft_fft_backward,SpectralKernels,,no reference,no reference,,,,,aten name has no callable entry
+fft_ifft2,SpectralKernels,,bad inputs,bad inputs,,,,,RuntimeError: Invalid number of data points (0) specified
+fft_ifft2_backward,SpectralKernels,,no reference,no reference,,,,,aten name has no callable entry
+fft_ifft_backward,SpectralKernels,,no reference,no reference,,,,,aten name has no callable entry
+fft_irfft,SpectralKernels,0,tp failed,torch measured,,0.16470446716994047,,,"RuntimeError: Expected is_cplx(self.dtype()) to be true, but got false. fft.irfft expects a complex input"
+fft_irfft2,SpectralKernels,,bad inputs,bad inputs,,,,,RuntimeError: Invalid number of data points (0) specified
+fft_irfft2_backward,SpectralKernels,,no reference,no reference,,,,,aten name has no callable entry
+fft_irfft_backward,SpectralKernels,,no reference,no reference,,,,,aten name has no callable entry
+fft_rfft2,SpectralKernels,,bad inputs,bad inputs,,,,,RuntimeError: Invalid number of data points (0) specified
+fft_rfft2_backward,SpectralKernels,,no reference,no reference,,,,,aten name has no callable entry
+fft_rfft_backward,SpectralKernels,,no reference,no reference,,,,,aten name has no callable entry
+istft,SpectralKernels,,bad inputs,bad inputs,,,,,RuntimeError: istft requires a complex-valued input tensor matching the output from stft with return_complex=True.
+stft,SpectralKernels,,bad inputs,bad inputs,,,,,"RuntimeError: stft(torch.FloatTensor[6, 8], n_fft=1, hop_length=1, win_length=1, window=torch.FloatTensor{[6, 8]}, normalized=0, onesided=0, return_complex=0, align_to_window=0) : expected a 1D window"
+stft_backward,SpectralKernels,,no reference,no reference,,,,,aten name has no callable entry
+cot,UnaryKernels,,no reference,no reference,,,,,aten name has no callable entry
+csc,UnaryKernels,,no reference,no reference,,,,,aten name has no callable entry
+entr,UnaryKernels,,no reference,no reference,,,,,aten name has no callable entry
+ndtr,UnaryKernels,,no reference,no reference,,,,,aten name has no callable entry
+ndtri,UnaryKernels,,no reference,no reference,,,,,aten name has no callable entry
+sec,UnaryKernels,,no reference,no reference,,,,,aten name has no callable entry
+swish,UnaryKernels,,no reference,no reference,,,,,aten name has no callable entry
+roi_align,VisionKernels,,no reference,no reference,,,,,aten name has no callable entry
