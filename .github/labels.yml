@@ -1,0 +1,87 @@
+# Label inventory, applied by .github/workflows/label-sync.yml
+# (EndBug/label-sync). The `labeler.yml` rules attach the path labels below;
+# a label a rule names but the repository does not have is skipped with a
+# warning, which is why the inventory is kept in the tree rather than clicked
+# into the settings page.
+
+- name: "bug"
+  color: "d73a4a"
+  description: Something isn't working.
+
+- name: "documentation"
+  color: "0075ca"
+  description: Improvements or additions to documentation.
+
+- name: "enhancement"
+  color: "a2eeef"
+  description: New feature or request.
+
+- name: "good first issue"
+  color: "7057ff"
+  description: Scoped first contribution.
+
+- name: "help wanted"
+  color: "008672"
+  description: Needs extra hands.
+
+- name: "question"
+  color: "d876e3"
+  description: Further information is requested.
+
+- name: "duplicate"
+  color: "cfd3d7"
+  description: This issue or pull request already exists.
+
+- name: "invalid"
+  color: "e4e669"
+  description: This doesn't seem right.
+
+- name: "wontfix"
+  color: "ffffff"
+  description: This will not be worked on.
+
+- name: "needs triage"
+  color: "fbca04"
+  description: Not yet read by a maintainer.
+
+- name: "performance"
+  color: "0e8a16"
+  description: A measured change in device time.
+
+- name: "regression"
+  color: "b60205"
+  description: Worked before, does not now.
+
+- name: "stale"
+  color: "ededed"
+  description: No activity; see .github/workflows/stale.yml.
+
+# --- path labels, mirrored by .github/labeler.yml ---------------------------
+
+- name: "npu-kernel"
+  color: "1d76db"
+  description: Device kernels under tensorplay_npu/csrc.
+
+- name: "ascendc"
+  color: "5319e7"
+  description: Fused Ascend C kernels under ascendc/.
+
+- name: "compiler"
+  color: "c2e0c6"
+  description: The graph and Triton backends.
+
+- name: "tests"
+  color: "bfd4f2"
+  description: The suite that compares against the host.
+
+- name: "build"
+  color: "fef2c0"
+  description: Packaging, CMake and the build scripts.
+
+- name: "ci"
+  color: "d4c5f9"
+  description: Workflows, hooks and the local gates.
+
+- name: "docs"
+  color: "0075ca"
+  description: Prose, the site and the reports.

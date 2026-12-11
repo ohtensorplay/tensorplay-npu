@@ -1,0 +1,34 @@
+name: label-sync
+
+# Applies .github/labels.yml to the repository. Dispatch it by hand after
+# editing the inventory; the default dispatch previews the diff because
+# dry-run starts as true.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview the sync without applying changes
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  sync:
+    name: sync-labels
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          show-progress: false
+      - uses: EndBug/label-sync@v2
+        with:
+          config-file: .github/labels.yml
+          dry-run: ${{ inputs.dry_run }}
+          # Labels a maintainer added by hand stay: deleting them would strip
+          # the ones already sitting on merged pull requests.
+          delete-other-labels: false
