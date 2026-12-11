@@ -438,7 +438,7 @@ print(prof.key_averages().table(sort_by="device_time_total", row_limit=10))
 | --- | --- |
 | `tensorplay-npu` | `0.1.0`（本仓库，`main` 分支） |
 | TensorPlay | 任何带 `PrivateUse1` 槽位的发行版（`pip install tensorplay`） |
-| CANN 工具链 | `8.5.0`（本后端测试所用版本） |
+| CANN 工具链 | `8.5.0`（本后端测试所用版本；融合内核的构建另在 9.1.0 上验证） |
 | 已测卡型 | Ascend 910B4 |
 
 原生源码在首次加载时针对已安装的工具链编译，并缓存在
@@ -450,11 +450,21 @@ print(prof.key_averages().table(sort_by="device_time_total", row_limit=10))
 测试套件将每个内核与主机结果对比，需要昇腾 NPU 与 CANN 工具链：
 
 ```bash
-pip install pytest
+pip install -e .[dev]
+pre-commit install --hook-type pre-commit --hook-type commit-msg
 pytest tests
 ```
 
-仓库外设备槽位的工作原理见 TensorPlay 仓库中的
+有三件工具承担托管 CI 跑不了的门禁：
+
+| 工具 | 回答的问题 |
+| --- | --- |
+| `tools/device_acceptance.sh` | 这棵树在一张卡上能否通过套件、融合内核是否加载成功？产出可直接附在 PR 里的报告 |
+| `tools/build_ascendc.sh` | 按本机卡的 SoC 编出 `libtp_ascendc.so`，再加载回来验证符号 |
+| `tools/check_ascendc_contract.py` | 不需要设备，检查 `dlopen` 的名字是否仍然一致 |
+
+规则见 `CONTRIBUTING.md`，发布流程见 `RELEASE.md`。仓库外设备槽位的工作
+原理见 TensorPlay 仓库中的
 [Adding a device backend](https://github.com/lexing-2026/TensorPlay/blob/main/docs/source/notes/backends.md)。
 
 ## License

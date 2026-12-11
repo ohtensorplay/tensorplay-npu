@@ -1,0 +1,38 @@
+tensorplay-npu NOTICE
+=====================
+
+tensorplay-npu is licensed under the Apache License, Version 2.0, at LICENSE.
+
+It contains no code copied from other projects. What it does carry is a
+runtime dependency on two things it does not redistribute:
+
+TensorPlay (Apache-2.0)
+-----------------------
+
+The backend is a plugin for TensorPlay: it includes TensorPlay's headers,
+compiles against its kernel signatures and links its device slot. TensorPlay
+itself is distributed under the Apache License, Version 2.0, and its own
+NOTICE lists the projects TensorPlay adapts code from:
+
+  https://github.com/lexing-2026/TensorPlay
+
+CANN (Huawei, not redistributed)
+--------------------------------
+
+The Ascend operator library, the `acl` runtime and the `bisheng` compiler are
+part of the CANN toolkit installed on the machine. This repository links
+against them at build time and resolves their symbols at run time; no part of
+the toolkit is included in the source tree or in the wheels published here.
+
+Ascend C kernels
+----------------
+
+The kernels under `ascendc/` were written for this repository against the
+Ascend C programming interface. They link the CANN device compiler and the
+toolkit's kernel launch stubs, which are likewise not redistributed.
+
+Trademarks
+----------
+
+Huawei and Ascend are trademarks of Huawei Technologies Co., Ltd. This project
+is not affiliated with or endorsed by Huawei.

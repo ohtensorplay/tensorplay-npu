@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use tensorplay-npu in your research or projects, please cite it as below."
+title: "tensorplay-npu: a native Huawei Ascend NPU backend for TensorPlay"
+type: software
+authors:
+  - name: zlx
+    email: feedback@tensorplay.org
+    affiliation: Shanghai University
+repository-code: "https://github.com/ohtensorplay/tensorplay-npu"
+url: "https://github.com/lexing-2026/TensorPlay"
+license: Apache-2.0
+version: 0.1.0
+keywords:
+  - ascend
+  - npu
+  - cann
+  - ascend-c
+  - tensor
+  - deep-learning
+  - backend
