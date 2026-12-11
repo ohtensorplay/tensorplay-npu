@@ -4,6 +4,9 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/ohtensorplay/tensorplay-npu/blob/main/LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 
+This manual is also published at <https://www.tensorplay.cn/docs/backends/npu/>,
+beside the core reference.
+
 **Huawei Ascend NPU backend for [TensorPlay](https://github.com/lexing-2026/TensorPlay)** —
 a native, out-of-tree device backend that makes TensorPlay run on Ascend NPUs
 through the CANN runtime and the Ascend operator library.
