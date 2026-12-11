@@ -1,0 +1,31 @@
+# Hooks that run before a commit is written, so the gates in CI are also the
+# gates locally. Install once with `pip install pre-commit && pre-commit install
+# --hook-type commit-msg --hook-type pre-commit`.
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.16.8
+    hooks:
+      - id: ruff
+        args: [--fix]
+        files: ^(tensorplay_npu|tools)/.*\.py$
+
+  - repo: local
+    hooks:
+      - id: ascendc-contract
+        name: ascendc dlopen contract
+        entry: python tools/check_ascendc_contract.py
+        language: system
+        pass_filenames: false
+
+      - id: release-metadata
+        name: release metadata
+        entry: python tools/check_release.py
+        language: system
+        pass_filenames: false
+        files: ^(pyproject\.toml|CHANGELOG\.md|README\.md)$
+
+      - id: commit-shape
+        name: commit message shape
+        entry: python tools/check_commits.py --message-file
+        language: system
+        stages: [commit-msg]
