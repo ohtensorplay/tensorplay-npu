@@ -11,7 +11,8 @@ python3 tests/bench_npu_all.py --device npu --no-fork \
 ```
 
 `--side tp` or `--side torch` runs one side; without it both run and the report
-pairs them. `--family <name>` narrows to one group, `--only <case>` to one case.
+pairs them. `--family <name>` narrows to one group, `--only a,b` to a set of
+cases.
 
 ## Reading the results
 
@@ -41,10 +42,16 @@ The per-round notes carry the mechanism and the single-point measurements:
 
 - [v24](bench/report-v24-notes.md) — the missing Ascend C library, and the
   `aclnnPreluBackward` shape contract that rules it out
+  ([paired rows](bench/report-v24.csv))
 - [v23](bench/report-v23-notes.md) — the 15 µs wake, and two rows that turned
-  out to be measurement or a CPU fallback
+  out to be measurement or a CPU fallback ([paired rows](bench/report-v23.csv))
 - [v21](bench/report-v21-notes.md) — the exception probing in the generated
-  bindings
+  bindings ([paired rows](bench/report-cloud-v21.csv))
+
+A `report-*.csv` row is one case: `name`, `family`, `tp_ms`, `torch_ms`, the
+ratio, and the parity verdict taken by re-running the case against the host.
+The file is the same one the bench wrote, so the table above can be checked
+row by row rather than trusted.
 
 ## Reproducing a round
 
