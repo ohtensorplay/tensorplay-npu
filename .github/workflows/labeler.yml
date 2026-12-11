@@ -1,0 +1,23 @@
+name: labeler
+
+# Path-based labels, so a review queue can be sorted by area without the
+# author having to remember them: the native half, the fused kernels, the
+# compiler, the suite, and the release plumbing.
+
+on:
+  pull_request_target:
+  workflow_dispatch:
+
+permissions: read-all
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/labeler@v6
+        with:
+          sync-labels: true

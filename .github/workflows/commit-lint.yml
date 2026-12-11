@@ -1,0 +1,41 @@
+name: commit-lint
+
+# The history is read as `type(scope): summary` so a release can be grouped
+# from it, and so a revert of a change can be found by its scope. The same
+# script runs as a commit-msg hook through .pre-commit-config.yaml, which is
+# where most of the value is: the message is fixed while it is being written.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: true
+
+permissions: read-all
+
+jobs:
+  shape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          show-progress: false
+          # The range needs the base commit, which a shallow clone does not
+          # carry.
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Check the pull request's commits
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -z "$BASE" ]; then
+            echo "no pull request base; nothing to check"
+            exit 0
+          fi
+          python tools/check_commits.py --range "$BASE..$HEAD"

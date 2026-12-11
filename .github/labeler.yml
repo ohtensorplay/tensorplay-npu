@@ -1,0 +1,38 @@
+# Path rules for .github/workflows/labeler.yml. The keys are label names; the
+# values are the paths that earn them.
+npu-kernel:
+  - changed-files:
+      - any-glob-to-any-file: "tensorplay_npu/csrc/**"
+
+ascendc:
+  - changed-files:
+      - any-glob-to-any-file: "ascendc/**"
+
+compiler:
+  - changed-files:
+      - any-glob-to-any-file: "tensorplay_npu/compiler/**"
+
+tests:
+  - changed-files:
+      - any-glob-to-any-file: "tests/**"
+
+build:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "pyproject.toml"
+          - "CMakeLists.txt"
+          - "ascendc/CMakeLists.txt"
+          - "tools/build_ascendc.sh"
+
+ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - "tools/check_*.py"
+          - ".pre-commit-config.yaml"
+
+docs:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "*.md"

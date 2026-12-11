@@ -31,6 +31,16 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - name: Check the release metadata
+        # PyPI refuses a second upload of a version, so a tag that disagrees
+        # with pyproject.toml cannot be repaired by re-tagging: the check runs
+        # before the build rather than after the upload.
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            python tools/check_release.py --tag "${GITHUB_REF_NAME}"
+          else
+            python tools/check_release.py
+          fi
       - name: Build sdist and wheel
         run: |
           python -m pip install --disable-pip-version-check --upgrade pip

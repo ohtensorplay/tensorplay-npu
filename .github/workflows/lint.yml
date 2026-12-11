@@ -1,0 +1,56 @@
+name: lint
+
+# Style and structure gates that need neither the toolkit nor a card: the
+# Python sources against [tool.ruff], the two halves of the fused-kernel
+# dlopen against each other, and the release metadata against itself. The
+# numeric lanes live in tools/device_acceptance.sh, because no hosted runner
+# has an Ascend card.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: true
+
+permissions: read-all
+
+jobs:
+  ruff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          show-progress: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python -m pip install --disable-pip-version-check ruff
+      - name: Ruff lint
+        # The configuration lives in pyproject.toml, so the same command runs
+        # from a pre-commit hook and from here.
+        run: ruff check tensorplay_npu tools
+
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          show-progress: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Ascend C dlopen names agree
+        # The fused kernels are optional at run time, which is exactly why a
+        # drifted name is silent: the operator keeps taking the slow fallback.
+        run: python tools/check_ascendc_contract.py
+      - name: Release metadata agrees
+        # Runs without a tag, so it checks the tree: version, changelog section
+        # and the README compatibility row have to name the same number.
+        run: python tools/check_release.py
