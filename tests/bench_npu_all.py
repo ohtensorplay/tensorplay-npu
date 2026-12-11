@@ -61,7 +61,7 @@ FLOAT_DEFAULTS = {"p": 0.5, "eps": 1e-5, "alpha": 1.0, "beta": 1.0, "value": 1.0
                   "growth_factor": 2.0, "backoff_factor": 0.5,
                   "negative_slope": 0.01, "lambd": 1.0, "divisor": 1.0,
                   "other": 2.0, "self": 1.0, "exponent": 2.0, "fill_value": 0.0,
-                  "momentum": 0.1, "threshold": 0.5, "min": -1.0, "max": 1.0, "p": 1.0,
+                  "momentum": 0.1, "threshold": 0.5, "min": -1.0, "max": 1.0, "p": 1.0,  # noqa: F601
                   "min_val": -1.0, "max_val": 1.0, "posinf": 1.0, "neginf": -1.0,
                   "start": 0.0, "end": 1.0, "step": 0.1, "bound": 1.0}
 ARRAY_RULES = {"stride": 1, "dilation": 1, "output_padding": 0, "padding": 0,

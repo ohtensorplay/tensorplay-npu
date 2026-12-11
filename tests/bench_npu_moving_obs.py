@@ -19,6 +19,8 @@ tensorplay_npu.load()
 
 import torch
 
+INF = float("inf")
+
 
 class MissingOp(Exception):
     """The reference library has no counterpart for this operator."""

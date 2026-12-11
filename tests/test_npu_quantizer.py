@@ -147,7 +147,7 @@ def test_empty_quantized():
 
 
 def test_quantize_per_tensor_dynamic():
-    x = randn(4, 6, seed=9)
+    x = rand(4, 6, seed=9)
     for dtype in (tp.qint8, tp.quint8):
         for reduce_range in (False, True):
             got = tp.quantize_per_tensor_dynamic(x.to("npu"), dtype, reduce_range)
