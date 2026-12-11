@@ -1,8 +1,9 @@
 name: docs
 
 # The site is built from docs/ on every pull request, so a broken link or a
-# page that no longer parses fails before it lands, and published to Pages only
-# from main.
+# page that no longer parses fails before it lands, and published into the
+# shared TensorPlay documentation site from main. The built HTML is not served
+# from this repository, so there is no Pages deployment here.
 
 on:
   push:
@@ -43,30 +44,10 @@ jobs:
         # --strict turns a warning (a missing page, an unreferenced file, a
         # broken anchor) into a failure.
         run: mkdocs build --strict
-      - uses: actions/upload-pages-artifact@v4
-        if: github.event_name != 'pull_request'
-        with:
-          path: site
-
-  deploy:
-    needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@v4
 
   publish:
     # The same build, published into the TensorPlay documentation site under
-    # /docs/backends/npu/ so the backends read as one manual. Pages above stays
-    # as the standalone fallback.
+    # /docs/backends/npu/ so the backends read as one manual.
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
