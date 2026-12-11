@@ -29,10 +29,6 @@ KERNELS = ROOT / "ascendc" / "kernels"
 HOST = ROOT / "ascendc" / "host"
 CSRC = ROOT / "tensorplay_npu" / "csrc"
 
-# Device-only micro-probes: they exist to read a primitive's behaviour on the
-# card, are launched by hand, and have neither a host stub nor a caller.
-PROBES = {"ascendc/kernels/sel_probe.cpp"}
-
 KERNEL_ENTRY = re.compile(r'extern\s+"C"\s+__global__\s+__aicore__\s+void\s+(tp_\w+)\s*\(')
 HOST_STUB = re.compile(r'extern\s+"C"\s+int\s+(tp_\w+)\s*\(')
 HOST_LAUNCH = re.compile(r"aclrtlaunch_(\w+)\s*\(")
@@ -42,8 +38,6 @@ DLSYM = re.compile(r'dlsym\s*\(\s*handle\s*,\s*"(\w+)"\s*\)')
 def kernel_entries() -> dict[str, Path]:
     found: dict[str, Path] = {}
     for path in sorted(KERNELS.glob("*.cpp")):
-        if path.relative_to(ROOT).as_posix() in PROBES:
-            continue
         for name in KERNEL_ENTRY.findall(path.read_text()):
             found[name] = path
     return found
