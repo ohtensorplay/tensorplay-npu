@@ -8,3 +8,7 @@ dist/
 .pytest_cache/
 # Reference copies of external repositories (not tracked)
 refs/
+
+# Local scratch from cloud-box runs
+.atomcode/
+tmp/
