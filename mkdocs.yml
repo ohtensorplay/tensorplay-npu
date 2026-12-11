@@ -1,0 +1,51 @@
+site_name: tensorplay-npu
+site_description: Huawei Ascend NPU device backend for TensorPlay
+site_url: https://ohtensorplay.github.io/tensorplay-npu/
+repo_url: https://github.com/ohtensorplay/tensorplay-npu
+repo_name: ohtensorplay/tensorplay-npu
+edit_uri: edit/main/docs/
+
+docs_dir: docs
+
+# The per-run benchmark notes are kept next to the code and read from the
+# Benchmark page; they are not standalone site pages.
+not_in_nav: |
+  /bench/report-*.md
+
+theme:
+  name: material
+  language: en
+  features:
+    - navigation.instant
+    - navigation.sections
+    - content.code.copy
+    - content.action.edit
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+
+nav:
+  - Overview: index.md
+  - Installation: installation.md
+  - Fused kernels: ascendc.md
+  - Benchmarks: bench.md
+  - Changelog: https://github.com/ohtensorplay/tensorplay-npu/blob/main/CHANGELOG.md
+  - Releasing: https://github.com/ohtensorplay/tensorplay-npu/blob/main/RELEASE.md
+  - Contributing: https://github.com/ohtensorplay/tensorplay-npu/blob/main/CONTRIBUTING.md

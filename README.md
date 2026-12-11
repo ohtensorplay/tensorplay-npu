@@ -499,12 +499,22 @@ The test suite compares every kernel against the host and needs an Ascend NPU
 with the CANN toolkit:
 
 ```bash
-pip install pytest
+pip install -e .[dev]
+pre-commit install --hook-type pre-commit --hook-type commit-msg
 pytest tests
 ```
 
-How the out-of-tree slot works is documented in [Adding a device backend] in
-the TensorPlay repository.
+Three tools carry the gates that CI cannot run on a hosted runner:
+
+| Tool | What it answers |
+| --- | --- |
+| `tools/device_acceptance.sh` | does this tree pass the suite on a card, and with the fused kernels loaded? Writes a report to attach |
+| `tools/build_ascendc.sh` | builds `libtp_ascendc.so` for the soc of the card in this machine, then loads it back to check the symbol |
+| `tools/check_ascendc_contract.py` | do the `dlopen` names still agree, without needing a device |
+
+`CONTRIBUTING.md` lists the rules and `RELEASE.md` the release steps. How the
+out-of-tree slot works is documented in [Adding a device backend] in the
+TensorPlay repository.
 
 ## License
 
