@@ -6,6 +6,7 @@
 // the mask and the row-wise softmax are already on the device, and writing
 // them out keeps the arithmetic in one readable place.
 
+#include <array>
 #include <cmath>
 #include <limits>
 #include <mutex>
@@ -251,6 +252,28 @@ std::optional<Tensor> flash_flag_mask(const Tensor& mask, int64_t batch, int64_t
     return reshaped.logical_not();
 }
 
+// One of the two companion buffers of the fused forward, kept per shape and
+// device for the process lifetime.
+Tensor& flash_stats(int which, int64_t batch, int64_t heads, int64_t rows, int index) {
+    struct Entry {
+        int64_t batch = 0, heads = 0, rows = 0;
+        Tensor tensor;
+    };
+    static std::mutex lock;
+    static std::vector<std::array<Entry, 2>>* entries = new std::vector<std::array<Entry, 2>>();
+    std::lock_guard<std::mutex> guard(lock);
+    if (static_cast<int>(entries->size()) <= index) entries->resize(index + 1);
+    Entry& entry = (*entries)[index][which];
+    if (!entry.tensor.defined() || entry.batch != batch || entry.heads != heads ||
+        entry.rows != rows) {
+        entry.tensor = empty_on({batch, heads, rows, 8}, DType::Float32, index);
+        entry.batch = batch;
+        entry.heads = heads;
+        entry.rows = rows;
+    }
+    return entry.tensor;
+}
+
 std::optional<Tensor> sdpa_flash(const Tensor& query, const Tensor& key, const Tensor& value,
                                  const std::optional<Tensor>& attn_mask, double dropout_p,
                                  bool is_causal, std::optional<double> scale, bool enable_gqa) {
@@ -322,8 +345,12 @@ std::optional<Tensor> sdpa_flash(const Tensor& query, const Tensor& key, const T
     }();
     if (!prefer_pfa && kv_heads == heads && flash_score_api().valid()) {
         const OpApi& score = flash_score_api();
-        Tensor softmax_max = empty_on({batch, heads, rows, 8}, DType::Float32, index);
-        Tensor softmax_sum = empty_on({batch, heads, rows, 8}, DType::Float32, index);
+        // The row statistics are companions of the fused forward that nothing
+        // here reads, so one pair per shape serves every call that wants it:
+        // the launches share a stream, and a caller that did read them would
+        // still see its own call's values.
+        Tensor& softmax_max = flash_stats(0, batch, heads, rows, index);
+        Tensor& softmax_sum = flash_stats(1, batch, heads, rows, index);
         // query, key, value, realShift, dropMask, paddingMask, attenMask,
         // prefix, then the scale and the pattern.
         score.run(index, args.tensor(query), args.tensor(key), args.tensor(value),

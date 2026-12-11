@@ -255,13 +255,16 @@ std::optional<Tensor> scalar_op(const Tensor& self, double value, double alpha, 
     return result;
 }
 
-// value - alpha * self: the device scales, the host constant adds.
+// value - alpha * self: ``aclnnRsubs`` computes exactly that in one launch,
+// which is the operator torch_npu maps this call onto.  The scaling-then-
+// shifting pair below stays as the fallback for a build without it.
 std::optional<Tensor> rsub_scalar(const Tensor& self, double value, double alpha) {
     if (!self.device().is_privateuse1() || !is_native_float(self.dtype())) return std::nullopt;
     if (self.dim() > kMaxAclDims || has_negative_stride(self)) return std::nullopt;
+    static const OpApi rsub("aclnnRsubs");
     const OpApi& scale = scalar_api(BinOp::Mul);
     const OpApi& shift = scalar_inplace_api(BinOp::Add);
-    if (!scale.valid() || !shift.valid()) return std::nullopt;
+    if (!rsub.valid() && (!scale.valid() || !shift.valid())) return std::nullopt;
 
     const DType dtype = self.dtype();
     const int index = index_of(self.device());
@@ -271,6 +274,10 @@ std::optional<Tensor> rsub_scalar(const Tensor& self, double value, double alpha
     const Tensor x = compute_operand(self, dtype);
     const AclTensorRef xr = args.tensor(x);
     const AclTensorRef outr = args.tensor(out);
+    if (rsub.valid()) {
+        rsub.run(index, xr, args.scalar(value, dtype), args.scalar(alpha, dtype), outr);
+        return out;
+    }
     scale.run(index, xr, args.scalar(-alpha, dtype), outr);
     shift.run(index, outr, args.scalar(value, dtype), args.scalar(1.0, dtype));
     return out;

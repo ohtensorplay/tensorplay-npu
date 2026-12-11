@@ -502,6 +502,11 @@ std::tuple<Tensor, Tensor> prelu_kernel_backward(const Tensor& grad_output, cons
     // Both answers carry the broadcast shape of the three operands: the slope's
     // gradient is not reduced here, because the caller folds it onto the slope
     // shape after summing the axes that broadcast it.
+    //
+    // ``aclnnPreluBackward`` is not usable here even for the dense slope a caller
+    // may pass: the operator demands a slope of one element or of the channel
+    // count, and answers the slope gradient over that reduced shape, while this
+    // entry point owes the broadcast one.
     Tensor fused_self;
     Tensor fused_weight;
     if (fused_prelu_backward(self, grad_output, weight, &fused_self, &fused_weight)) {

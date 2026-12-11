@@ -434,6 +434,7 @@ public:
         start_worker(slot, index);
         slot.in_flight.fetch_add(1, std::memory_order_acq_rel);
         slot.tasks.push_back(std::move(task));
+        slot.pending.fetch_add(1, std::memory_order_release);
         slot.cv.notify_one();
     }
 
@@ -464,6 +465,7 @@ public:
             const std::shared_ptr<std::promise<void>> signal = done;
             slot.in_flight.fetch_add(1, std::memory_order_acq_rel);
             slot.tasks.push_back([signal] { signal->set_value(); });
+            slot.pending.fetch_add(1, std::memory_order_release);
             slot.cv.notify_one();
         }
         done->get_future().wait();
@@ -484,6 +486,8 @@ public:
 
 private:
     static constexpr int kSlotCount = 64;
+    // Loop iterations the worker stays awake waiting for the next launch.
+    static constexpr int kSpinBudget = 4000;
 
     struct Slot {
         std::deque<std::function<void()>> tasks;
@@ -495,6 +499,9 @@ private:
         // Tasks queued plus the one the worker is running.  The atomic lets a
         // caller see an idle worker without a lock or a thread hand-off.
         std::atomic<int> in_flight{0};
+        // Tasks waiting in ``tasks``.  The worker reads it without the lock to
+        // decide whether to stay awake for the next launch.
+        std::atomic<int> pending{0};
     };
 
     // Requires ``slot.mu``.
@@ -537,6 +544,7 @@ private:
                 slot.tasks.clear();
                 slot.error = nullptr;
                 slot.in_flight.store(0, std::memory_order_relaxed);
+                slot.pending.store(0, std::memory_order_relaxed);
             }
         }
         seen.store(pid, std::memory_order_release);
@@ -551,12 +559,21 @@ private:
     void work(int index) {
         Slot& slot = slot_at(index);
         for (;;) {
+            // Stay awake briefly between launches: a futex wake costs more
+            // than the launch it announces, and callers submit back to back.
+            // The budget bounds how long an idle worker keeps a core busy.
+            int spins = 0;
+            while (slot.pending.load(std::memory_order_acquire) == 0 && spins < kSpinBudget) {
+                ++spins;
+                std::this_thread::yield();
+            }
             std::function<void()> task;
             {
                 std::unique_lock<std::mutex> lock(slot.mu);
                 slot.cv.wait(lock, [&] { return !slot.tasks.empty(); });
                 task = std::move(slot.tasks.front());
                 slot.tasks.pop_front();
+                slot.pending.fetch_sub(1, std::memory_order_relaxed);
             }
             try {
                 task();
@@ -694,7 +711,8 @@ public:
 
         const detail::ExecCacheApi& cache = detail::exec_cache_api();
         const bool cacheable =
-            cacheable_ && cache_misses_.load(std::memory_order_relaxed) < kCacheMissBudget &&
+            cacheable_ && !needs_workspace_.load(std::memory_order_relaxed) &&
+            cache_misses_.load(std::memory_order_relaxed) < kCacheMissBudget &&
             cache.find != nullptr && cache.init != nullptr &&
             cache.set_key != nullptr && cache.add_tensor_addr != nullptr;
         uint64_t workspace_size = 0;
@@ -718,10 +736,11 @@ public:
             executor = cache.find(reinterpret_cast<const uint8_t*>(cache_buf.data()),
                                   cache_buf.size(), &workspace_size);
             if (executor != nullptr && workspace_size != 0) {
-                // A stored plan carries the workspace it was tiled for, and the
-                // arena hands out a different address whenever it had to grow.
-                // Replaying such a plan faults the device on the stale address,
-                // so only plans that need no workspace are replayed.
+                // A stored plan that carries a workspace does not survive a
+                // second bracket: replaying one faults the device on an address
+                // it kept from the call that built it, even when the buffer it
+                // names has not moved.  Plans that need no workspace replay
+                // correctly, so those stay.
                 executor = nullptr;
             }
         }
@@ -779,6 +798,9 @@ public:
                              static_cast<unsigned long long>(probe_ws));
             }
         }
+        if (workspace_size != 0) {
+            needs_workspace_.store(true, std::memory_order_relaxed);
+        }
         void* workspace = workspace_size == 0
                               ? nullptr
                               : detail::workspace_for(index, stream, workspace_size);
@@ -821,12 +843,15 @@ public:
                 std::fprintf(
                     stderr,
                     "[TPTRACE] %-22s ws=%p/%llu key=%016llx cacheable=%d hit=%d "
-                    "phase2=%.2fus\n",
+                    "phase2=%.2fus cache=%.2fus phase1=%.2fus hash=%.2fus\n",
                     name_, prepared.workspace,
                     static_cast<unsigned long long>(prepared.workspace_size),
                     static_cast<unsigned long long>(prepared.key), prepared.cacheable ? 1 : 0,
                     prepared.cache_hit ? 1 : 0,
-                    detail::trace_us(prepared.t_phase1, t_phase2));
+                    detail::trace_us(prepared.t_phase1, t_phase2),
+                    detail::trace_us(prepared.t_hash, prepared.t_cache),
+                    detail::trace_us(prepared.t_cache, prepared.t_phase1),
+                    detail::trace_us(prepared.t_start, prepared.t_hash));
                 ++printed;
             }
         }
@@ -872,6 +897,9 @@ public:
         TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_,
                  " workspace query failed: ", detail::acl_error());
         TP_CHECK(executor != nullptr, "aclnn ", name_, " produced no executor");
+        if (workspace_size != 0) {
+            needs_workspace_.store(true, std::memory_order_relaxed);
+        }
         void* workspace = workspace_size == 0
                               ? nullptr
                               : detail::workspace_for(index, stream, workspace_size);
@@ -896,6 +924,10 @@ private:
     void* execute_ = nullptr;
     bool cacheable_ = false;
     mutable std::atomic<int> cache_misses_{0};
+    // Once an operator has asked for a workspace its stored plans are known to
+    // be unusable here, so later calls skip the key build and the probe.
+    mutable std::atomic<bool> needs_workspace_{false};
+
 };
 
 // The extents an operator wrote into an output descriptor.  Dynamic-output
