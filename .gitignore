@@ -12,3 +12,6 @@ refs/
 # Local scratch from cloud-box runs
 .atomcode/
 tmp/
+
+# mkdocs output
+site/

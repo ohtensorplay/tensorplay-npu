@@ -573,9 +573,8 @@ class Runner:
                 for index, value in enumerate(args):
                     name = plan.input_names[index]
                     slot = self._input_slots[self._feed[index]]
-                    array = _to_host(
-                        self._tp, value, plan.io_dtypes[name], _numpy_kind(self._tp, plan.io_dtypes[name])
-                    )
+                    kind = _numpy_kind(self._tp, plan.io_dtypes[name])
+                    array = _to_host(self._tp, value, plan.io_dtypes[name], kind)
                     if array.nbytes != slot["size"]:
                         raise RuntimeError(
                             f"input {name!r} carries {array.nbytes} byte(s) but "

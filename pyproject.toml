@@ -19,6 +19,7 @@ classifiers = [
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Programming Language :: C++",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
@@ -26,7 +27,7 @@ classifiers = [
 # The suite needs the runner. The toolkit, the card, and the operator-library
 # legs skip themselves when absent, so no vendor package belongs in this extra.
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "ruff", "pre-commit"]
 
 [project.urls]
 Homepage = "https://github.com/ohtensorplay/tensorplay-npu"
@@ -50,3 +51,29 @@ packages = ["tensorplay_npu", "tensorplay_npu.compiler", "tensorplay_npu.utils"]
 # The native sources ship with the package and are compiled against the
 # installed toolkit on first load.
 tensorplay_npu = ["csrc/*.cpp", "csrc/*.h"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+# Reference checkouts and build trees are not ours to lint: they are either
+# third-party trees or generated sources.
+extend-exclude = ["refs", "build", "opdev"]
+
+[tool.ruff.lint]
+# Import order is enforced along with the correctness rules.  The rewrite
+# rules (UP) are left out on purpose: the sources carry the explicit spellings
+# this backend reads better with.
+select = ["E", "F", "W", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# Argument lists in the suite are built inline against signatures that are
+# long by nature.
+"tests/**" = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Suites that need the toolkit and a card skip themselves, so collection is
+# allowed to import the backend and find nothing to talk to.
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]
+

@@ -186,7 +186,6 @@ def _install_runtime_strategy() -> None:
 
     import numpy as np
     import tensorplay as tp
-
     from triton.backends.ascend import utils as ascend_utils
     from triton.backends.ascend.backend_register import backend_strategy_registry
 
@@ -288,7 +287,8 @@ def _install_runtime_strategy() -> None:
             '  fprintf(stderr, "Error: triton_allocate_sync_block_lock is unavailable\\n");\n'
             "  syncBlockLock_ptr = nullptr;\n"
             "} else {\n"
-            f"  syncBlockLock_ptr = g_allocate_sync_block_lock({size}, {stream}, &syncBlockLock_handle);\n"
+            f"  syncBlockLock_ptr = g_allocate_sync_block_lock("
+            f"{size}, {stream}, &syncBlockLock_handle);\n"
             "}"
         )
 
@@ -484,8 +484,7 @@ def _install_libdevice() -> None:
     if libdevice is None:
         return
 
-    from tensorplay.compiler.backends.stax.runtime import triton_compat
-    from tensorplay.compiler.backends.stax.runtime import triton_helpers
+    from tensorplay.compiler.backends.stax.runtime import triton_compat, triton_helpers
 
     for module in (triton_compat, triton_helpers):
         if getattr(module, "libdevice", None) is libdevice:
@@ -535,7 +534,6 @@ def _device_interface() -> Any:
     """The device interface class over the NPU device module."""
 
     import tensorplay as tp
-
     from tensorplay.compiler.backends.stax.runtime import (
         device_interface as di_module,
     )
