@@ -39,7 +39,7 @@ _LOCK = threading.Lock()
 _C_SRC = os.path.dirname(os.path.abspath(__file__))
 _CSRC = os.path.join(_C_SRC, "csrc")
 
-_LIBRARIES = ("ascendcl", "nnopbase", "opapi", "p10")
+_LIBRARIES = ("ascendcl", "nnopbase", "opapi", "p10", "dl")
 
 
 def ascend_home() -> str:

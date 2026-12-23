@@ -35,6 +35,7 @@ __all__ = [
     "AscendExtension",
     "BuildExtension",
     "ascend_home",
+    "distributed",
     "is_loaded",
     "library",
     "load",
@@ -147,6 +148,11 @@ def load(verbose: bool = False) -> None:
         tp._register_device_module("npu", runtime)
         if not hasattr(tp.Tensor, "record_stream"):
             tp.Tensor.record_stream = _tensor_record_stream
+
+        # Registers the "hccl" distributed backend so NPU tensors can use it.
+        from . import distributed as _distributed
+
+        _distributed.register()
 
         custom = os.environ.get("TENSORPLAY_NPU_CUSTOM_OPS")
         if custom:
@@ -262,10 +268,10 @@ def load_custom_ops(*paths: str, verbose: bool = False) -> list[str]:
 def __getattr__(name: str):
     # Keep ``import tensorplay_npu`` cheap: the custom-op helpers import
     # ``tensorplay.library`` only when the caller reaches for them.
-    if name == "library":
+    if name in ("library", "distributed"):
         import importlib
 
-        module = importlib.import_module(f"{__name__}.library")
-        globals()["library"] = module
+        module = importlib.import_module(f"{__name__}.{name}")
+        globals()[name] = module
         return module
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
