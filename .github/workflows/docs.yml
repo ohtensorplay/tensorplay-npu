@@ -66,7 +66,7 @@ jobs:
       - name: Check out the documentation site
         uses: actions/checkout@v7
         with:
-          repository: lexing-2026/TensorPlay-website
+          repository: bluemoon-o2/TensorPlay-website
           token: ${{ secrets.WEBSITE_DEPLOY_TOKEN }}
           path: website
       - uses: actions/setup-node@v7

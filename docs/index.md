@@ -7,7 +7,7 @@
 This manual is also published at <https://www.tensorplay.cn/docs/backends/npu/>,
 beside the core reference.
 
-**Huawei Ascend NPU backend for [TensorPlay](https://github.com/lexing-2026/TensorPlay)** —
+**Huawei Ascend NPU backend for [TensorPlay](https://github.com/bluemoon-o2/TensorPlay)** —
 a native, out-of-tree device backend that makes TensorPlay run on Ascend NPUs
 through the CANN runtime and the Ascend operator library.
 

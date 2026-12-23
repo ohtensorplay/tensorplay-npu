@@ -14,7 +14,7 @@ compiles against its kernel signatures and links its device slot. TensorPlay
 itself is distributed under the Apache License, Version 2.0, and its own
 NOTICE lists the projects TensorPlay adapts code from:
 
-  https://github.com/lexing-2026/TensorPlay
+  https://github.com/bluemoon-o2/TensorPlay
 
 CANN (Huawei, not redistributed)
 --------------------------------

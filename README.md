@@ -8,9 +8,10 @@
 
 <h1 align="center">tensorplay-npu</h1>
 
-**Huawei Ascend NPU backend for [TensorPlay]** — a native, out-of-tree device
-backend that makes TensorPlay run on Ascend NPUs through the CANN runtime and
-the Ascend operator library.
+**Huawei Ascend NPU backend for [TensorPlay]** — native Ascend accelerator
+support in the [TensorPlay Mega](https://www.tensorplay.cn/) ecosystem
+(*Travel light. Reach the frontier.*), built on the CANN runtime and Ascend
+operator library.
 
 ```python
 import tensorplay as tp
@@ -25,9 +26,15 @@ print(y.item())
 [![lint](https://img.shields.io/github/actions/workflow/status/ohtensorplay/tensorplay-npu/lint.yml?style=flat-square&label=lint)](https://github.com/ohtensorplay/tensorplay-npu/actions/workflows/lint.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
-[![TensorPlay](https://img.shields.io/badge/powered%20by-TensorPlay-orange)](https://github.com/lexing-2026/TensorPlay)
+[![TensorPlay](https://img.shields.io/badge/powered%20by-TensorPlay-orange)](https://github.com/bluemoon-o2/TensorPlay)
 
-<p align="center"><a href="./README.md"><strong>English</strong></a> · <a href="./README.zh.md">中文</a></p>
+<p align="center">
+  <a href="./README.md"><strong>English</strong></a> ·
+  <a href="./README.zh.md">中文</a> ·
+  <a href="https://www.tensorplay.cn/docs/backends/npu/">Backend Manual</a> ·
+  <a href="https://www.tensorplay.cn/">Website</a> ·
+  <a href="https://mega.tensorplay.cn/">MegaHub</a>
+</p>
 
 ---
 
@@ -525,5 +532,5 @@ TensorPlay repository.
 *Huawei and Ascend are trademarks of Huawei Technologies Co., Ltd.  This
 project is not affiliated with or endorsed by Huawei.*
 
-[TensorPlay]: https://github.com/lexing-2026/TensorPlay
-[Adding a device backend]: https://github.com/lexing-2026/TensorPlay/blob/main/docs/source/notes/backends.md
+[TensorPlay]: https://github.com/bluemoon-o2/TensorPlay
+[Adding a device backend]: https://github.com/bluemoon-o2/TensorPlay/blob/main/docs/source/notes/backends.md

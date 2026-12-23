@@ -7,7 +7,7 @@ authors:
     email: feedback@tensorplay.org
     affiliation: Shanghai University
 repository-code: "https://github.com/ohtensorplay/tensorplay-npu"
-url: "https://github.com/lexing-2026/TensorPlay"
+url: "https://github.com/bluemoon-o2/TensorPlay"
 license: Apache-2.0
 version: 0.1.0
 keywords:

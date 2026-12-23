@@ -8,8 +8,9 @@
 
 <h1 align="center">tensorplay-npu</h1>
 
-**TensorPlay 的华为昇腾 NPU 后端** —— 一个原生的、仓库外的设备后端，通过
-CANN 运行时与昇腾算子库让 TensorPlay 跑在昇腾 NPU 上。
+**[TensorPlay](https://github.com/bluemoon-o2/TensorPlay) 的华为昇腾 NPU 原生加速后端** —— 隶属
+[TensorPlay Mega](https://www.tensorplay.cn/zh-CN/) 开放全栈（轻装上阵，直抵前沿），通过
+CANN 运行时与昇腾算子库让 TensorPlay 流畅运行在昇腾 NPU 上。
 
 ```python
 import tensorplay as tp
@@ -22,9 +23,15 @@ print(y.item())
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
-[![TensorPlay](https://img.shields.io/badge/powered%20by-TensorPlay-orange)](https://github.com/lexing-2026/TensorPlay)
+[![TensorPlay](https://img.shields.io/badge/powered%20by-TensorPlay-orange)](https://github.com/bluemoon-o2/TensorPlay)
 
-<p align="center"><a href="./README.md">English</a> · <a href="./README.zh.md"><strong>中文</strong></a></p>
+<p align="center">
+  <a href="./README.md">English</a> ·
+  <a href="./README.zh.md"><strong>中文</strong></a> ·
+  <a href="https://www.tensorplay.cn/docs/backends/npu/">后端手册</a> ·
+  <a href="https://www.tensorplay.cn/zh-CN/">官网</a> ·
+  <a href="https://mega.tensorplay.cn/">MegaHub</a>
+</p>
 
 ---
 
@@ -465,7 +472,7 @@ pytest tests
 
 规则见 `CONTRIBUTING.md`，发布流程见 `RELEASE.md`。仓库外设备槽位的工作
 原理见 TensorPlay 仓库中的
-[Adding a device backend](https://github.com/lexing-2026/TensorPlay/blob/main/docs/source/notes/backends.md)。
+[Adding a device backend](https://github.com/bluemoon-o2/TensorPlay/blob/main/docs/source/notes/backends.md)。
 
 ## License
 
