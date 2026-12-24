@@ -315,7 +315,11 @@ def is_available() -> bool:
     try:
         from . import is_loaded, runtime
 
-        return is_loaded() and runtime.device_count() > 0 and _bindings().tp_npu_hccl_available() == 1
+        return (
+            is_loaded()
+            and runtime.device_count() > 0
+            and _bindings().tp_npu_hccl_available() == 1
+        )
     except Exception:
         return False
 
