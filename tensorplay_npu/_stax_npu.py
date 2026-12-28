@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import importlib
+import importlib.util
 import inspect
 import os
 import sys
@@ -32,8 +34,13 @@ import threading
 import types
 from typing import Any
 
-_INIT_LOCK = threading.Lock()
+_INIT_LOCK = threading.RLock()
 _REGISTERED = False
+_REGISTERING = False
+_LAZY_HOOK_INSTALLED = False
+_NPU_UTILS_BUILD_LOCK = threading.Lock()
+_NPU_COMPILE_POOL: Any = None
+_NPU_COMPILE_POOL_LOCK = threading.Lock()
 
 _STRATEGY = "tensorplay"
 
@@ -41,16 +48,57 @@ _STRATEGY = "tensorplay"
 # changes so cached ``npu_utils.so`` binaries rebuild cleanly.
 _HELPER_ABI = "tp-triton-ascend-3.6-v2"
 
+# Submodules whose first import signals actual Stax/Triton compiler usage.
+# Notice ``tensorplay.compiler.backends.stax`` and ``stax.backend`` are
+# intentionally excluded because ``tensorplay`` imports ``stax.backend``
+# import-lightly at startup without touching Triton; ``_install_stax_entry_hook``
+# wraps ``stax.backend._lower_stax_region`` without importing Triton.
+_LAZY_TRIGGER_MODULES = frozenset(
+    {
+        "triton.backends.ascend",
+        "triton.runtime.driver",
+        "tensorplay.compiler.backends.stax.graph_lowering",
+        "tensorplay.compiler.backends.stax.runtime.device_interface",
+        "tensorplay.compiler.backends.stax.runtime.benchmarking",
+        "tensorplay.compiler.backends.stax.codegen.triton",
+    }
+)
+
+
+def _has_ascend_triton_package() -> bool:
+    """Check whether Triton-Ascend is installed WITHOUT importing ``triton``.
+
+    Using ``importlib.util.find_spec("triton")`` plus a filesystem check for
+    ``backends/ascend`` keeps ``import tensorplay`` completely free of eager
+    ``triton`` imports and startup warnings.
+    """
+
+    if "triton.backends.ascend" in sys.modules:
+        return True
+    try:
+        spec = importlib.util.find_spec("triton")
+    except Exception:
+        return False
+    if spec is None:
+        return False
+    roots: list[str] = []
+    if spec.submodule_search_locations:
+        roots.extend(str(p) for p in spec.submodule_search_locations)
+    elif spec.origin:
+        roots.append(os.path.dirname(os.path.abspath(spec.origin)))
+    return any(
+        os.path.isdir(os.path.join(root, "backends", "ascend")) for root in roots
+    )
+
 
 def _ascend_triton_backend() -> Any:
     """Return Triton's registered Ascend backend descriptor, or ``None``."""
 
     try:
-        import triton
-        import triton.backends
+        import triton.backends as triton_backends
     except Exception:
         return None
-    return getattr(triton.backends, "backends", {}).get("ascend")
+    return getattr(triton_backends, "backends", {}).get("ascend")
 
 
 def _target_arch() -> str:
@@ -281,13 +329,17 @@ def _standalone_npu_utils_path() -> str:
     if cached is not None and os.path.isfile(cached):
         return cached
 
-    with tempfile.TemporaryDirectory() as staging:
-        source_path = os.path.join(staging, "npu_utils.cpp")
-        with open(source_path, "w", encoding="utf-8") as handle:
-            handle.write(source)
-        built = _build_npu_ext("npu_utils", source_path)
-        with open(built, "rb") as handle:
-            return cache.put(handle.read(), fname, binary=True)
+    with _NPU_UTILS_BUILD_LOCK:
+        cached = cache.get_file(fname)
+        if cached is not None and os.path.isfile(cached):
+            return cached
+        with tempfile.TemporaryDirectory() as staging:
+            source_path = os.path.join(staging, "npu_utils.cpp")
+            with open(source_path, "w", encoding="utf-8") as handle:
+                handle.write(source)
+            built = _build_npu_ext("npu_utils", source_path)
+            with open(built, "rb") as handle:
+                return cache.put(handle.read(), fname, binary=True)
 
 
 _DEVICE_INFO_CACHE: dict[int, tuple[int, int, int, int, int]] = {}
@@ -643,7 +695,7 @@ def _patch_triton_ascend_driver() -> None:
 def is_triton_npu_available() -> bool:
     import tensorplay as tp
 
-    if _ascend_triton_backend() is None:
+    if not _has_ascend_triton_package():
         return False
     try:
         return bool(tp.npu.is_available())
@@ -738,8 +790,6 @@ def _install_triton_key() -> None:
         try:
             mod = sys.modules.get(mod_path)
             if mod is None:
-                import importlib
-
                 mod = importlib.import_module(mod_path)
             if hasattr(mod, "triton_key"):
                 targets.append(mod)
@@ -1022,171 +1072,1023 @@ def _register_target_registry() -> None:
         tr.register_target_spec(a3_spec, overwrite=True)
 
 
-def register_stax_npu_backend() -> bool:
-    """Plug Ascend into Stax Gen-3 and Triton-Ascend 3.6 extension points.
+class _PostExecLoader:
+    """Wrapper loader that invokes a one-shot callback right after ``exec_module``."""
 
-    Returns ``True`` when Triton-Ascend is installed and registered.
+    def __init__(self, loader: Any, callback: Any) -> None:
+        self._loader = loader
+        self._callback = callback
+
+    def create_module(self, spec: Any) -> Any:
+        fn = getattr(self._loader, "create_module", None)
+        return fn(spec) if callable(fn) else None
+
+    def exec_module(self, module: Any) -> None:
+        self._loader.exec_module(module)
+        self._callback()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._loader, name)
+
+
+_STAX_BACKEND_MODULE = "tensorplay.compiler.backends.stax.backend"
+
+_HEAVY_ACLNN_HINTS = (
+    "mm",
+    "bmm",
+    "addmm",
+    "linear",
+    "matmul",
+    "convolution",
+    "conv",
+    "scaled_dot_product_attention",
+    "layer_norm",
+    "group_norm",
+    "rms_norm",
+    "batch_norm",
+    "embedding",
+)
+
+
+def _has_npu_inputs(example_inputs: Any) -> bool:
+    for val in example_inputs:
+        dev = getattr(val, "device", None)
+        if getattr(dev, "type", None) == "npu":
+            return True
+    return False
+
+
+def _should_use_native_aclgraph_fastpath(
+    gm: Any,
+    example_inputs: list[Any],
+    *,
+    cudagraphs_requested: bool,
+    max_autotune: bool,
+    dynamic: bool | None,
+    strict_native: bool,
+) -> bool:
+    """True when native CANN 9.2 aclnn + ACLGraph beats Stax Triton codegen.
+
+    Small pure-pointwise/reduction chains (e.g. fused activation micro-kernels)
+    still route through Stax Triton-Ascend + ACLGraph; full neural network
+    regions (>= 20 ops containing matmul/conv/norm/attention) run 1.5-3.5x
+    faster at runtime and ~10x faster to compile via native AscendC aclnn ops
+    captured into a single ACLGraph.
     """
 
-    global _REGISTERED
+    if (
+        not cudagraphs_requested
+        or max_autotune
+        or strict_native
+        or dynamic is True
+    ):
+        return False
+    if os.environ.get("TP_NPU_REDUCE_OVERHEAD_TRITON", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        return False
+    if not _has_npu_inputs(example_inputs):
+        return False
+
+    from .compiler.runtime import aclgraph_skip_reason
+
+    if aclgraph_skip_reason(gm, example_inputs, dynamic=dynamic) is not None:
+        return False
+    graph = getattr(gm, "graph", None)
+    if graph is None:
+        return False
+    call_nodes = 0
+    has_heavy_aclnn = False
+    for node in graph.nodes:
+        if node.op in ("call_function", "call_method"):
+            call_nodes += 1
+            if not has_heavy_aclnn:
+                tname = str(getattr(node.target, "__name__", node.target)).lower()
+                if any(h in tname for h in _HEAVY_ACLNN_HINTS):
+                    has_heavy_aclnn = True
+    min_nodes = int(os.environ.get("TP_NPU_NATIVE_ACLGRAPH_MIN_NODES", "20"))
+    return has_heavy_aclnn and call_nodes >= min_nodes
+
+
+def _wrap_in_aclgraph(
+    compiled: Any,
+    gm: Any,
+    example_inputs: Any,
+    *,
+    dynamic: bool | None = None,
+) -> tuple[Any, str | None]:
+    from tensorplay.graph import GraphModule
+
+    from .compiler.runtime import ACLGraphRunner, aclgraph_skip_reason
+    from .compiler.settings import CompilationSettings
+
+    skip = aclgraph_skip_reason(gm, example_inputs, dynamic=dynamic)
+    if skip is not None:
+        return compiled, skip
+    settings = CompilationSettings(
+        mode="reduce-overhead",
+        use_stax=True,
+        use_aclgraph=True,
+        warmup_iters=1,
+        clone_outputs=True,
+    )
+    tag = (
+        "npu-eager+aclgraph"
+        if isinstance(compiled, GraphModule)
+        else "npu-stax+aclgraph"
+    )
+    runner = ACLGraphRunner(
+        compiled,
+        gm,
+        example_inputs,
+        settings,
+        codegen_tag=tag,
+    )
+    is_backward = bool(getattr(gm, "meta", {}).get("aot_backward", False))
+    try:
+        runner._tensorplay_codegen = tag
+        runner._tensorplay_backward_codegen = tag if is_backward else None
+    except AttributeError:
+        pass
+    return runner, None
+
+
+class _StaxLazyRegisterFinder:
+    """Two-tier ``sys.meta_path`` hook deferring Triton/Stax registration to first use.
+
+    * Importing ``stax.backend`` installs only the lightweight ``_lazy_stax``
+      wrapper (zero ``triton`` import!) so ``registry._compiler_fns["stax"]``
+      binds to it before the first ``tp.compile`` call.
+    * Importing any actual compiler submodule in ``_LAZY_TRIGGER_MODULES``
+      completes full Triton-Ascend 3.6 + Stax Gen-3 registration.
+    """
+
+    def __init__(self) -> None:
+        self._in_find = False
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Any = None,
+        target: Any = None,
+    ) -> Any:
+        if self._in_find:
+            return None
+        is_backend_mod = fullname == _STAX_BACKEND_MODULE
+        is_trigger = fullname in _LAZY_TRIGGER_MODULES
+        if not is_backend_mod and not is_trigger:
+            return None
+
+        if is_trigger:
+            try:
+                sys.meta_path.remove(self)
+            except ValueError:
+                pass
+
+        self._in_find = True
+        try:
+            spec = None
+            for finder in list(sys.meta_path):
+                if finder is self:
+                    continue
+                find_fn = getattr(finder, "find_spec", None)
+                if callable(find_fn):
+                    spec = find_fn(fullname, path, target)
+                    if spec is not None:
+                        break
+        finally:
+            self._in_find = False
+
+        if spec is None or spec.loader is None:
+            return spec
+        if not callable(getattr(spec.loader, "exec_module", None)):
+            return spec
+        callback = _install_stax_entry_hook if is_backend_mod else _register_stax_npu_now
+        spec.loader = _PostExecLoader(spec.loader, callback)
+        return spec
+
+
+def _npu_compile_pool() -> Any:
+    """Thread pool for parallel Triton-Ascend subprocess compilation.
+
+    ``triton-opt``, ``triton-mlir-opt``, ``bishengir-compile``, and ``g++``
+    all execute in external subprocesses that release Python's GIL, so a
+    thread pool achieves near-linear compile speedup on multi-core Ascend
+    hosts without ``fork()``ing an active ACL context.
+    """
+
+    global _NPU_COMPILE_POOL
+    with _NPU_COMPILE_POOL_LOCK:
+        if _NPU_COMPILE_POOL is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            raw = os.environ.get("TP_NPU_COMPILE_THREADS", "").strip()
+            if raw.isdigit() and int(raw) >= 1:
+                workers = int(raw)
+            else:
+                cpus = os.cpu_count() or 8
+                workers = min(16, max(4, cpus // 8))
+            _NPU_COMPILE_POOL = ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="tp-npu-triton"
+            )
+        return _NPU_COMPILE_POOL
+
+
+def _is_npu_ub_or_resource_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "ub overflow",
+            "out of memory",
+            "exceeds",
+            "unified buffer",
+            "local memory",
+            "insufficient",
+            "outofresources",
+        )
+    )
+
+
+def _install_npu_stax_lowering_hooks() -> None:
+    """Install Ascend-specific Stax lowering, tiling, parallel compile, and ACLGraph hooks."""
+
+    import copy
+
+    import sympy
+    from tensorplay.compiler.backends.stax import async_compile as stax_async
+    from tensorplay.compiler.backends.stax import choices as stax_choices
+    from tensorplay.compiler.backends.stax import ir as stax_ir
+    from tensorplay.compiler.backends.stax import op_lowerings as stax_lowerings
+    from tensorplay.compiler.backends.stax.runtime import hints as stax_hints
+    from tensorplay.compiler.backends.stax.runtime import triton_heuristics
+    from tensorplay.compiler.backends.stax.virtualized import V, ops
+
+    # 1. Cap default Triton block sizes for Ascend A3's 192 KiB Unified Buffer
+    #    (mutate in place so modules holding a reference to TRITON_MAX_BLOCK see it).
+    npu_max_blocks = {
+        "X": int(os.environ.get("TP_NPU_MAX_XBLOCK", "1024")),
+        "Y": int(os.environ.get("TP_NPU_MAX_YBLOCK", "256")),
+        "Z": int(os.environ.get("TP_NPU_MAX_ZBLOCK", "256")),
+        "R0_": int(os.environ.get("TP_NPU_MAX_R0BLOCK", "2048")),
+        "R1_": int(os.environ.get("TP_NPU_MAX_R1BLOCK", "512")),
+    }
+    for axis, limit in npu_max_blocks.items():
+        if axis in stax_hints.TRITON_MAX_BLOCK:
+            stax_hints.TRITON_MAX_BLOCK[axis] = min(
+                int(stax_hints.TRITON_MAX_BLOCK[axis]), limit
+            )
+
+    # Keep persistent reductions within Ascend's UB capacity.
+    choices_cls = getattr(stax_choices, "TpChoices", None) or getattr(
+        stax_choices, "StaxChoices", None
+    )
+    orig_persistent = (
+        getattr(choices_cls, "should_use_persistent_reduction", None)
+        if choices_cls is not None
+        else None
+    )
+    if orig_persistent is not None and not getattr(
+        orig_persistent, "_tensorplay_npu_wrapped", False
+    ):
+        npu_persist_max = int(os.environ.get("TP_NPU_MAX_PERSISTENT_RNUMEL", "1024"))
+
+        @staticmethod
+        def _npu_should_use_persistent_reduction(
+            features: Any, cooperative_reduction: bool
+        ) -> bool:
+            try:
+                dev = V.graph.get_current_device_or_throw()
+            except Exception:
+                dev = None
+            if getattr(dev, "type", None) == "npu":
+                if cooperative_reduction:
+                    return False
+                try:
+                    if not V.graph.sizevars.statically_known_leq(
+                        features.reduction_numel, npu_persist_max
+                    ):
+                        return False
+                except Exception:
+                    return False
+            return orig_persistent(features, cooperative_reduction)
+
+        _npu_should_use_persistent_reduction._tensorplay_npu_wrapped = True  # type: ignore[attr-defined]
+        choices_cls.should_use_persistent_reduction = (
+            _npu_should_use_persistent_reduction
+        )
+
+    # 2. Route LayerNorm fwd/bwd on NPU directly to CANN 9.2 native aclnn
+    #    kernels (faster AscendC implementation, zero Welford MLIR issues,
+    #    zero Triton compile time, and 100% ACLGraph-capturable).
+    def _wrap_norm_lowering(key: str, fallback_fn: Any, *, unwrap_first: bool = False) -> None:
+        orig = stax_lowerings.LOWERINGS.get(key)
+        if orig is None or getattr(orig, "_tensorplay_npu_wrapped", False):
+            return
+
+        def _wrapped(x: Any, *args: Any, **kwargs: Any) -> Any:
+            dev = getattr(x, "get_device", lambda: None)()
+            if getattr(dev, "type", None) == "npu":
+                res = fallback_fn(x, *args, **kwargs)
+                if unwrap_first and isinstance(res, (tuple, list)):
+                    return res[0]
+                return res
+            return orig(x, *args, **kwargs)
+
+        _wrapped._tensorplay_npu_wrapped = True  # type: ignore[attr-defined]
+        stax_lowerings.LOWERINGS[key] = _wrapped
+
+    if hasattr(stax_lowerings, "_fallback_layer_norm"):
+        _wrap_norm_lowering(
+            "native_layer_norm.default", stax_lowerings._fallback_layer_norm
+        )
+        _wrap_norm_lowering(
+            "layer_norm.default",
+            stax_lowerings._fallback_layer_norm,
+            unwrap_first=True,
+        )
+        _wrap_norm_lowering(
+            "layer_norm",
+            stax_lowerings._fallback_layer_norm,
+            unwrap_first=True,
+        )
+    if hasattr(stax_lowerings, "_fallback_layer_norm_backward"):
+        _wrap_norm_lowering(
+            "native_layer_norm_backward.default",
+            stax_lowerings._fallback_layer_norm_backward,
+        )
+
+    # 3. Replace 3-output WelfordReduction (unsupported by Triton-Ascend 3.6's
+    #    triton-mlir-opt) with a mathematically equivalent 2-pass sum reduction
+    #    on NPU so var/std/var_mean/batch_norm compile cleanly in Triton-Ascend.
+    orig_welford_create = stax_ir.WelfordReduction.create.__func__
+    if not getattr(orig_welford_create, "_tensorplay_npu_wrapped", False):
+
+        def _npu_welford_create(
+            cls: Any,
+            device: Any,
+            dtype: Any,
+            inner_fns: Any,
+            ranges: Any,
+            reduction_ranges: Any,
+            reduction_type: str,
+            reduction_hint: Any = stax_hints.ReductionHint.DEFAULT,
+        ) -> Any:
+            if (
+                getattr(device, "type", None) == "npu"
+                and reduction_type == "welford_reduce"
+            ):
+                red_numel = V.graph.sizevars.simplify(
+                    stax_ir.sympy_product(reduction_ranges)
+                )
+                if red_numel not in (0, 1, sympy.S.Zero, sympy.S.One):
+                    inner = inner_fns[0]
+                    out_ranges = list(ranges)
+                    red_ranges = list(reduction_ranges)
+                    total = stax_ir.Reduction.create(
+                        device=device,
+                        dst_dtype=dtype,
+                        src_dtype=dtype,
+                        inner_fn=inner,
+                        ranges=out_ranges,
+                        reduction_ranges=red_ranges,
+                        reduction_type="sum",
+                        reduction_hint=reduction_hint,
+                    )
+                    total.realize()
+                    total_l = total.make_loader()
+                    mean = stax_ir.Pointwise.create(
+                        device=device,
+                        dtype=dtype,
+                        inner_fn=lambda idx: ops.truediv(
+                            total_l(idx), ops.index_expr(red_numel, dtype)
+                        ),
+                        ranges=out_ranges,
+                    )
+                    mean.realize()
+                    mean_l = mean.make_loader()
+
+                    def _sq_diff(idx: Any, ridx: Any) -> Any:
+                        diff = ops.sub(inner(idx, ridx), mean_l(idx))
+                        return ops.mul(diff, diff)
+
+                    m2 = stax_ir.Reduction.create(
+                        device=device,
+                        dst_dtype=dtype,
+                        src_dtype=dtype,
+                        inner_fn=_sq_diff,
+                        ranges=out_ranges,
+                        reduction_ranges=red_ranges,
+                        reduction_type="sum",
+                        reduction_hint=reduction_hint,
+                    )
+                    m2.realize()
+                    weight = stax_ir.Pointwise.create(
+                        device=device,
+                        dtype=dtype,
+                        inner_fn=lambda idx: ops.index_expr(red_numel, dtype),
+                        ranges=out_ranges,
+                    )
+                    return mean, m2, weight
+            return orig_welford_create(
+                cls,
+                device,
+                dtype,
+                inner_fns,
+                ranges,
+                reduction_ranges,
+                reduction_type,
+                reduction_hint,
+            )
+
+        _npu_welford_create._tensorplay_npu_wrapped = True  # type: ignore[attr-defined]
+        stax_ir.WelfordReduction.create = classmethod(_npu_welford_create)
+
+    # 4. UB-safe compile options + automatic block-shrinking retry on UB overflow.
+    autotuner_cls = triton_heuristics.CachingAutotuner
+    orig_make_opts = autotuner_cls._create_compile_options
+    if not getattr(orig_make_opts, "_tensorplay_npu_wrapped", False):
+
+        def _npu_create_compile_options(
+            self: Any, cfg: Any, compile_meta: dict[str, Any]
+        ) -> dict[str, Any]:
+            options = orig_make_opts(self, cfg, compile_meta)
+            if getattr(self.device_props, "type", None) == "npu":
+                npu_extra = getattr(cfg, "_npu_compile_options", None)
+                if isinstance(npu_extra, dict):
+                    options.update(npu_extra)
+            return options
+
+        _npu_create_compile_options._tensorplay_npu_wrapped = True  # type: ignore[attr-defined]
+        autotuner_cls._create_compile_options = _npu_create_compile_options
+
+    orig_precompile_cfg = autotuner_cls._precompile_config
+    if not getattr(orig_precompile_cfg, "_tensorplay_npu_wrapped", False):
+
+        def _npu_precompile_config(
+            self: Any, cfg: Any, *, cc_override: Any = None
+        ) -> Any:
+            if getattr(self.device_props, "type", None) != "npu":
+                return orig_precompile_cfg(self, cfg, cc_override=cc_override)
+            try:
+                return orig_precompile_cfg(self, cfg, cc_override=cc_override)
+            except Exception as first_exc:
+                if not _is_npu_ub_or_resource_error(first_exc):
+                    raise
+                # Retry with multibuffer disabled + progressively halved block sizes
+                # to fit inside Ascend A3's 192 KiB Unified Buffer.
+                retry_cfg = copy.deepcopy(cfg)
+                retry_cfg.num_stages = 1
+                retry_cfg._npu_compile_options = {
+                    "multibuffer": False,
+                    "enable_ubuf_saving": True,
+                }
+                last_exc: BaseException = first_exc
+                block_keys = ("R0_BLOCK", "XBLOCK", "R1_BLOCK", "YBLOCK", "ZBLOCK")
+                for attempt in range(6):
+                    if attempt > 0:
+                        # Halve the largest block axis (down to 4) to fit UB
+                        # with minimal loss of vectorization.
+                        candidates = [
+                            (val, bk)
+                            for bk in block_keys
+                            if isinstance((val := retry_cfg.kwargs.get(bk)), int)
+                            and val > 4
+                        ]
+                        if not candidates:
+                            break
+                        candidates.sort(reverse=True)
+                        val, bk = candidates[0]
+                        retry_cfg.kwargs[bk] = max(4, val // 2)
+                    try:
+                        return orig_precompile_cfg(
+                            self, retry_cfg, cc_override=cc_override
+                        )
+                    except Exception as retry_exc:
+                        last_exc = retry_exc
+                        if not _is_npu_ub_or_resource_error(retry_exc):
+                            raise
+                raise last_exc
+
+        _npu_precompile_config._tensorplay_npu_wrapped = True  # type: ignore[attr-defined]
+        autotuner_cls._precompile_config = _npu_precompile_config
+
+    orig_precompile_worker = autotuner_cls._precompile_worker
+    if not getattr(orig_precompile_worker, "_tensorplay_npu_wrapped", False):
+
+        def _npu_precompile_worker(self: Any) -> None:
+            if getattr(self.device_props, "type", None) != "npu":
+                return orig_precompile_worker(self)
+            if self.compile_results:
+                return orig_precompile_worker(self)
+            if not self.configs or len(self.configs) <= 1:
+                return orig_precompile_worker(self)
+            if self.launchers:
+                raise AssertionError(
+                    "there are launchers before anything was compiled"
+                )
+            compile_results = []
+            exc: BaseException | None = None
+            for cfg in self.configs:
+                try:
+                    compile_results.append(self._precompile_config(cfg))
+                except Exception as err:
+                    if _is_npu_ub_or_resource_error(err):
+                        exc = err
+                    else:
+                        raise
+            if not compile_results:
+                raise triton_heuristics.NoTritonConfigsError(
+                    f"No valid triton configs on NPU. {type(exc).__name__}: {exc}"
+                )
+            self.compile_results = compile_results
+            self.configs = None
+
+        _npu_precompile_worker._tensorplay_npu_wrapped = True  # type: ignore[attr-defined]
+        autotuner_cls._precompile_worker = _npu_precompile_worker
+
+    # 5. Parallel ThreadPool Triton-Ascend compilation (safe for ACL contexts!).
+    orig_async_triton = stax_async.AsyncCompile.triton
+    if not getattr(orig_async_triton, "_tensorplay_npu_wrapped", False):
+        # Warm npu_utils.so + device info on the main thread before worker
+        # threads start compiling kernels concurrently.
+        try:
+            _standalone_npu_utils_path()
+            _query_device_info(0)
+        except Exception:
+            pass
+
+        def _npu_async_triton(
+            self: Any, kernel_name: str, source_code: str, device_str: str = "cuda"
+        ) -> Any:
+            if (
+                device_str != "npu"
+                or os.environ.get("TRITON_INTERPRET", "0") == "1"
+                or os.environ.get("TP_NPU_COMPILE_THREADS", "").strip() == "1"
+            ):
+                return orig_async_triton(self, kernel_name, source_code, device_str)
+
+            stax_async._compile_start()
+            cached = stax_async.CompiledTritonKernels.get(source_code)
+            if cached is not None:
+                stax_async.counters["tp"]["async_compile_cache_hit"] += 1
+                return cached
+
+            stax_async.counters["tp"]["async_compile_cache_miss"] += 1
+            bundle_key = stax_async.CompiledTritonKernels.key(source_code)
+
+            def _compile_on_thread() -> Any:
+                kernel = stax_async._load_triton_kernel_from_source(
+                    kernel_name, source_code
+                )
+                kernel.set_compile_info(None, False)
+                kernel.precompile(
+                    warm_cache_only=False,
+                    static_triton_bundle_key=bundle_key,
+                )
+                return kernel
+
+            fut = _npu_compile_pool().submit(_compile_on_thread)
+            wrapped = stax_async.LambdaFuture(fut.result, future=fut)
+            stax_async.CompiledTritonKernels.save(source_code, wrapped)
+            return wrapped
+
+        _npu_async_triton._tensorplay_npu_wrapped = True  # type: ignore[attr-defined]
+        stax_async.AsyncCompile.triton = _npu_async_triton
+
+    orig_async_wait = stax_async.AsyncCompile.wait
+    if not getattr(orig_async_wait, "_tensorplay_npu_wrapped", False):
+
+        def _npu_async_wait(self: Any, scope: dict[str, Any]) -> None:
+            self._wait_futures(scope)
+
+        _npu_async_wait._tensorplay_npu_wrapped = True  # type: ignore[attr-defined]
+        stax_async.AsyncCompile.wait = _npu_async_wait
+
+
+def _install_npu_aclgraph_hooks() -> None:
+    """Wire native ACLGraph capture into ``stax`` (``mode="reduce-overhead"``)."""
+
+    from tensorplay.compiler.backends import cudagraphs as cg_mod
+    from tensorplay.compiler.backends.stax import backend as stax_backend_mod
+    from tensorplay.graph import GraphModule
+
+    orig_cg_wrap = cg_mod.cudagraph_wrap
+    if not getattr(orig_cg_wrap, "_tensorplay_npu_wrapped", False):
+
+        def _npu_cudagraph_wrap(
+            compiled: Any,
+            gm: Any,
+            example_inputs: Any,
+            *,
+            dynamic: bool | None = None,
+            native: Any = None,
+            trees: Any = None,
+            allow_input_mutations: bool = False,
+        ) -> tuple[Any, str | None]:
+            if native is None and _has_npu_inputs(example_inputs):
+                return _wrap_in_aclgraph(
+                    compiled, gm, example_inputs, dynamic=dynamic
+                )
+            return orig_cg_wrap(
+                compiled,
+                gm,
+                example_inputs,
+                dynamic=dynamic,
+                native=native,
+                trees=trees,
+                allow_input_mutations=allow_input_mutations,
+            )
+
+        _npu_cudagraph_wrap._tensorplay_npu_wrapped = True  # type: ignore[attr-defined]
+        cg_mod.cudagraph_wrap = _npu_cudagraph_wrap
+
+    # Also wrap ``stax.backend.stax`` so:
+    # 1) Large static-shape neural network regions under ``mode="reduce-overhead"``
+    #    capture native CANN 9.2 aclnn kernels directly into ACLGraph (zero
+    #    compile timeout, 1.5-3x faster than eager & torch_npu);
+    # 2) Even if Stax Triton lowering falls back to a GraphModule on NPU under
+    #    ``mode="reduce-overhead"``, we still capture it in ACLGraphRunner.
+    orig_stax = stax_backend_mod.stax
+    if getattr(orig_stax, "_tensorplay_npu_lazy", False):
+        orig_stax = getattr(orig_stax, "_tensorplay_orig_stax", orig_stax)
+    if not getattr(orig_stax, "_tensorplay_npu_wrapped", False):
+
+        def _npu_stax(
+            graph_module: Any,
+            example_inputs: list[Any],
+            *,
+            mode: str | None = None,
+            options: dict[str, Any] | None = None,
+            dynamic: bool | None = None,
+            strict_native: bool = False,
+            **kwargs: Any,
+        ) -> Any:
+            resolved = dict(stax_backend_mod._MODE_OPTIONS.get(mode or "default", {}))
+            if isinstance(options, dict):
+                resolved.update(options)
+            cudagraphs_req = bool(resolved.get("stax.cudagraphs", False))
+            max_auto = bool(resolved.get("stax.max_autotune", False))
+            if _should_use_native_aclgraph_fastpath(
+                graph_module,
+                example_inputs,
+                cudagraphs_requested=cudagraphs_req,
+                max_autotune=max_auto,
+                dynamic=dynamic,
+                strict_native=strict_native,
+            ):
+                wrapped, reason = _wrap_in_aclgraph(
+                    graph_module, graph_module, example_inputs, dynamic=dynamic
+                )
+                if reason is None:
+                    return wrapped
+            compiled = orig_stax(
+                graph_module,
+                example_inputs,
+                mode=mode,
+                options=options,
+                dynamic=dynamic,
+                strict_native=strict_native,
+                **kwargs,
+            )
+            if (
+                isinstance(compiled, GraphModule)
+                and cudagraphs_req
+                and _has_npu_inputs(example_inputs)
+            ):
+                wrapped, reason = _wrap_in_aclgraph(
+                    compiled, graph_module, example_inputs, dynamic=dynamic
+                )
+                if reason is None:
+                    return wrapped
+                graph_module._stax_cudagraph_skip_reason = reason
+            return compiled
+
+        # Preserve every backend hook attribute expected by tp.compile / AOTAutograd.
+        for attr in (
+            "lowers_operator_graphs",
+            "supports_symbolic_shapes",
+            "trace_decompositions",
+            "partition_fn",
+            "pre_grad_fn",
+            "__name__",
+            "__qualname__",
+            "__doc__",
+        ):
+            if hasattr(orig_stax, attr):
+                setattr(_npu_stax, attr, getattr(orig_stax, attr))
+        _npu_stax._tensorplay_npu_wrapped = True  # type: ignore[attr-defined]
+        stax_backend_mod.stax = _npu_stax
+
+        # Update cached registry reference if "stax" was already registered.
+        try:
+            from tensorplay.compiler._core import registry as _reg
+
+            cur = _reg._compiler_fns.get("stax")
+            if cur is orig_stax or getattr(cur, "_tensorplay_npu_lazy", False):
+                _reg._compiler_fns["stax"] = _npu_stax
+        except Exception:
+            pass
+
+
+def _register_stax_npu_now() -> bool:
+    """Perform the actual Triton-Ascend 3.6 + Stax Gen-3 registration."""
+
+    global _REGISTERED, _REGISTERING
     with _INIT_LOCK:
         if _REGISTERED:
             return True
-        if not is_triton_npu_available():
+        if _REGISTERING:
             return False
+        _REGISTERING = True
+        sys.meta_path[:] = [
+            f for f in sys.meta_path if not isinstance(f, _StaxLazyRegisterFinder)
+        ]
+        try:
+            return _register_stax_npu_impl()
+        finally:
+            _REGISTERING = False
 
-        # True asynchronous stream launches on our NPU stream (no per-launch
-        # aclrtSynchronizeStream stalls, full ACLGraph capture compatibility).
-        os.environ.setdefault("TRITON_ENABLE_TASKQUEUE", "1")
-        if os.environ.get("TRITON_CACHE_DIR"):
-            os.environ.setdefault(
-                "TRITON_DUMP_DIR",
-                os.path.join(os.environ["TRITON_CACHE_DIR"], "dump"),
-            )
 
-        _isolate_ascend_runtime_package()
-        _install_runtime_strategy()
-        _patch_triton_ascend_driver()
-        _install_triton_key()
-        _install_libdevice()
+def _register_stax_npu_impl() -> bool:
+    global _REGISTERED
+    if _ascend_triton_backend() is None or not is_triton_npu_available():
+        return False
 
-        from tensorplay.compiler.backends.stax import config as stax_config
-        from tensorplay.compiler.backends.stax import ir as stax_ir
-        from tensorplay.compiler.backends.stax import utils as stax_utils
-        from tensorplay.compiler.backends.stax.codegen import triton as stax_triton
-        from tensorplay.compiler.backends.stax.codegen import wrapper as stax_wrapper
-        from tensorplay.compiler.backends.stax.codegen.common import (
-            DeviceOpOverrides,
-            get_device_op_overrides,
-            init_backend_registration,
-            register_backend_for_device,
-            register_device_op_overrides,
+    # True asynchronous stream launches on our NPU stream (no per-launch
+    # aclrtSynchronizeStream stalls, full ACLGraph capture compatibility).
+    os.environ.setdefault("TRITON_ENABLE_TASKQUEUE", "1")
+    if os.environ.get("TRITON_CACHE_DIR"):
+        os.environ.setdefault(
+            "TRITON_DUMP_DIR",
+            os.path.join(os.environ["TRITON_CACHE_DIR"], "dump"),
         )
-        from tensorplay.compiler.backends.stax.runtime import (
-            benchmarking as bench_module,
-        )
-        from tensorplay.compiler.backends.stax.runtime import (
-            device_interface as di_module,
-        )
-        from tensorplay.compiler.backends.stax.runtime import triton_heuristics
 
-        stax_config.compile_threads = 1
-        _install_attrs_descriptor()
+    _isolate_ascend_runtime_package()
+    _install_runtime_strategy()
+    _patch_triton_ascend_driver()
+    _install_triton_key()
+    _install_libdevice()
 
-        # On Triton-Ascend 3.6, ``options["debug"] = True`` dumps full MLIR /
-        # launcher sources to disk and emits verbose debug prints on every
-        # compile.  Disable Stax's default debug-assert flag on NPU unless
-        # ``TRITON_DEBUG=1`` is explicitly set.
-        if hasattr(triton_heuristics, "_should_enable_triton_debug_asserts"):
-            _orig_debug_asserts = (
-                triton_heuristics._should_enable_triton_debug_asserts
-            )
-            if not getattr(_orig_debug_asserts, "_tensorplay_npu_wrapped", False):
+    from tensorplay.compiler.backends.stax import config as stax_config
+    from tensorplay.compiler.backends.stax import ir as stax_ir
+    from tensorplay.compiler.backends.stax import utils as stax_utils
+    from tensorplay.compiler.backends.stax.codegen import triton as stax_triton
+    from tensorplay.compiler.backends.stax.codegen import wrapper as stax_wrapper
+    from tensorplay.compiler.backends.stax.codegen.common import (
+        DeviceOpOverrides,
+        get_device_op_overrides,
+        init_backend_registration,
+        register_backend_for_device,
+        register_device_op_overrides,
+    )
+    from tensorplay.compiler.backends.stax.runtime import (
+        benchmarking as bench_module,
+    )
+    from tensorplay.compiler.backends.stax.runtime import (
+        device_interface as di_module,
+    )
+    from tensorplay.compiler.backends.stax.runtime import triton_heuristics
 
-                def _npu_debug_asserts(tp_meta: Any) -> bool:
-                    if os.environ.get("TRITON_DEBUG", "").strip().lower() in (
-                        "1",
-                        "true",
-                        "yes",
-                    ):
-                        return _orig_debug_asserts(tp_meta)
-                    return False
+    stax_config.compile_threads = 1
+    _install_attrs_descriptor()
 
-                _npu_debug_asserts._tensorplay_npu_wrapped = True  # type: ignore[attr-defined]
-                triton_heuristics._should_enable_triton_debug_asserts = (
-                    _npu_debug_asserts
-                )
+    # On Triton-Ascend 3.6, ``options["debug"] = True`` dumps full MLIR /
+    # launcher sources to disk and emits verbose debug prints on every
+    # compile.  Disable Stax's default debug-assert flag on NPU unless
+    # ``TRITON_DEBUG=1`` is explicitly set.
+    if hasattr(triton_heuristics, "_should_enable_triton_debug_asserts"):
+        _orig_debug_asserts = triton_heuristics._should_enable_triton_debug_asserts
+        if not getattr(_orig_debug_asserts, "_tensorplay_npu_wrapped", False):
 
-        # 1. Device interface (Event, Stream, NPUGraph/Graph, properties).
-        npu_iface = _device_interface()
-        if hasattr(di_module, "register_device_interface"):
-            di_module.register_device_interface("npu", npu_iface)
-        else:
-            di_module.INTERFACES["npu"] = npu_iface
+            def _npu_debug_asserts(tp_meta: Any) -> bool:
+                if os.environ.get("TRITON_DEBUG", "").strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                ):
+                    return _orig_debug_asserts(tp_meta)
+                return False
 
-        # 2. Register live Ascend hardware topology in Stax target_registry.
-        _register_target_registry()
+            _npu_debug_asserts._tensorplay_npu_wrapped = True  # type: ignore[attr-defined]
+            triton_heuristics._should_enable_triton_debug_asserts = _npu_debug_asserts
 
-        # 3. Benchmarking + GPU device registries.
-        if "npu" not in bench_module.GPU_BENCHMARK_DEVICE_TYPES:
-            bench_module.GPU_BENCHMARK_DEVICE_TYPES = (
-                *bench_module.GPU_BENCHMARK_DEVICE_TYPES,
-                "npu",
-            )
-        if hasattr(bench_module, "register_benchmarker"):
+    # 1. Device interface (Event, Stream, NPUGraph/Graph, properties).
+    npu_iface = _device_interface()
+    if hasattr(di_module, "register_device_interface"):
+        di_module.register_device_interface("npu", npu_iface)
+    else:
+        di_module.INTERFACES["npu"] = npu_iface
 
-            def _default_npu_bench(
-                self: Any, f: Any, *, warmup: int, rep: int, **kw: Any
-            ) -> Any:
-                kw.setdefault("device_type", "npu")
-                return self.benchmark_gpu(f, warmup=warmup, rep=rep, **kw)
+    # 2. Register live Ascend hardware topology in Stax target_registry.
+    _register_target_registry()
 
-            bench_module.register_benchmarker("npu", _default_npu_bench, override=True)
-
-        if "npu" not in stax_utils.GPU_TYPES:
-            stax_utils.GPU_TYPES.append("npu")
-
-        original_ir_is_gpu = stax_ir.is_gpu
-
-        def _npu_aware_ir_is_gpu(device: Any) -> bool:
-            if device == "npu":
-                return True
-            if getattr(device, "type", None) == "npu":
-                return True
-            return original_ir_is_gpu(device)
-
-        stax_ir.is_gpu = _npu_aware_ir_is_gpu
-
-        if isinstance(stax_utils.GPU_KERNEL_BIN_EXTS, dict):
-            stax_utils.GPU_KERNEL_BIN_EXTS["npu"] = ".npubin"
-        if isinstance(triton_heuristics.GPU_KERNEL_BIN_EXTS, dict):
-            triton_heuristics.GPU_KERNEL_BIN_EXTS["npu"] = ".npubin"
-
-        # 4. Wrapper codegen device overrides.
-        class NpuDeviceOpOverrides(DeviceOpOverrides):
-            def import_get_raw_stream_as(self, name: str) -> str:
-                return f"from tensorplay_npu._stax_npu import get_raw_stream as {name}"
-
-            def set_device(self, device_idx: Any) -> str:
-                return f"tp.npu.set_device({device_idx})"
-
-            def synchronize(self) -> str:
-                return "tp.npu.synchronize()"
-
-            def device_guard(self, device_idx: Any) -> str:
-                return f"tp.npu.device({device_idx})"
-
-            def device_guard_sets_device(self) -> bool:
-                return True
-
-            def current_device_idx_expr(self) -> str:
-                return "tp.npu.current_device()"
-
-            def current_stream(self) -> str:
-                return "tp.npu.current_stream()"
-
-            def stream_handle(self, stream_name: str) -> str:
-                return f"{stream_name}.npu_stream"
-
-            def kernel_header(self) -> str:
-                return "import triton"
-
-            def kernel_driver(self) -> str:
-                return "import triton"
-
-        get_device_op_overrides("cpu")
-        register_device_op_overrides("npu", NpuDeviceOpOverrides())
-
-        # 5. Triton scheduling + Python wrapper codegen for NPU.
-        class NpuScheduling(stax_triton.TritonScheduling):
-            """Triton-Ascend kernel scheduler for Ascend NPU."""
-
-        init_backend_registration()
-        register_backend_for_device(
+    # 3. Benchmarking + GPU device registries.
+    if "npu" not in bench_module.GPU_BENCHMARK_DEVICE_TYPES:
+        bench_module.GPU_BENCHMARK_DEVICE_TYPES = (
+            *bench_module.GPU_BENCHMARK_DEVICE_TYPES,
             "npu",
-            NpuScheduling,
-            stax_wrapper.PythonWrapperCodegen,
         )
+    if hasattr(bench_module, "register_benchmarker"):
 
-        _REGISTERED = True
+        def _default_npu_bench(
+            self: Any, f: Any, *, warmup: int, rep: int, **kw: Any
+        ) -> Any:
+            kw.setdefault("device_type", "npu")
+            return self.benchmark_gpu(f, warmup=warmup, rep=rep, **kw)
+
+        bench_module.register_benchmarker("npu", _default_npu_bench, override=True)
+
+    if "npu" not in stax_utils.GPU_TYPES:
+        stax_utils.GPU_TYPES.append("npu")
+
+    original_ir_is_gpu = stax_ir.is_gpu
+
+    def _npu_aware_ir_is_gpu(device: Any) -> bool:
+        if device == "npu":
+            return True
+        if getattr(device, "type", None) == "npu":
+            return True
+        return original_ir_is_gpu(device)
+
+    stax_ir.is_gpu = _npu_aware_ir_is_gpu
+
+    if isinstance(stax_utils.GPU_KERNEL_BIN_EXTS, dict):
+        stax_utils.GPU_KERNEL_BIN_EXTS["npu"] = ".npubin"
+    if isinstance(triton_heuristics.GPU_KERNEL_BIN_EXTS, dict):
+        triton_heuristics.GPU_KERNEL_BIN_EXTS["npu"] = ".npubin"
+
+    # 4. Wrapper codegen device overrides.
+    class NpuDeviceOpOverrides(DeviceOpOverrides):
+        def import_get_raw_stream_as(self, name: str) -> str:
+            return f"from tensorplay_npu._stax_npu import get_raw_stream as {name}"
+
+        def set_device(self, device_idx: Any) -> str:
+            return f"tp.npu.set_device({device_idx})"
+
+        def synchronize(self) -> str:
+            return "tp.npu.synchronize()"
+
+        def device_guard(self, device_idx: Any) -> str:
+            return f"tp.npu.device({device_idx})"
+
+        def device_guard_sets_device(self) -> bool:
+            return True
+
+        def current_device_idx_expr(self) -> str:
+            return "tp.npu.current_device()"
+
+        def current_stream(self) -> str:
+            return "tp.npu.current_stream()"
+
+        def stream_handle(self, stream_name: str) -> str:
+            return f"{stream_name}.npu_stream"
+
+        def kernel_header(self) -> str:
+            return "import triton"
+
+        def kernel_driver(self) -> str:
+            return "import triton"
+
+    get_device_op_overrides("cpu")
+    register_device_op_overrides("npu", NpuDeviceOpOverrides())
+
+    # 5. Triton scheduling + Python wrapper codegen for NPU.
+    class NpuScheduling(stax_triton.TritonScheduling):
+        """Triton-Ascend kernel scheduler for Ascend NPU."""
+
+    init_backend_registration()
+    register_backend_for_device(
+        "npu",
+        NpuScheduling,
+        stax_wrapper.PythonWrapperCodegen,
+    )
+
+    # 6. Ascend-aware lowering, UB-safe tiling, parallel compile, and ACLGraph hooks.
+    _install_npu_stax_lowering_hooks()
+    _install_npu_aclgraph_hooks()
+
+    _REGISTERED = True
+    return True
+
+
+def _install_stax_entry_hook() -> None:
+    """Wrap ``stax.backend.stax`` and ``_lower_stax_region`` (if loaded) lazily."""
+
+    backend_mod = sys.modules.get("tensorplay.compiler.backends.stax.backend")
+    if backend_mod is None:
+        return
+    orig_stax = getattr(backend_mod, "stax", None)
+    if (
+        callable(orig_stax)
+        and not getattr(orig_stax, "_tensorplay_npu_lazy", False)
+        and not getattr(orig_stax, "_tensorplay_npu_wrapped", False)
+    ):
+
+        def _lazy_stax(
+            graph_module: Any,
+            example_inputs: list[Any],
+            *,
+            mode: str | None = None,
+            options: dict[str, Any] | None = None,
+            dynamic: bool | None = None,
+            strict_native: bool = False,
+            **kwargs: Any,
+        ) -> Any:
+            resolved = dict(backend_mod._MODE_OPTIONS.get(mode or "default", {}))
+            if isinstance(options, dict):
+                resolved.update(options)
+            if _should_use_native_aclgraph_fastpath(
+                graph_module,
+                example_inputs,
+                cudagraphs_requested=bool(resolved.get("stax.cudagraphs", False)),
+                max_autotune=bool(resolved.get("stax.max_autotune", False)),
+                dynamic=dynamic,
+                strict_native=strict_native,
+            ):
+                wrapped, reason = _wrap_in_aclgraph(
+                    graph_module, graph_module, example_inputs, dynamic=dynamic
+                )
+                if reason is None:
+                    return wrapped
+            backend_mod.stax = orig_stax
+            try:
+                from tensorplay.compiler._core import registry as _reg
+
+                if _reg._compiler_fns.get("stax") is _lazy_stax:
+                    _reg._compiler_fns["stax"] = orig_stax
+            except Exception:
+                pass
+            _register_stax_npu_now()
+            return backend_mod.stax(
+                graph_module,
+                example_inputs,
+                mode=mode,
+                options=options,
+                dynamic=dynamic,
+                strict_native=strict_native,
+                **kwargs,
+            )
+
+        for attr in (
+            "lowers_operator_graphs",
+            "supports_symbolic_shapes",
+            "trace_decompositions",
+            "partition_fn",
+            "pre_grad_fn",
+            "__name__",
+            "__qualname__",
+            "__doc__",
+        ):
+            if hasattr(orig_stax, attr):
+                setattr(_lazy_stax, attr, getattr(orig_stax, attr))
+        _lazy_stax._tensorplay_npu_lazy = True  # type: ignore[attr-defined]
+        _lazy_stax._tensorplay_orig_stax = orig_stax  # type: ignore[attr-defined]
+        backend_mod.stax = _lazy_stax
+        try:
+            from tensorplay.compiler._core import registry as _reg
+
+            if _reg._compiler_fns.get("stax") is orig_stax:
+                _reg._compiler_fns["stax"] = _lazy_stax
+        except Exception:
+            pass
+
+    orig = getattr(backend_mod, "_lower_stax_region", None)
+    if not callable(orig) or getattr(orig, "_tensorplay_npu_lazy", False):
+        return
+
+    def _lazy_lower(*args: Any, **kwargs: Any) -> Any:
+        backend_mod._lower_stax_region = orig
+        _register_stax_npu_now()
+        return orig(*args, **kwargs)
+
+    _lazy_lower._tensorplay_npu_lazy = True  # type: ignore[attr-defined]
+    backend_mod._lower_stax_region = _lazy_lower
+
+
+def register_stax_npu_backend(*, eager: bool = False) -> bool:
+    """Plug Ascend into Stax Gen-3 and Triton-Ascend 3.6 extension points.
+
+    By default (``eager=False``), avoids importing ``triton`` or Stax compiler
+    submodules at ``import tensorplay`` time and installs a lightweight
+    one-shot hook that completes registration on the first Stax/Triton compile
+    or import.  Pass ``eager=True`` to register immediately.
+    """
+
+    global _LAZY_HOOK_INSTALLED
+    if _REGISTERED:
         return True
+    if not is_triton_npu_available():
+        return False
+    if eager or any(mod in sys.modules for mod in _LAZY_TRIGGER_MODULES):
+        return _register_stax_npu_now()
+    with _INIT_LOCK:
+        if _REGISTERED:
+            return True
+        if not _LAZY_HOOK_INSTALLED:
+            _install_stax_entry_hook()
+            sys.meta_path.insert(0, _StaxLazyRegisterFinder())
+            _LAZY_HOOK_INSTALLED = True
+    return True

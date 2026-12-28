@@ -157,9 +157,21 @@ def resolve_npu_arch(npu_arch: str | None = None) -> str:
 
 
 def _host_compiler_cmd() -> tuple[str, ...]:
-    """Return host compiler invocation, honouring ``CXX`` and optional ``ccache``."""
+    """Return host compiler invocation, honouring ``CXX`` and optional ``ccache``.
 
-    raw = _build._host_compiler()
+    Resolves the compiler via ``CXX`` / ``PATH`` directly so loading the NPU
+    backend never pulls in ``tensorplay.compiler.backends.stax`` or ``triton``.
+    """
+
+    raw = os.environ.get("CXX", "").strip()
+    if not raw:
+        for candidate in ("g++", "c++", "clang++"):
+            found = shutil.which(candidate)
+            if found:
+                raw = found
+                break
+    if not raw:
+        raw = _build._host_compiler()
     parts = tuple(shlex.split(raw))
     if not parts:
         raise RuntimeError("no C++ compiler found (set CXX or install g++/clang++)")

@@ -51,7 +51,7 @@ def _lower_with_stax(
 
     if not _stax_npu.is_triton_npu_available():
         return graph_module, False
-    _stax_npu.register_stax_npu_backend()
+    _stax_npu.register_stax_npu_backend(eager=True)
 
     from tensorplay.compiler.backends.stax.backend import stax as stax_backend
 
@@ -102,10 +102,25 @@ def _backend(
     dynamic = kwargs.get("dynamic")
     is_backward = bool(getattr(graph_module, "meta", {}).get("aot_backward", False))
 
-    # Stage 1: Stax Gen-3 Triton-Ascend fusion (unless eager-graph mode).
+    # Stage 1: Stax Gen-3 Triton-Ascend fusion (unless eager-graph mode or
+    # large static-shape model graph under reduce-overhead where native CANN
+    # 9.2 AscendC aclnn + ACLGraph beats CUDA-shaped Triton codegen).
     used_stax = False
     compiled: Callable[..., Any] = graph_module
-    if settings.use_stax:
+    use_stax = settings.use_stax
+    if use_stax and settings.mode == "reduce-overhead" and settings.use_aclgraph:
+        from .. import _stax_npu
+
+        if _stax_npu._should_use_native_aclgraph_fastpath(
+            graph_module,
+            example_inputs,
+            cudagraphs_requested=True,
+            max_autotune=bool(settings.max_autotune),
+            dynamic=dynamic,
+            strict_native=bool(settings.pass_through_build_failures),
+        ):
+            use_stax = False
+    if use_stax:
         compiled, used_stax = _lower_with_stax(
             graph_module, example_inputs, settings, dynamic=dynamic
         )
