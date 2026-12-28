@@ -132,13 +132,15 @@ std::tuple<Tensor, Tensor> rms_norm_impl(const Tensor& input, const std::vector<
     const Tensor xf = flatten_trailing(x, count);
     const int64_t width = xf.sizes()[static_cast<size_t>(xf.dim() - 1)];
 
-    Tensor gamma = ones_on(width, dtype, index);
+    Tensor gamma;
     if (weight.has_value() && weight->defined()) {
         const Tensor& w = *weight;
-        TP_CHECK(w.dtype() == dtype, "rms_norm: weight dtype must match the input");
         TP_CHECK(w.numel() == width, "rms_norm: weight size must match the normalized width");
-        gamma = w.is_contiguous() ? w : contiguous_on_device(w);
+        Tensor wc = w.dtype() == dtype ? w : cast_on_device(w, dtype);
+        gamma = wc.is_contiguous() ? wc : contiguous_on_device(wc);
         gamma = gamma.view({width});
+    } else {
+        gamma = ones_on(width, dtype, index);
     }
 
     std::vector<int64_t> rstd_shape;
@@ -166,12 +168,11 @@ std::tuple<Tensor, Tensor> rms_norm_impl(const Tensor& input, const std::vector<
 
 Tensor rms_norm_kernel(const Tensor& input, const std::vector<int64_t>& shape,
                        const std::optional<Tensor>& weight, std::optional<double> eps) {
-    bool native = native_float_on_device(input) && input.is_contiguous() &&
+    bool native = native_float_on_device(input) &&
                   input.numel() > 0 && trailing_shape_matches(input, shape) &&
                   rms_norm_api().valid();
     if (native && weight.has_value() && weight->defined()) {
-        native = native_float_on_device(*weight) && weight->dtype() == input.dtype() &&
-                 weight->is_contiguous() && weight->numel() == product(shape);
+        native = native_float_on_device(*weight) && weight->numel() == product(shape);
     }
     if (!native) {
         return cpu_fallback::Kernel<"rms_norm", sig::rms_norm>::call(input, shape, weight, eps);
@@ -183,12 +184,11 @@ std::tuple<Tensor, Tensor> fused_rms_norm_kernel(const Tensor& input,
                                                  const std::vector<int64_t>& shape,
                                                  const std::optional<Tensor>& weight,
                                                  std::optional<double> eps) {
-    bool native = native_float_on_device(input) && input.is_contiguous() &&
+    bool native = native_float_on_device(input) &&
                   input.numel() > 0 && trailing_shape_matches(input, shape) &&
                   rms_norm_api().valid();
     if (native && weight.has_value() && weight->defined()) {
-        native = native_float_on_device(*weight) && weight->dtype() == input.dtype() &&
-                 weight->is_contiguous() && weight->numel() == product(shape);
+        native = native_float_on_device(*weight) && weight->numel() == product(shape);
     }
     if (!native) {
         return cpu_fallback::Kernel<"_fused_rms_norm", sig::_fused_rms_norm>::call(
@@ -202,7 +202,7 @@ std::tuple<Tensor, Tensor> fused_rms_norm_backward_kernel(
     const Tensor& rstd, const std::optional<Tensor>& weight, const std::vector<bool>& mask) {
     const bool want_x = mask.size() > 0 && mask[0];
     const bool want_w = mask.size() > 1 && mask[1];
-    const bool native = native_float_on_device(input) && input.is_contiguous() &&
+    const bool native = native_float_on_device(input) &&
                         input.numel() > 0 && native_float_on_device(grad_out) &&
                         grad_out.dtype() == input.dtype() && native_float_on_device(rstd) &&
                         trailing_shape_matches(input, shape) &&
@@ -221,16 +221,18 @@ std::tuple<Tensor, Tensor> fused_rms_norm_backward_kernel(
     const Tensor dy = grad_out.is_contiguous() ? grad_out : contiguous_on_device(grad_out);
     const Tensor dyf = flatten_trailing(dy, count);
 
-    Tensor gamma = ones_on(width, dtype, index);
+    Tensor gamma;
     std::vector<int64_t> normalized;
     normalized.reserve(static_cast<size_t>(count));
     for (int64_t i = 0; i < count; ++i)
         normalized.push_back(input.sizes()[static_cast<size_t>(input.dim() - count + i)]);
     if (weight.has_value() && weight->defined()) {
         const Tensor& w = *weight;
-        TP_CHECK(w.dtype() == dtype, "rms_norm: weight dtype must match the input");
-        gamma = w.is_contiguous() ? w : contiguous_on_device(w);
+        Tensor wc = w.dtype() == dtype ? w : cast_on_device(w, dtype);
+        gamma = wc.is_contiguous() ? wc : contiguous_on_device(wc);
         gamma = gamma.view({width});
+    } else {
+        gamma = ones_on(width, dtype, index);
     }
 
     std::vector<int64_t> rstd_flat_shape = xf.sizes().vec();
@@ -314,7 +316,7 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_kernel(const Tensor& input,
                                                     const std::vector<int64_t>& normalized_shape,
                                                     const std::optional<Tensor>& weight,
                                                     const std::optional<Tensor>& bias, double eps) {
-    bool native = native_float_on_device(input) && input.is_contiguous() &&
+    bool native = native_float_on_device(input) &&
                   input.numel() > 0 && trailing_shape_matches(input, normalized_shape) &&
                   layer_norm_api().valid();
     if (native && weight.has_value() && weight->defined()) {
@@ -336,7 +338,7 @@ Tensor layer_norm_plain_kernel(const Tensor& input,
                                const std::vector<int64_t>& normalized_shape,
                                const std::optional<Tensor>& weight,
                                const std::optional<Tensor>& bias, double eps) {
-    bool native = native_float_on_device(input) && input.is_contiguous() &&
+    bool native = native_float_on_device(input) &&
                   input.numel() > 0 && trailing_shape_matches(input, normalized_shape) &&
                   layer_norm_api().valid();
     if (native && weight.has_value() && weight->defined()) {
@@ -359,7 +361,7 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_kernel(
     const bool want_x = mask.size() > 0 && mask[0];
     const bool want_w = mask.size() > 1 && mask[1];
     const bool want_b = mask.size() > 2 && mask[2];
-    const bool native = native_float_on_device(input) && input.is_contiguous() &&
+    const bool native = native_float_on_device(input) &&
                         input.numel() > 0 && native_float_on_device(grad_out) &&
                         grad_out.dtype() == input.dtype() && native_float_on_device(mean) &&
                         native_float_on_device(rstd) &&

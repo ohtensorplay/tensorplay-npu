@@ -54,9 +54,28 @@ const OpApi& addmm_api() {
     return api;
 }
 
-// The cube keeps the operand dtype: no substitution by a narrower
-// compute type.
-constexpr int8_t kKeepDtype = 0;
+// Cube compute math mode for matmul ops:
+//   0 = KEEP_DTYPE (strict FP32 accumulation & cube precision)
+//   1 = ALLOW_FP32_DOWN_PRECISION
+//   2 = USE_FP16
+//   3 = USE_HF32 (Huawei Float32, TF32-equivalent on Ascend Cube)
+// Configurable via TP_NPU_CUBE_MATH_TYPE=<0|1|2|3> or TP_NPU_ALLOW_HF32=1.
+int8_t matmul_cube_math_type(DType dtype) {
+    if (dtype != DType::Float32) return 0;
+    static const int8_t fp32_mode = []() -> int8_t {
+        if (const char* explicit_mode = std::getenv("TP_NPU_CUBE_MATH_TYPE")) {
+            if (*explicit_mode != '\0') {
+                const int val = std::atoi(explicit_mode);
+                if (val >= 0 && val <= 4) return static_cast<int8_t>(val);
+            }
+        }
+        if (const char* hf32 = std::getenv("TP_NPU_ALLOW_HF32")) {
+            if (hf32[0] == '1' || hf32[0] == 't' || hf32[0] == 'T') return 3;
+        }
+        return 0;
+    }();
+    return fp32_mode;
+}
 
 // One product of dense operands into a fresh result of ``shape``.
 Tensor product(const OpApi& api, const Tensor& a, const Tensor& b,
@@ -68,7 +87,7 @@ Tensor product(const OpApi& api, const Tensor& a, const Tensor& b,
     const AclTensorRef xr = args.tensor(a);
     const AclTensorRef yr = args.tensor(b);
     const AclTensorRef outr = args.tensor(out);
-    api.run(index, xr, yr, outr, kKeepDtype);
+    api.run(index, xr, yr, outr, matmul_cube_math_type(a.dtype()));
     return out;
 }
 
@@ -135,7 +154,7 @@ Tensor addmm_kernel(const Tensor& self, const Tensor& mat1, const Tensor& mat2,
     const AclTensorRef yr = args.tensor(mat2);
     const AclTensorRef outr = args.tensor(out);
     addmm_api().run(index, biasr, xr, yr, args.scalar(beta, self.dtype()),
-                    args.scalar(alpha, self.dtype()), outr, kKeepDtype);
+                    args.scalar(alpha, self.dtype()), outr, matmul_cube_math_type(mat1.dtype()));
     return out;
 }
 
@@ -161,7 +180,7 @@ Tensor& addmm__kernel(Tensor& self, const Tensor& mat1, const Tensor& mat2,
     const AclTensorRef xr = args.tensor(mat1);
     const AclTensorRef yr = args.tensor(mat2);
     inplace.run(index_of(self.device()), selfr, xr, yr, args.scalar(beta, self.dtype()),
-                args.scalar(alpha, self.dtype()), kKeepDtype);
+                args.scalar(alpha, self.dtype()), matmul_cube_math_type(mat1.dtype()));
     return self;
 }
 
@@ -182,9 +201,8 @@ Tensor matmul_kernel(const Tensor& self, const Tensor& other) {
     return product(matmul_api(), self, other, *shape);
 }
 
-// [.., K] @ [N, K]^T -> [.., N]: the leading dimensions flatten into the
-// rows of one product, so a single operator call covers every input rank.
-// The bias, when present, is the addend of the same call.
+// [.., K] @ [N, K]^T -> [.., N]: fast path avoids reshape/view overhead for 2D
+// inputs and dispatches directly to aclnnAddmm / aclnnMm.
 Tensor linear_kernel(const Tensor& input, const Tensor& weight,
                      const std::optional<Tensor>& bias) {
     const bool has_bias = bias.has_value() && bias->defined();
@@ -200,13 +218,56 @@ Tensor linear_kernel(const Tensor& input, const Tensor& weight,
     const int64_t out_features = weight.sizes()[0];
     TP_CHECK(input.sizes()[input.dim() - 1] == in_features, "linear: input has ",
              input.sizes()[input.dim() - 1], " features, weight expects ", in_features);
-    const Tensor flat = input.reshape({input.numel() / in_features, in_features});
     const Tensor wt = weight.t();
+    if (input.dim() == 2) {
+        return has_bias ? addmm_kernel(*bias, input, wt, Scalar(1), Scalar(1))
+                        : mm_kernel(input, wt);
+    }
+    const Tensor flat = input.reshape({input.numel() / in_features, in_features});
     Tensor out = has_bias ? addmm_kernel(*bias, flat, wt, Scalar(1), Scalar(1))
                           : mm_kernel(flat, wt);
     std::vector<int64_t> shape(input.sizes().begin(), input.sizes().end());
     shape[static_cast<size_t>(shape.size() - 1)] = out_features;
     return out.view(shape);
+}
+
+// Direct NPU linear_backward: avoids composite dispatch overhead and executes
+// grad_input, grad_weight, and grad_bias natively on the device.
+std::tuple<Tensor, Tensor, Tensor> linear_backward_kernel(
+    const Tensor& self, const Tensor& grad_output, const Tensor& weight,
+    const std::vector<bool>& output_mask) {
+    const bool want_input = output_mask.size() > 0 && output_mask[0];
+    const bool want_weight = output_mask.size() > 1 && output_mask[1];
+    const bool want_bias = output_mask.size() > 2 && output_mask[2];
+    const bool native = self.device().is_privateuse1() && grad_output.device().is_privateuse1() &&
+                        weight.device().is_privateuse1() && is_native_float(self.dtype()) &&
+                        self.dtype() == grad_output.dtype() && self.dtype() == weight.dtype() &&
+                        self.dim() >= 1 && weight.dim() == 2 &&
+                        !has_negative_stride(self) && !has_negative_stride(grad_output) &&
+                        !has_negative_stride(weight) && self.numel() > 0 &&
+                        grad_output.numel() > 0 && mm_api().valid();
+    if (!native) {
+        return cpu_fallback::Kernel<"linear_backward", sig::linear_backward>::call(
+            self, grad_output, weight, output_mask);
+    }
+    const int64_t in_features = weight.size(1);
+    const int64_t out_features = weight.size(0);
+    const bool is_2d = self.dim() == 2 && grad_output.dim() == 2;
+    const Tensor grad_2d = is_2d ? grad_output
+                                 : grad_output.reshape({grad_output.numel() / out_features, out_features});
+    Tensor grad_input, grad_weight, grad_bias;
+    if (want_input) {
+        Tensor dx = mm_kernel(grad_2d, weight);
+        grad_input = is_2d ? dx : dx.view(self.sizes().vec());
+    }
+    if (want_weight) {
+        const Tensor x_2d = is_2d ? self : self.reshape({self.numel() / in_features, in_features});
+        grad_weight = mm_kernel(grad_2d.t(), x_2d);
+    }
+    if (want_bias) {
+        grad_bias = grad_2d.sum({0}, /*keepdim=*/false);
+    }
+    return std::make_tuple(std::move(grad_input), std::move(grad_weight), std::move(grad_bias));
 }
 
 // -- matrix-vector products -------------------------------------------------
@@ -239,7 +300,7 @@ Tensor mv_kernel(const Tensor& self, const Tensor& vec) {
     const AclTensorRef xr = args.tensor(self);
     const AclTensorRef vr = args.tensor(vec);
     const AclTensorRef outr = args.tensor(out);
-    mv_api().run(index, xr, vr, outr, kKeepDtype);
+    mv_api().run(index, xr, vr, outr, matmul_cube_math_type(self.dtype()));
     return out;
 }
 
@@ -268,7 +329,7 @@ Tensor addmv_kernel(const Tensor& self, const Tensor& mat, const Tensor& vec,
     const AclTensorRef outr = args.tensor(out);
     // The operator names the product coefficient first.
     addmv_api().run(index, selfr, matr, vecr, args.scalar(alpha, mat.dtype()),
-                    args.scalar(beta, mat.dtype()), outr, kKeepDtype);
+                    args.scalar(beta, mat.dtype()), outr, matmul_cube_math_type(mat.dtype()));
     return out;
 }
 
@@ -283,7 +344,7 @@ Tensor& addmv__kernel(Tensor& self, const Tensor& mat, const Tensor& vec, const 
     const AclTensorRef matr = args.tensor(mat);
     const AclTensorRef vecr = args.tensor(vec);
     addmv_api().run(index, selfr, matr, vecr, args.scalar(alpha, mat.dtype()),
-                    args.scalar(beta, mat.dtype()), selfr, kKeepDtype);
+                    args.scalar(beta, mat.dtype()), selfr, matmul_cube_math_type(mat.dtype()));
     return self;
 }
 
@@ -325,7 +386,7 @@ std::optional<Tensor> baddbmm_folded(const Tensor& self, const Tensor& batch1,
     const AclTensorRef b2r = args.tensor(batch2.reshape({batch, inner, cols}));
     const AclTensorRef outr = args.tensor(out);
     baddbmm_api().run(index, selfr, b1r, b2r, args.scalar(beta, batch1.dtype()),
-                      args.scalar(alpha, batch1.dtype()), outr, kKeepDtype);
+                      args.scalar(alpha, batch1.dtype()), outr, matmul_cube_math_type(batch1.dtype()));
     return out.reshape(self.sizes().vec());
 }
 
@@ -350,7 +411,7 @@ Tensor baddbmm_kernel(const Tensor& self, const Tensor& batch1, const Tensor& ba
     const AclTensorRef b2r = args.tensor(batch2);
     const AclTensorRef outr = args.tensor(out);
     baddbmm_api().run(index, selfr, b1r, b2r, args.scalar(beta, batch1.dtype()),
-                      args.scalar(alpha, batch1.dtype()), outr, kKeepDtype);
+                      args.scalar(alpha, batch1.dtype()), outr, matmul_cube_math_type(batch1.dtype()));
     return out;
 }
 
@@ -376,7 +437,7 @@ Tensor& baddbmm__kernel(Tensor& self, const Tensor& batch1, const Tensor& batch2
     const AclTensorRef b1r = args.tensor(batch1);
     const AclTensorRef b2r = args.tensor(batch2);
     baddbmm_api().run(index, selfr, b1r, b2r, args.scalar(beta, batch1.dtype()),
-                      args.scalar(alpha, batch1.dtype()), selfr, kKeepDtype);
+                      args.scalar(alpha, batch1.dtype()), selfr, matmul_cube_math_type(batch1.dtype()));
     return self;
 }
 
@@ -1578,34 +1639,43 @@ Tensor compute_linear_combination_kernel(const Tensor& input, const Tensor& coef
 
 namespace ops = tensorplay::tpx::ops;
 
-const OpApi& grouped_matmul_api() {
+const OpApi& grouped_matmul_v5_api() {
     static const OpApi api("aclnnGroupedMatmulV5");
     return api;
 }
 
+const OpApi& grouped_matmul_v4_api() {
+    static const OpApi api("aclnnGroupedMatmulV4");
+    return api;
+}
+
 // One matrix of M rows on the left, a group of weight matrices on the right,
-// and the cumulative row starts of each group.  The launch reads every
-// optional list as empty and writes the single output.
+// and the cumulative row ends of each group.  Uses CANN 9.2 aclnnGroupedMatmulV5
+// (with automatic fallback to aclnnGroupedMatmulV4).
 Tensor grouped_mm_kernel(const Tensor& self, const Tensor& mat2, const Tensor& offs) {
     auto host = [&] {
         return cpu_fallback::Kernel<"grouped_mm", sig::grouped_mm>::call(self, mat2, offs);
     };
+    const bool has_v5 = grouped_matmul_v5_api().valid();
+    const bool has_v4 = grouped_matmul_v4_api().valid();
     if (!self.device().is_privateuse1() || !mat2.device().is_privateuse1() ||
         !offs.device().is_privateuse1() || !is_native_float(self.dtype()) ||
         mat2.dtype() != self.dtype() || self.dim() != 2 || mat2.dim() != 3 ||
         offs.dim() != 1 || self.size(1) != mat2.size(1) || offs.size(0) != mat2.size(0) ||
         (offs.dtype() != DType::Int32 && offs.dtype() != DType::Int64) ||
         self.size(0) == 0 || has_negative_stride(self) || has_negative_stride(mat2) ||
-        has_negative_stride(offs) || !grouped_matmul_api().valid()) {
+        has_negative_stride(offs) || (!has_v5 && !has_v4)) {
         return host();
     }
     const int index = index_of(self.device());
     const int64_t M = self.size(0);
     const int64_t N = mat2.size(2);
     Tensor out = empty_on({M, N}, self.dtype(), index);
-    Tensor group_list = cast_on_device(offs, DType::Int64);
-    const std::vector<Tensor> xs = {self.contiguous()};
-    const std::vector<Tensor> weights = {mat2.contiguous()};
+    Tensor group_list = offs.dtype() == DType::Int64
+                            ? (offs.is_contiguous() ? offs : contiguous_on_device(offs))
+                            : cast_on_device(offs, DType::Int64);
+    const std::vector<Tensor> xs = {self.is_contiguous() ? self : contiguous_on_device(self)};
+    const std::vector<Tensor> weights = {mat2.is_contiguous() ? mat2 : contiguous_on_device(mat2)};
     const std::vector<Tensor> none;
     const std::vector<Tensor> results = {out};
     AclArgs args;
@@ -1621,15 +1691,22 @@ Tensor grouped_mm_kernel(const Tensor& self, const Tensor& mat2, const Tensor& o
     const AclTensorListRef air = args.tensor_list(none);
     const AclTensorListRef aqsr = args.tensor_list(none);
     const AclTensorListRef aqor = args.tensor_list(none);
-    const AclIntArrayRef tuning = args.ints({});
     const AclTensorListRef resr = args.tensor_list(results);
     const AclTensorListRef actr = args.tensor_list(none);
     const AclTensorListRef dqr = args.tensor_list(none);
-    // Split along the row axis, cumulative group list, no activation.
-    grouped_matmul_api().run(index, xr, wr, br, scr, ofr, asr, aor, ptr, glr, air, aqsr, aqor,
-                             static_cast<int64_t>(3), static_cast<int64_t>(0),
-                             static_cast<int64_t>(0), static_cast<int64_t>(0), tuning, resr,
-                             actr, dqr);
+    // Split along the M (row) axis (splitItem=3, groupType=0), cumulative group list (0), no act (0).
+    if (has_v5) {
+        const AclIntArrayRef tuning = args.ints({});
+        grouped_matmul_v5_api().run(index, xr, wr, br, scr, ofr, asr, aor, ptr, glr, air, aqsr,
+                                    aqor, static_cast<int64_t>(3), static_cast<int64_t>(0),
+                                    static_cast<int64_t>(0), static_cast<int64_t>(0), tuning, resr,
+                                    actr, dqr);
+    } else {
+        grouped_matmul_v4_api().run(index, xr, wr, br, scr, ofr, asr, aor, ptr, glr, air, aqsr,
+                                    aqor, static_cast<int64_t>(3), static_cast<int64_t>(0),
+                                    static_cast<int64_t>(0), static_cast<int64_t>(0), resr, actr,
+                                    dqr);
+    }
     return out;
 }
 
@@ -1817,6 +1894,7 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("linalg_tensorsolve", static_cast<sig::linalg_tensorsolve*>(&linalg_tensorsolve_kernel));
     m.impl("linalg_polar", static_cast<sig::linalg_polar*>(&linalg_polar_kernel));
     m.impl("linear", static_cast<sig::linear*>(&linear_kernel));
+    m.impl("linear_backward", static_cast<sig::linear_backward*>(&linear_backward_kernel));
     m.impl("dot", static_cast<sig::dot*>(&dot_kernel));
     m.impl("vdot", static_cast<sig::vdot*>(&vdot_kernel));
     m.impl("inverse", static_cast<sig::inverse*>(&inverse_kernel));

@@ -1,13 +1,13 @@
-// Fused elementwise + normalization operators through the Ascend operator
-// library: add_relu, add_rms_norm, add_layer_norm.  These combine a binary
-// op with a normalization or activation in a single kernel, saving a
-// device round-trip on the inference hot path.  Attention joins them as a
-// composition of ordinary operators rather than a fused kernel: the products,
-// the mask and the row-wise softmax are already on the device, and writing
-// them out keeps the arithmetic in one readable place.
+// Fused Transformer and LLM operators through the CANN 9.2 Ascend operator
+// library: add_relu, add_rms_norm, add_layer_norm, FlashAttention forward
+// (aclnnFlashAttentionScore + aclnnFusedInferAttentionScoreV5 +
+// aclnnPromptFlashAttentionV3), and SwiGLU forward/backward (aclnnSwiGlu /
+// aclnnSwiGluGrad).
 
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -24,6 +24,36 @@
 
 namespace tensorplay {
 namespace npu {
+
+// Shared FlashAttention helpers consumed by AttentionKernels.cpp for
+// single-kernel aclnnFlashAttentionScoreGrad backward.
+struct FlashForwardResult {
+    Tensor out;
+    Tensor softmax_max;
+    Tensor softmax_sum;
+};
+
+struct FlashSavedEntry {
+    const void* q_impl = nullptr;
+    const void* k_impl = nullptr;
+    const void* v_impl = nullptr;
+    const void* q_ptr = nullptr;
+    const void* k_ptr = nullptr;
+    const void* v_ptr = nullptr;
+    uint32_t q_ver = 0;
+    uint32_t k_ver = 0;
+    uint32_t v_ver = 0;
+    bool is_causal = false;
+    bool has_mask = false;
+    const void* mask_ptr = nullptr;
+    double scale = 0.0;
+    int64_t sparse_mode = 0;
+    int64_t next_tokens = 2147483647;
+    bool bsnd_layout = false;
+    Tensor out;
+    Tensor softmax_max;
+    Tensor softmax_sum;
+};
 
 namespace {
 
@@ -67,33 +97,81 @@ const OpApi& add_rms_norm_api() {
     return api;
 }
 
-Tensor add_rms_norm_kernel(const Tensor& self, const Tensor& other, const Tensor& gamma,
-                           double epsilon) {
-    if (!self.device().is_privateuse1() || !other.device().is_privateuse1() ||
-        !gamma.device().is_privateuse1() || !is_native_float(self.dtype()) ||
-        self.dtype() != other.dtype() || self.dtype() != gamma.dtype() ||
-        self.dim() > kMaxAclDims || has_negative_stride(self) ||
-        has_negative_stride(other) || has_negative_stride(gamma) ||
-        !add_rms_norm_api().valid()) {
-        return cpu_fallback::Kernel<"add_relu", sig::add_relu>::call(self, other);
+bool trailing_dims_match(const std::vector<int64_t>& shape, const Tensor& param) {
+    if (param.dim() <= 0 || static_cast<size_t>(param.dim()) > shape.size()) return false;
+    const size_t offset = shape.size() - static_cast<size_t>(param.dim());
+    for (int64_t i = 0; i < param.dim(); ++i) {
+        if (shape[offset + static_cast<size_t>(i)] != param.sizes()[static_cast<size_t>(i)]) {
+            return false;
+        }
     }
-    const DType dtype = self.dtype();
+    return true;
+}
+
+std::vector<int64_t> norm_stats_shape(const std::vector<int64_t>& shape, int64_t param_ndim) {
+    std::vector<int64_t> stats = shape;
+    const size_t offset = shape.size() - static_cast<size_t>(param_ndim);
+    for (size_t i = offset; i < shape.size(); ++i) stats[i] = 1;
+    return stats;
+}
+
+} // namespace
+
+// Native fused Add + RMSNorm: returns (y, rstd, x_out) where x_out = self + other
+// and y = rms_norm(x_out, gamma, epsilon).  Falls back to device composition
+// (never add_relu!) when aclnnAddRmsNorm preconditions are not met.
+std::tuple<Tensor, Tensor, Tensor> add_rms_norm_npu(const Tensor& self, const Tensor& other,
+                                                    const Tensor& gamma, double epsilon) {
     const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
-    if (shape.empty() || shape.size() > kMaxAclDims) {
-        return cpu_fallback::Kernel<"add_relu", sig::add_relu>::call(self, other);
+    const bool native = self.device().is_privateuse1() && other.device().is_privateuse1() &&
+                        gamma.device().is_privateuse1() && is_native_float(self.dtype()) &&
+                        self.dtype() == other.dtype() && self.dtype() == gamma.dtype() &&
+                        !shape.empty() && shape.size() <= static_cast<size_t>(kMaxAclDims) &&
+                        trailing_dims_match(shape, gamma) &&
+                        !has_negative_stride(self) && !has_negative_stride(other) &&
+                        !has_negative_stride(gamma) && add_rms_norm_api().valid();
+    if (!native) {
+        Tensor x_sum = self.add(other);
+        const std::vector<int64_t> norm_shape = gamma.sizes().vec();
+        Tensor y = Tensor::rms_norm(x_sum, norm_shape, gamma, epsilon);
+        const std::vector<int64_t> rstd_shape =
+            !shape.empty() && trailing_dims_match(shape, gamma)
+                ? norm_stats_shape(shape, gamma.dim())
+                : std::vector<int64_t>{1};
+        Tensor rstd = empty_on(rstd_shape, DType::Float32, index_of(x_sum.device()));
+        return {y, rstd, x_sum};
     }
+
+    const DType dtype = self.dtype();
     const int index = index_of(self.device());
+    const Tensor x1 = self.sizes().vec() == shape ? self : self.expand(shape).contiguous();
+    const Tensor x2 = other.sizes().vec() == shape ? other : other.expand(shape).contiguous();
+    const Tensor g = gamma.is_contiguous() ? gamma : contiguous_on_device(gamma);
+
+    const std::vector<int64_t> rstd_shape = norm_stats_shape(shape, g.dim());
     Tensor y = empty_on(shape, dtype, index);
-    Tensor rstd = empty_on(shape, dtype, index);
-    if (y.numel() == 0) return y;
+    // aclnnAddRmsNorm requires Float32 rstd with trailing normalized dims = 1,
+    // and a non-null xOut tensor of the same shape and dtype as x1.
+    Tensor rstd = empty_on(rstd_shape, DType::Float32, index);
+    Tensor x_out = empty_on(shape, dtype, index);
+    if (y.numel() == 0) return {y, rstd, x_out};
+
     AclArgs args;
-    const AclTensorRef sr = args.tensor(self);
-    const AclTensorRef or_ = args.tensor(other);
-    const AclTensorRef gr = args.tensor(gamma);
+    const AclTensorRef sr = args.tensor(x1);
+    const AclTensorRef or_ = args.tensor(x2);
+    const AclTensorRef gr = args.tensor(g);
     const AclTensorRef yr = args.tensor(y);
     const AclTensorRef rr = args.tensor(rstd);
-    add_rms_norm_api().run(index, sr, or_, gr, epsilon, yr, rr, AclTensorRef());
-    return y;
+    const AclTensorRef xr = args.tensor(x_out);
+    add_rms_norm_api().run(index, sr, or_, gr, epsilon, yr, rr, xr);
+    return {y, rstd, x_out};
+}
+
+namespace {
+
+Tensor add_rms_norm_kernel(const Tensor& self, const Tensor& other, const Tensor& gamma,
+                           double epsilon) {
+    return std::get<0>(add_rms_norm_npu(self, other, gamma, epsilon));
 }
 
 // -- add_layer_norm ----------------------------------------------------------
@@ -103,48 +181,73 @@ const OpApi& add_layer_norm_api() {
     return api;
 }
 
-Tensor add_layer_norm_kernel(const Tensor& self, const Tensor& other, const Tensor& gamma,
-                             const Tensor& beta, double epsilon) {
-    if (!self.device().is_privateuse1() || !other.device().is_privateuse1() ||
-        !gamma.device().is_privateuse1() || !beta.device().is_privateuse1() ||
-        !is_native_float(self.dtype()) || self.dtype() != other.dtype() ||
-        self.dtype() != gamma.dtype() || self.dtype() != beta.dtype() ||
-        self.dim() > kMaxAclDims || has_negative_stride(self) ||
-        has_negative_stride(other) || has_negative_stride(gamma) ||
-        has_negative_stride(beta) || !add_layer_norm_api().valid()) {
-        return cpu_fallback::Kernel<"add_relu", sig::add_relu>::call(self, other);
-    }
-    const DType dtype = self.dtype();
+} // namespace
+
+// Native fused Add + LayerNorm: returns (y, mean, rstd, x_out).
+std::tuple<Tensor, Tensor, Tensor, Tensor> add_layer_norm_npu(
+    const Tensor& self, const Tensor& other, const Tensor& gamma, const Tensor& beta,
+    double epsilon, bool additional_output) {
     const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
-    if (shape.empty() || shape.size() > kMaxAclDims) {
-        return cpu_fallback::Kernel<"add_relu", sig::add_relu>::call(self, other);
+    const bool native = self.device().is_privateuse1() && other.device().is_privateuse1() &&
+                        gamma.device().is_privateuse1() && beta.device().is_privateuse1() &&
+                        is_native_float(self.dtype()) && self.dtype() == other.dtype() &&
+                        self.dtype() == gamma.dtype() && self.dtype() == beta.dtype() &&
+                        gamma.sizes().vec() == beta.sizes().vec() &&
+                        !shape.empty() && shape.size() <= static_cast<size_t>(kMaxAclDims) &&
+                        trailing_dims_match(shape, gamma) &&
+                        !has_negative_stride(self) && !has_negative_stride(other) &&
+                        !has_negative_stride(gamma) && !has_negative_stride(beta) &&
+                        add_layer_norm_api().valid();
+    if (!native) {
+        Tensor x_sum = self.add(other);
+        const std::vector<int64_t> norm_shape = gamma.sizes().vec();
+        auto res = Tensor::native_layer_norm(x_sum, norm_shape, gamma, beta, epsilon);
+        return {std::get<0>(res), std::get<1>(res), std::get<2>(res), x_sum};
     }
+
+    const DType dtype = self.dtype();
     const int index = index_of(self.device());
+    const Tensor x1 = self.sizes().vec() == shape ? self : self.expand(shape).contiguous();
+    const Tensor x2 = other.sizes().vec() == shape ? other : other.expand(shape).contiguous();
+    const Tensor g = gamma.is_contiguous() ? gamma : contiguous_on_device(gamma);
+    const Tensor b = beta.is_contiguous() ? beta : contiguous_on_device(beta);
+
+    std::vector<int64_t> stats_shape;
+    stats_shape.reserve(shape.size() - static_cast<size_t>(g.dim()) + 1);
+    for (size_t i = 0; i < shape.size() - static_cast<size_t>(g.dim()); ++i) {
+        stats_shape.push_back(shape[i]);
+    }
+    stats_shape.push_back(1);
+
     Tensor y = empty_on(shape, dtype, index);
-    Tensor mean = empty_on(shape, dtype, index);
-    Tensor rstd = empty_on(shape, dtype, index);
-    if (y.numel() == 0) return y;
+    Tensor mean = empty_on(stats_shape, DType::Float32, index);
+    Tensor rstd = empty_on(stats_shape, DType::Float32, index);
+    Tensor x_out = empty_on(shape, dtype, index);
+    if (y.numel() == 0) return {y, mean, rstd, x_out};
+
     AclArgs args;
-    const AclTensorRef sr = args.tensor(self);
-    const AclTensorRef or_ = args.tensor(other);
-    const AclTensorRef gr = args.tensor(gamma);
-    const AclTensorRef br = args.tensor(beta);
+    const AclTensorRef sr = args.tensor(x1);
+    const AclTensorRef or_ = args.tensor(x2);
+    const AclTensorRef gr = args.tensor(g);
+    const AclTensorRef br = args.tensor(b);
     const AclTensorRef yr = args.tensor(y);
     const AclTensorRef mr = args.tensor(mean);
     const AclTensorRef rr = args.tensor(rstd);
-    add_layer_norm_api().run(index, sr, or_, gr, br, static_cast<aclTensor*>(nullptr),
-                             epsilon, false, yr, mr, rr, AclTensorRef());
-    return y;
+    const AclTensorRef xr = args.tensor(x_out);
+    add_layer_norm_api().run(index, sr, or_, gr, br, AclTensorRef(), epsilon, additional_output,
+                             yr, mr, rr, xr);
+    return {y, mean, rstd, x_out};
+}
+
+namespace {
+
+Tensor add_layer_norm_kernel(const Tensor& self, const Tensor& other, const Tensor& gamma,
+                             const Tensor& beta, double epsilon) {
+    return std::get<0>(add_layer_norm_npu(self, other, gamma, beta, epsilon, false));
 }
 
 // -- scaled dot product attention --------------------------------------------
 
-// The attention itself is a handful of ordinary device operators: the two
-// products bracket a row-wise softmax, and the two scale factors multiply the
-// query and the key so their product carries the requested scale.  A causal
-// order or a boolean mask turns into the additive form the softmax reads: a
-// lower triangle of ones taken to the logarithm is zero on the kept side and
-// negative infinity on the masked side.
 bool sdpa_native(const Tensor& query, const Tensor& key, const Tensor& value,
                  const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
                  bool enable_gqa) {
@@ -154,20 +257,13 @@ bool sdpa_native(const Tensor& query, const Tensor& key, const Tensor& value,
     };
     if (!on(query) || !on(key) || !on(value)) return false;
     if (query.dtype() != key.dtype() || query.dtype() != value.dtype()) return false;
-    // A dropout draws from a generator whose state advances with every call;
-    // repeating one mask would make every step drop the same entries, so those
-    // cases keep the host implementation.
     if (dropout_p != 0.0) return false;
     const std::vector<int64_t> q = query.sizes().vec();
     const std::vector<int64_t> k = key.sizes().vec();
     const std::vector<int64_t> v = value.sizes().vec();
-    // Shapes the host rejects are left to it, so that the two agree on what is
-    // an error rather than on the wording of the check.
     if (k != v || q[0] != k[0] || q[3] != k[3] || q[3] == 0) return false;
     if (enable_gqa ? (k[1] <= 0 || q[1] % k[1] != 0) : (q[1] != k[1])) return false;
     if (attn_mask.has_value() && !attn_mask->defined()) return false;
-    // A causal order together with an explicit mask is refused; the host path
-    // raises that refusal, so the pair stays with it.
     if (is_causal && attn_mask.has_value()) return false;
     if (attn_mask.has_value()) {
         const Tensor& mask = *attn_mask;
@@ -183,9 +279,6 @@ bool sdpa_native(const Tensor& query, const Tensor& key, const Tensor& value,
     return true;
 }
 
-// A row whose entries are all masked out has no softmax: it is reported as
-// zeros instead of a not-a-number, and the row maximum is replaced by a finite
-// pivot so the exponentiation stays defined.
 Tensor sdpa_safe_softmax(const Tensor& scores) {
     const double neg_inf = -std::numeric_limits<double>::infinity();
     const Tensor row_max = Tensor::amax(scores, {-1}, true);
@@ -195,26 +288,57 @@ Tensor sdpa_safe_softmax(const Tensor& scores) {
     return Tensor::where(total.eq(Scalar(0.0)), Scalar(0.0), shifted.div(total));
 }
 
-// The fused forward computes the two products, the mask and the row-wise
-// softmax in one kernel.  Its mask is a flag that marks the excluded
-// positions, so a causal order is described by one shared compressed pattern
-// and an explicit flag travels complemented (the operator's reading is the
-// opposite of the reference one, where a set flag keeps the position).
 const OpApi& flash_attention_api() {
     static const OpApi api("aclnnPromptFlashAttentionV3");
     return api;
 }
 
-// The training-domain spelling of the same forward; it carries the row-wise
-// softmax statistics as companions rather than keeping them inside.
+const OpApi& flash_infer_v5_api() {
+    static const OpApi api("aclnnFusedInferAttentionScoreV5");
+    return api;
+}
+
 const OpApi& flash_score_api() {
     static const OpApi api("aclnnFlashAttentionScore");
     return api;
 }
 
-// The compressed description of the causal order: the flag of the upper
-// triangle, which is where a set flag excludes the position.  It is the same
-// for every call, so it is built once per device for the process lifetime.
+// Detect whether a 4D [B, N, S, D] tensor is actually contiguous in BSND memory
+// order (i.e. created by view(B, S, N, D).transpose(1, 2)), so we can run
+// FlashAttention directly in BSND layout with ZERO copy!
+bool is_transposed_bsnd(const Tensor& t) {
+    if (t.dim() != 4 || t.is_contiguous()) return false;
+    const int64_t B = t.size(0);
+    const int64_t N = t.size(1);
+    const int64_t S = t.size(2);
+    const int64_t D = t.size(3);
+    const IntArrayRef st = t.stride();
+    if (st[3] != 1) return false;
+    if (N > 1 && st[1] != D) return false;
+    if (S > 1 && st[2] != N * D) return false;
+    if (B > 1 && st[0] != S * N * D) return false;
+    return true;
+}
+
+// Bounded FIFO ring cache of recent training-mode FlashAttention forward
+// outputs + softmax stats so scaled_dot_product_attention_backward executes
+// aclnnFlashAttentionScoreGrad in a SINGLE kernel without recomputing forward.
+constexpr size_t kMaxSavedFlash = 64;
+
+std::mutex& flash_cache_mutex() {
+    static std::mutex* mu = new std::mutex();
+    return *mu;
+}
+
+std::deque<FlashSavedEntry>& flash_cache_entries() {
+    static std::deque<FlashSavedEntry>* entries = new std::deque<FlashSavedEntry>();
+    return *entries;
+}
+
+} // namespace
+
+// Compressed [2048, 2048] upper-triangular Bool causal mask (True = masked)
+// required by Ascend FlashAttention sparse_mode = 2 (leftUpCausal).
 const Tensor& causal_flag_mask(int index) {
     static std::mutex lock;
     static std::vector<Tensor>* masks = new std::vector<Tensor>();
@@ -229,13 +353,15 @@ const Tensor& causal_flag_mask(int index) {
     return mask;
 }
 
-// The flag mask in one of the layouts the fused kernel reads, complemented.
-std::optional<Tensor> flash_flag_mask(const Tensor& mask, int64_t batch, int64_t rows,
-                                      int64_t cols, int index) {
-    if (mask.dtype() != DType::Bool || has_negative_stride(mask) || !mask.is_contiguous()) {
+// Complement a PyTorch/TensorPlay Bool mask (True = keep) into Ascend's
+// FlashAttention convention (True = mask out) in a 4D broadcastable shape.
+std::optional<Tensor> flash_flag_mask(const Tensor& mask, int64_t batch, int64_t heads,
+                                      int64_t rows, int64_t cols) {
+    if (mask.dtype() != DType::Bool || has_negative_stride(mask)) {
         return std::nullopt;
     }
-    const std::vector<int64_t> sizes = mask.sizes().vec();
+    const Tensor m = mask.is_contiguous() ? mask : contiguous_on_device(mask);
+    const std::vector<int64_t> sizes = m.sizes().vec();
     std::vector<int64_t> shape;
     if (sizes.size() == 2 && sizes[0] == rows && sizes[1] == cols) {
         shape = {1, 1, rows, cols};
@@ -243,43 +369,173 @@ std::optional<Tensor> flash_flag_mask(const Tensor& mask, int64_t batch, int64_t
                (sizes[0] == batch || sizes[0] == 1)) {
         shape = {sizes[0], 1, rows, cols};
     } else if (sizes.size() == 4 && sizes[2] == rows && sizes[3] == cols &&
-               sizes[1] == 1 && (sizes[0] == batch || sizes[0] == 1)) {
+               (sizes[1] == 1 || sizes[1] == heads) &&
+               (sizes[0] == batch || sizes[0] == 1)) {
         shape = sizes;
     } else {
         return std::nullopt;
     }
-    const Tensor reshaped = mask.reshape(shape);
-    return reshaped.logical_not();
+    return m.reshape(shape).logical_not();
 }
 
-// One of the two companion buffers of the fused forward, kept per shape and
-// device for the process lifetime.
-Tensor& flash_stats(int which, int64_t batch, int64_t heads, int64_t rows, int index) {
-    struct Entry {
-        int64_t batch = 0, heads = 0, rows = 0;
-        Tensor tensor;
-    };
-    static std::mutex lock;
-    static std::vector<std::array<Entry, 2>>* entries = new std::vector<std::array<Entry, 2>>();
-    std::lock_guard<std::mutex> guard(lock);
-    if (static_cast<int>(entries->size()) <= index) entries->resize(index + 1);
-    Entry& entry = (*entries)[index][which];
-    if (!entry.tensor.defined() || entry.batch != batch || entry.heads != heads ||
-        entry.rows != rows) {
-        entry.tensor = empty_on({batch, heads, rows, 8}, DType::Float32, index);
-        entry.batch = batch;
-        entry.heads = heads;
-        entry.rows = rows;
-    }
-    return entry.tensor;
+void sdpa_flash_cache_save(FlashSavedEntry entry) {
+    std::lock_guard<std::mutex> guard(flash_cache_mutex());
+    auto& q = flash_cache_entries();
+    if (q.size() >= kMaxSavedFlash) q.pop_front();
+    q.push_back(std::move(entry));
 }
+
+std::optional<FlashSavedEntry> sdpa_flash_cache_pop(
+    const Tensor& query, const Tensor& key, const Tensor& value,
+    const std::optional<Tensor>& attn_mask, bool is_causal, double scale) {
+    const void* qi = query.unsafeGetTensorImpl().get();
+    const void* ki = key.unsafeGetTensorImpl().get();
+    const void* vi = value.unsafeGetTensorImpl().get();
+    const void* qp = bytes_of(query);
+    const void* kp = bytes_of(key);
+    const void* vp = bytes_of(value);
+    const uint32_t qv = query._version();
+    const uint32_t kv = key._version();
+    const uint32_t vv = value._version();
+    const bool has_mask = attn_mask.has_value() && attn_mask->defined();
+    const void* mp = has_mask ? bytes_of(*attn_mask) : nullptr;
+
+    std::lock_guard<std::mutex> guard(flash_cache_mutex());
+    auto& q = flash_cache_entries();
+    // Search newest-first (reverse order matches backprop layer order).
+    for (auto it = q.rbegin(); it != q.rend(); ++it) {
+        if (it->q_impl == qi && it->k_impl == ki && it->v_impl == vi &&
+            it->q_ptr == qp && it->k_ptr == kp && it->v_ptr == vp &&
+            it->q_ver == qv && it->k_ver == kv && it->v_ver == vv &&
+            it->is_causal == is_causal && it->has_mask == has_mask &&
+            it->mask_ptr == mp && std::abs(it->scale - scale) <= 1e-12) {
+            FlashSavedEntry hit = std::move(*it);
+            q.erase(std::next(it).base());
+            return hit;
+        }
+    }
+    return std::nullopt;
+}
+
+// Execute aclnnFlashAttentionScore forward and return (out, softmax_max, softmax_sum).
+// Supports BNSD and zero-copy BSND, GQA (heads % kv_heads == 0), causal,
+// boolean masks, and FP16/BF16/FP32.
+std::optional<FlashForwardResult> sdpa_flash_forward(
+    const Tensor& query, const Tensor& key, const Tensor& value,
+    const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
+    std::optional<double> scale, bool enable_gqa, std::optional<double> softcap) {
+    if (!flash_score_api().valid()) return std::nullopt;
+    auto on = [](const Tensor& t) {
+        return t.device().is_privateuse1() && t.dim() == 4 &&
+               !has_negative_stride(t) && t.numel() > 0;
+    };
+    if (!on(query) || !on(key) || !on(value)) return std::nullopt;
+
+    const DType dtype = query.dtype();
+    if (dtype != DType::Float16 && dtype != DType::BFloat16 && dtype != DType::Float32) {
+        return std::nullopt;
+    }
+    if (key.dtype() != dtype || value.dtype() != dtype) return std::nullopt;
+    if (dropout_p != 0.0) return std::nullopt;
+    if (softcap.has_value() && *softcap > 0.0) return std::nullopt;
+    if (key.sizes().vec() != value.sizes().vec()) return std::nullopt;
+
+    const int64_t batch = query.sizes()[0];
+    const int64_t heads = query.sizes()[1];
+    const int64_t rows = query.sizes()[2];
+    const int64_t head_dim = query.sizes()[3];
+    const int64_t kv_heads = key.sizes()[1];
+    const int64_t cols = key.sizes()[2];
+    if (batch <= 0 || heads <= 0 || rows <= 0 || cols <= 0) return std::nullopt;
+    if (head_dim <= 0 || head_dim > 512 || (head_dim % 16) != 0) return std::nullopt;
+    if (key.sizes()[0] != batch || key.sizes()[3] != head_dim) return std::nullopt;
+    if (kv_heads <= 0 || heads % kv_heads != 0) return std::nullopt;
+    if (!enable_gqa && kv_heads != heads) return std::nullopt;
+
+    const bool has_mask = attn_mask.has_value() && attn_mask->defined();
+    if (is_causal && has_mask) return std::nullopt;
+
+    const double weight =
+        scale.has_value() ? *scale : 1.0 / std::sqrt(static_cast<double>(head_dim));
+    const int index = index_of(query.device());
+
+    int64_t sparse_mode = 0;
+    int64_t pre_tokens = 2147483647;
+    int64_t next_tokens = 2147483647;
+    Tensor flag;
+    if (is_causal) {
+        sparse_mode = 2;
+        next_tokens = 0;
+        flag = causal_flag_mask(index);
+    } else if (has_mask) {
+        auto complemented = flash_flag_mask(*attn_mask, batch, heads, rows, cols);
+        if (!complemented) return std::nullopt;
+        sparse_mode = 1;
+        flag = *complemented;
+    }
+
+    // Use zero-copy BSND layout when all three inputs are transposed-BSND views!
+    const bool use_bsnd =
+        is_transposed_bsnd(query) && is_transposed_bsnd(key) && is_transposed_bsnd(value);
+    Tensor q_in, k_in, v_in, out_buf;
+    static char layout_bnsd[] = "BNSD";
+    static char layout_bsnd[] = "BSND";
+    char* layout = use_bsnd ? layout_bsnd : layout_bnsd;
+    if (use_bsnd) {
+        q_in = query.transpose(1, 2);
+        k_in = key.transpose(1, 2);
+        v_in = value.transpose(1, 2);
+        out_buf = empty_on({batch, rows, heads, head_dim}, dtype, index);
+    } else {
+        q_in = query.is_contiguous() ? query : contiguous_on_device(query);
+        k_in = key.is_contiguous() ? key : contiguous_on_device(key);
+        v_in = value.is_contiguous() ? value : contiguous_on_device(value);
+        out_buf = empty_on({batch, heads, rows, head_dim}, dtype, index);
+    }
+
+    Tensor softmax_max = empty_on({batch, heads, rows, 8}, DType::Float32, index);
+    Tensor softmax_sum = empty_on({batch, heads, rows, 8}, DType::Float32, index);
+    // inner_precise: 0 for high-perf FP16/BF16, 2 for masked multi-row exactness
+    // or FP32 precision.
+    const int64_t inner_precise =
+        (dtype == DType::Float32 || (!is_causal && rows > 1 && has_mask)) ? 2 : 0;
+
+    AclArgs args;
+    flash_score_api().run(
+        index,
+        args.tensor(q_in),
+        args.tensor(k_in),
+        args.tensor(v_in),
+        AclTensorRef(),                                      // realShiftOptional
+        AclTensorRef(),                                      // dropMaskOptional
+        AclTensorRef(),                                      // paddingMaskOptional
+        flag.defined() ? args.tensor(flag) : AclTensorRef(), // attenMaskOptional
+        AclIntArrayRef(),                                    // prefixOptional
+        weight,
+        1.0,                                                 // keepProb
+        pre_tokens,
+        next_tokens,
+        heads,                                               // headNum (Q heads)
+        layout,
+        inner_precise,
+        sparse_mode,
+        args.tensor(softmax_max),
+        args.tensor(softmax_sum),
+        AclTensorRef(),                                      // softmaxOutOut
+        args.tensor(out_buf));
+
+    Tensor out = use_bsnd ? out_buf.transpose(1, 2) : out_buf;
+    return FlashForwardResult{std::move(out), std::move(softmax_max), std::move(softmax_sum)};
+}
+
+namespace {
 
 std::optional<Tensor> sdpa_flash(const Tensor& query, const Tensor& key, const Tensor& value,
                                  const std::optional<Tensor>& attn_mask, double dropout_p,
-                                 bool is_causal, std::optional<double> scale, bool enable_gqa) {
-    const OpApi& api = flash_attention_api();
+                                 bool is_causal, std::optional<double> scale, bool enable_gqa,
+                                 std::optional<double> softcap) {
     auto on = [](const Tensor& t) {
-        return t.device().is_privateuse1() && t.dim() == 4 && t.is_contiguous() &&
+        return t.device().is_privateuse1() && t.dim() == 4 &&
                !has_negative_stride(t) && t.numel() > 0;
     };
     if (!on(query) || !on(key) || !on(value)) return std::nullopt;
@@ -289,7 +545,9 @@ std::optional<Tensor> sdpa_flash(const Tensor& query, const Tensor& key, const T
     if (!single && dtype != DType::Float16 && dtype != DType::BFloat16) return std::nullopt;
     if (key.dtype() != dtype || value.dtype() != dtype) return std::nullopt;
     if (dropout_p != 0.0) return std::nullopt;
+    if (softcap.has_value() && *softcap > 0.0) return std::nullopt;
     if (key.sizes().vec() != value.sizes().vec()) return std::nullopt;
+
     const int64_t batch = query.sizes()[0];
     const int64_t heads = query.sizes()[1];
     const int64_t rows = query.sizes()[2];
@@ -297,100 +555,196 @@ std::optional<Tensor> sdpa_flash(const Tensor& query, const Tensor& key, const T
     const int64_t kv_heads = key.sizes()[1];
     const int64_t cols = key.sizes()[2];
     if (batch <= 0 || heads <= 0 || rows <= 0 || cols <= 0) return std::nullopt;
-    if (head_dim <= 0 || head_dim > 768) return std::nullopt;
+    if (head_dim <= 0 || head_dim > 512 || (head_dim % 16) != 0) return std::nullopt;
     if (key.sizes()[0] != batch || key.sizes()[3] != head_dim) return std::nullopt;
     if (kv_heads <= 0 || heads % kv_heads != 0) return std::nullopt;
     if (!enable_gqa && kv_heads != heads) return std::nullopt;
-    // An explicit mask together with a causal order is a refusal in the
-    // reference; that pair stays with the path that raises it.
+
     const bool has_mask = attn_mask.has_value() && attn_mask->defined();
     if (is_causal && has_mask) return std::nullopt;
-    // The fused entries read head widths in whole 16-element units.  The
-    // single-precision spelling is one of them, it keeps its row statistics in
-    // single precision.
-    if (head_dim % 16 != 0) return std::nullopt;
+
     const double weight =
         scale.has_value() ? *scale : 1.0 / std::sqrt(static_cast<double>(head_dim));
     const int index = index_of(query.device());
-    int64_t sparse_mode = 0;
-    int64_t pre_tokens = 2147483647;
-    int64_t next_tokens = 2147483647;
-    Tensor flag;
-    if (is_causal) {
-        // The compressed pattern travels with the order, as the reference
-        // hands both to the same call.
-        sparse_mode = 2;
-        next_tokens = 0;
-        flag = causal_flag_mask(index);
-    } else if (has_mask) {
-        auto complemented = flash_flag_mask(*attn_mask, batch, rows, cols, index);
-        if (!complemented) return std::nullopt;
-        sparse_mode = 1;
-        flag = *complemented;
-    }
-    Tensor out = empty_on(query.sizes().vec(), dtype, index);
-    if (out.numel() == 0) return out;
-    AclArgs args;
-    static char layout[] = "BNSD";
-    if (!api.valid()) return std::nullopt;
-    // A mask on a multi-row query asks the fused entry for its exact mode.
-    const int64_t inner_precise = (!is_causal && rows > 1 && has_mask) ? 2 : 0;
-    // The training-domain spelling of the same fusion keeps the row-wise
-    // statistics as companions and takes the same pattern arguments.  Both
-    // spellings compute the same product, so the faster one is picked at run
-    // time: TP_NPU_SDPA=pfa moves to the inference entry.
-    static const bool prefer_pfa = [] {
+    const bool needs_grad =
+        query.requires_grad() || key.requires_grad() || value.requires_grad();
+
+    // Runtime selector:
+    //  - Training (needs_grad): always use aclnnFlashAttentionScore and save
+    //    (out, softmax_max, softmax_sum) for single-kernel backward!
+    //  - Inference decode (rows == 1) or TP_NPU_SDPA=fia: use CANN 9.2
+    //    aclnnFusedInferAttentionScoreV5 (supports GQA, causal, decode/prefill).
+    //  - TP_NPU_SDPA=pfa: aclnnPromptFlashAttentionV3.
+    //  - Default prefill inference: aclnnFlashAttentionScore (supports GQA,
+    //    causal, bool masks, FP16/BF16/FP32, and zero-copy BSND!).
+    static const int sdpa_mode = [] {
         const char* env = std::getenv("TP_NPU_SDPA");
-        return env != nullptr && env[0] == 'p' && env[1] == 'f';
+        if (env != nullptr) {
+            if (env[0] == 'f' && env[1] == 'i') return 1; // FIA V5
+            if (env[0] == 'p' && env[1] == 'f') return 2; // PFA V3
+        }
+        return 0; // auto
     }();
-    if (!prefer_pfa && kv_heads == heads && flash_score_api().valid()) {
-        const OpApi& score = flash_score_api();
-        // The row statistics are companions of the fused forward that nothing
-        // here reads, so one pair per shape serves every call that wants it:
-        // the launches share a stream, and a caller that did read them would
-        // still see its own call's values.
-        Tensor& softmax_max = flash_stats(0, batch, heads, rows, index);
-        Tensor& softmax_sum = flash_stats(1, batch, heads, rows, index);
-        // query, key, value, realShift, dropMask, paddingMask, attenMask,
-        // prefix, then the scale and the pattern.
-        score.run(index, args.tensor(query), args.tensor(key), args.tensor(value),
-                  AclTensorRef(), AclTensorRef(), AclTensorRef(),
-                  flag.defined() ? args.tensor(flag) : AclTensorRef(), AclTensorRef(),
-                  weight, 1.0, pre_tokens, next_tokens, heads, layout, inner_precise,
-                  sparse_mode, args.tensor(softmax_max), args.tensor(softmax_sum),
-                  AclTensorRef(), args.tensor(out));
-        return out;
+
+    // Decode inference fast path via CANN 9.2 aclnnFusedInferAttentionScoreV5.
+    if (!needs_grad && !single && flash_infer_v5_api().valid() &&
+        (sdpa_mode == 1 || (sdpa_mode == 0 && rows == 1 && !has_mask))) {
+        int64_t sparse_mode = 0;
+        int64_t pre_tokens = 2147483647;
+        int64_t next_tokens = 2147483647;
+        Tensor flag;
+        if (is_causal) {
+            // Decode with rows == 1 and causal: position 0 attends to col 0.
+            // Use sparse_mode = 2 with compressed causal mask when rows > 1;
+            // for rows == 1, leftUpCausal (j <= 0) only keeps col 0, whereas
+            // in decode S_q=1, S_kv>1, PyTorch is_causal=True keeps only col 0!
+            sparse_mode = 2;
+            next_tokens = 0;
+            flag = causal_flag_mask(index);
+        } else if (has_mask) {
+            auto complemented = flash_flag_mask(*attn_mask, batch, heads, rows, cols);
+            if (!complemented) return std::nullopt;
+            sparse_mode = 1;
+            flag = *complemented;
+        }
+        const bool use_bsnd =
+            is_transposed_bsnd(query) && is_transposed_bsnd(key) && is_transposed_bsnd(value);
+        static char layout_bnsd[] = "BNSD";
+        static char layout_bsnd[] = "BSND";
+        char* layout = use_bsnd ? layout_bsnd : layout_bnsd;
+        Tensor q_in = use_bsnd ? query.transpose(1, 2)
+                               : (query.is_contiguous() ? query : contiguous_on_device(query));
+        Tensor k_in = use_bsnd ? key.transpose(1, 2)
+                               : (key.is_contiguous() ? key : contiguous_on_device(key));
+        Tensor v_in = use_bsnd ? value.transpose(1, 2)
+                               : (value.is_contiguous() ? value : contiguous_on_device(value));
+        Tensor out_buf = use_bsnd ? empty_on({batch, rows, heads, head_dim}, dtype, index)
+                                  : empty_on({batch, heads, rows, head_dim}, dtype, index);
+        const std::vector<Tensor> k_list = {k_in};
+        const std::vector<Tensor> v_list = {v_in};
+        const int64_t inner_precise = (!is_causal && rows > 1 && has_mask) ? 2 : 0;
+        AclArgs args;
+        flash_infer_v5_api().run(
+            index,
+            args.tensor(q_in),
+            args.tensor_list(k_list),
+            args.tensor_list(v_list),
+            AclTensorRef(),                                      // pseShiftOptional
+            flag.defined() ? args.tensor(flag) : AclTensorRef(), // attenMaskOptional
+            AclIntArrayRef(),                                    // actualSeqLengthsOptional
+            AclIntArrayRef(),                                    // actualSeqLengthsKvOptional
+            AclTensorRef(), AclTensorRef(), AclTensorRef(),      // deqScale1, quantScale1, deqScale2
+            AclTensorRef(), AclTensorRef(),                      // quantScale2, quantOffset2
+            AclTensorRef(), AclTensorRef(),                      // antiquantScale, antiquantOffset
+            AclTensorRef(),                                      // blockTableOptional
+            AclTensorRef(), AclTensorRef(),                      // queryPaddingSize, kvPaddingSize
+            AclTensorRef(), AclTensorRef(),                      // keyAntiquantScale/Offset
+            AclTensorRef(), AclTensorRef(),                      // valueAntiquantScale/Offset
+            AclTensorRef(), AclTensorRef(),                      // keySharedPrefix, valueSharedPrefix
+            AclIntArrayRef(),                                    // actualSharedPrefixLenOptional
+            AclTensorRef(), AclTensorRef(), AclTensorRef(),      // queryRope, keyRope, keyRopeAntiquantScale
+            AclTensorRef(), AclTensorRef(),                      // dequantScaleQuery, learnableSink
+            AclIntArrayRef(), AclIntArrayRef(),                  // qStartIdx, kvStartIdx
+            heads,
+            weight,
+            pre_tokens,
+            next_tokens,
+            layout,
+            kv_heads,
+            sparse_mode,
+            inner_precise,
+            static_cast<int64_t>(0),                             // blockSize
+            static_cast<int64_t>(0),                             // antiquantMode
+            false,                                               // softmaxLseFlag
+            static_cast<int64_t>(0),                             // keyAntiquantMode
+            static_cast<int64_t>(0),                             // valueAntiquantMode
+            static_cast<int64_t>(0),                             // queryQuantMode
+            static_cast<int64_t>(0),                             // pseType
+            args.tensor(out_buf),
+            AclTensorRef());                                     // softmaxLse
+        return use_bsnd ? out_buf.transpose(1, 2) : out_buf;
     }
-    // The entry takes nine optional slots before the head count: the position
-    // and quantisation companions, of which the two sequence lengths are
-    // integer arrays rather than tensors.
-    if (single) return std::nullopt;
-    api.run(index, args.tensor(query), args.tensor(key), args.tensor(value),
-            AclTensorRef(),                                        // pseShift
-            flag.defined() ? args.tensor(flag) : AclTensorRef(),    // attenMask
-            AclTensorRef(),                                        // actualSeqLengths
-            AclTensorRef(),                                        // actualSeqLengthsKv
-            AclTensorRef(),                                        // deqScale1
-            AclTensorRef(),                                        // quantScale1
-            AclTensorRef(),                                        // deqScale2
-            AclTensorRef(),                                        // quantScale2
-            AclTensorRef(),                                        // quantOffset2
+
+    // Explicit PFA V3 override for inference benchmarking.
+    if (!needs_grad && !single && sdpa_mode == 2 && flash_attention_api().valid()) {
+        int64_t sparse_mode = 0;
+        int64_t pre_tokens = 2147483647;
+        int64_t next_tokens = 2147483647;
+        Tensor flag;
+        if (is_causal) {
+            sparse_mode = 2;
+            next_tokens = 0;
+            flag = causal_flag_mask(index);
+        } else if (has_mask) {
+            auto complemented = flash_flag_mask(*attn_mask, batch, heads, rows, cols);
+            if (!complemented) return std::nullopt;
+            sparse_mode = 1;
+            flag = *complemented;
+        }
+        Tensor q_in = query.is_contiguous() ? query : contiguous_on_device(query);
+        Tensor k_in = key.is_contiguous() ? key : contiguous_on_device(key);
+        Tensor v_in = value.is_contiguous() ? value : contiguous_on_device(value);
+        Tensor out = empty_on({batch, heads, rows, head_dim}, dtype, index);
+        static char layout[] = "BNSD";
+        const int64_t inner_precise = (!is_causal && rows > 1 && has_mask) ? 2 : 0;
+        AclArgs args;
+        flash_attention_api().run(
+            index, args.tensor(q_in), args.tensor(k_in), args.tensor(v_in),
+            AclTensorRef(),
+            flag.defined() ? args.tensor(flag) : AclTensorRef(),
+            AclIntArrayRef(), AclIntArrayRef(),
+            AclTensorRef(), AclTensorRef(), AclTensorRef(), AclTensorRef(), AclTensorRef(),
             heads, weight, pre_tokens, next_tokens, layout, kv_heads,
             sparse_mode, inner_precise, args.tensor(out));
-    return out;
+        return out;
+    }
+
+    // Primary path: aclnnFlashAttentionScore (supports GQA, causal, bool mask,
+    // FP16/BF16/FP32, BNSD & zero-copy BSND, and produces exact stats for
+    // single-kernel backward!).
+    auto res = sdpa_flash_forward(query, key, value, attn_mask, dropout_p, is_causal, scale,
+                                  enable_gqa, softcap);
+    if (!res) return std::nullopt;
+
+    if (needs_grad) {
+        const bool use_bsnd =
+            is_transposed_bsnd(query) && is_transposed_bsnd(key) && is_transposed_bsnd(value);
+        FlashSavedEntry entry;
+        entry.q_impl = query.unsafeGetTensorImpl().get();
+        entry.k_impl = key.unsafeGetTensorImpl().get();
+        entry.v_impl = value.unsafeGetTensorImpl().get();
+        entry.q_ptr = bytes_of(query);
+        entry.k_ptr = bytes_of(key);
+        entry.v_ptr = bytes_of(value);
+        entry.q_ver = query._version();
+        entry.k_ver = key._version();
+        entry.v_ver = value._version();
+        entry.is_causal = is_causal;
+        entry.has_mask = has_mask;
+        entry.mask_ptr = has_mask ? bytes_of(*attn_mask) : nullptr;
+        entry.scale = weight;
+        entry.sparse_mode = is_causal ? 2 : (has_mask ? 1 : 0);
+        entry.next_tokens = is_causal ? 0 : 2147483647;
+        entry.bsnd_layout = use_bsnd;
+        entry.out = res->out;
+        entry.softmax_max = res->softmax_max;
+        entry.softmax_sum = res->softmax_sum;
+        sdpa_flash_cache_save(std::move(entry));
+    }
+    return res->out;
 }
 
 Tensor sdpa_kernel(const Tensor& query, const Tensor& key, const Tensor& value,
                    const std::optional<Tensor>& attn_mask, double dropout_p, bool is_causal,
-                   std::optional<double> scale, bool enable_gqa) {
+                   std::optional<double> scale, bool enable_gqa, std::optional<double> softcap) {
     if (auto fused = sdpa_flash(query, key, value, attn_mask, dropout_p, is_causal, scale,
-                                enable_gqa)) {
+                                enable_gqa, softcap)) {
         return *fused;
     }
     if (!sdpa_native(query, key, value, attn_mask, dropout_p, is_causal, enable_gqa)) {
         return cpu_fallback::Kernel<"scaled_dot_product_attention",
                                     sig::scaled_dot_product_attention>::call(
-            query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa);
+            query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, softcap);
     }
     const DType origin = query.dtype();
     const bool reduce = origin == DType::Float16 || origin == DType::BFloat16;
@@ -413,18 +767,21 @@ Tensor sdpa_kernel(const Tensor& query, const Tensor& key, const Tensor& value,
     const Tensor k = repeat_heads(key_compute);
     const Tensor v = repeat_heads(value_compute);
     const int64_t head_dim = query.sizes()[3];
-    const double weight = scale.has_value() ? *scale : 1.0 / std::sqrt(static_cast<double>(head_dim));
+    const double weight =
+        scale.has_value() ? *scale : 1.0 / std::sqrt(static_cast<double>(head_dim));
     const double root = std::sqrt(std::abs(weight));
     Tensor attn = q.mul(Scalar(weight < 0.0 ? -root : root))
                       .matmul(k.transpose(-2, -1).mul(Scalar(root)));
+    if (softcap.has_value() && *softcap > 0.0) {
+        const double cap = *softcap;
+        attn = attn.div(Scalar(cap)).tanh().mul(Scalar(cap));
+    }
     const double neg_inf = -std::numeric_limits<double>::infinity();
     if (is_causal) {
         const int64_t rows = query.sizes()[2];
         const int64_t cols = key.sizes()[2];
         Tensor lower = empty_on({rows, cols}, compute, index_of(query.device()));
         lower.fill_(Scalar(1.0));
-        // A kept entry is one and its logarithm zero; a masked entry is zero
-        // and its logarithm negative infinity.
         attn = attn.add(lower.tril(0).log());
     }
     const bool has_mask = attn_mask.has_value();
@@ -437,15 +794,100 @@ Tensor sdpa_kernel(const Tensor& query, const Tensor& key, const Tensor& value,
         }
     }
     Tensor probs = is_causal || has_mask ? sdpa_safe_softmax(attn)
-                                        : Tensor::_softmax(attn, -1, false);
+                                         : Tensor::_softmax(attn, -1, false);
     const Tensor out = probs.matmul(v);
     return reduce ? cast_on_device(out, origin) : out;
 }
 
-// -- SiLU gating -------------------------------------------------------------
+// -- SwiGLU / SiLU gating (native CANN 9.2 aclnnSwiGlu / aclnnSwiGluGrad) ----
 
-// silu(gate) * up.  The operands have to agree in shape and type, so a pair
-// that does not is handed to the host, which raises the matching error.
+const OpApi& swiglu_api() {
+    static const OpApi api("aclnnSwiGlu");
+    return api;
+}
+
+const OpApi& swiglu_grad_api() {
+    static const OpApi api("aclnnSwiGluGrad");
+    return api;
+}
+
+// Single-kernel SwiGLU on a packed tensor whose last axis is [gate, up].
+// aclnnSwiGlu splits along ``dim`` into (a, b) and computes silu(a) * b.
+Tensor silu_and_mul_kernel(const Tensor& input) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"silu_and_mul", sig::silu_and_mul>::call(input);
+    };
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) ||
+        input.dim() == 0 || input.dim() > kMaxAclDims || has_negative_stride(input)) {
+        return host();
+    }
+    const int64_t axis = input.dim() - 1;
+    const int64_t width = input.size(axis);
+    if ((width & 1) != 0) return host();
+    const int64_t half = width / 2;
+    std::vector<int64_t> out_shape = input.sizes().vec();
+    out_shape[static_cast<size_t>(axis)] = half;
+    const int index = index_of(input.device());
+    if (input.numel() == 0) return empty_on(out_shape, input.dtype(), index);
+
+    if (swiglu_api().valid()) {
+        const Tensor x = input.is_contiguous() ? input : contiguous_on_device(input);
+        Tensor out = empty_on(out_shape, input.dtype(), index);
+        AclArgs args;
+        swiglu_api().run(index, args.tensor(x), axis, args.tensor(out));
+        return out;
+    }
+
+    const Tensor gate = input.narrow(axis, 0, half);
+    const Tensor up = input.narrow(axis, half, half);
+    const Tensor out = gate.silu().mul(up);
+    return out.device().is_privateuse1() ? out : host();
+}
+
+// Single-kernel SwiGLU backward on a packed [gate, up] tensor.
+Tensor silu_and_mul_backward_kernel(const Tensor& grad, const Tensor& input) {
+    auto host = [&]() {
+        return cpu_fallback::Kernel<"silu_and_mul_backward",
+                                    sig::silu_and_mul_backward>::call(grad, input);
+    };
+    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) ||
+        input.dim() == 0 || input.dim() > kMaxAclDims || grad.device() != input.device() ||
+        grad.dtype() != input.dtype() || has_negative_stride(grad) ||
+        has_negative_stride(input)) {
+        return host();
+    }
+    const int64_t axis = input.dim() - 1;
+    const int64_t width = input.size(axis);
+    const int64_t half = width / 2;
+    if (width != 2 * half || grad.dim() != input.dim()) return host();
+    std::vector<int64_t> expect = input.sizes().vec();
+    expect[static_cast<size_t>(axis)] = half;
+    if (grad.sizes().vec() != expect) return host();
+
+    const int index = index_of(input.device());
+    if (input.numel() == 0) return empty_on(input.sizes().vec(), input.dtype(), index);
+
+    if (swiglu_grad_api().valid()) {
+        const Tensor dy = grad.is_contiguous() ? grad : contiguous_on_device(grad);
+        const Tensor x = input.is_contiguous() ? input : contiguous_on_device(input);
+        Tensor dx = empty_on(x.sizes().vec(), x.dtype(), index);
+        AclArgs args;
+        swiglu_grad_api().run(index, args.tensor(dy), args.tensor(x), axis, args.tensor(dx));
+        return dx;
+    }
+
+    const Tensor gate = input.narrow(axis, 0, half);
+    const Tensor up = input.narrow(axis, half, half);
+    const Tensor s = gate.sigmoid();
+    const Tensor inner = gate.mul(s.neg().add(Scalar(1))).add(Scalar(1));
+    const Tensor gate_grad = grad.mul(up).mul(s).mul(inner);
+    const Tensor up_grad = grad.mul(gate).mul(s);
+    const Tensor out = Tensor::cat({gate_grad, up_grad}, axis);
+    return out.device().is_privateuse1() ? out : host();
+}
+
+// Separate-tensor silu(gate) * up forward: 2 native aclnn ops directly without
+// doubling memory bandwidth through a cat copy.
 Tensor silu_mul_kernel(const Tensor& gate, const Tensor& up) {
     auto host = [&]() { return cpu_fallback::Kernel<"silu_mul", sig::silu_mul>::call(gate, up); };
     if (!gate.device().is_privateuse1() || !up.device().is_privateuse1() ||
@@ -453,12 +895,10 @@ Tensor silu_mul_kernel(const Tensor& gate, const Tensor& up) {
         gate.sizes().vec() != up.sizes().vec() || gate.numel() == 0) {
         return host();
     }
-    const Tensor gated = gate.silu();
-    const Tensor out = gated.mul(up);
+    const Tensor out = gate.silu().mul(up);
     return out.device().is_privateuse1() ? out : host();
 }
 
-// The gated product under the swiglu spelling.
 Tensor fused_swiglu_kernel(const Tensor& gate, const Tensor& up) {
     auto host = [&]() {
         return cpu_fallback::Kernel<"fused_swiglu", sig::fused_swiglu>::call(gate, up);
@@ -472,30 +912,8 @@ Tensor fused_swiglu_kernel(const Tensor& gate, const Tensor& up) {
     return out.device().is_privateuse1() ? out : host();
 }
 
-// The last axis packs the gate half followed by the up half.
-Tensor silu_and_mul_kernel(const Tensor& input) {
-    auto host = [&]() {
-        return cpu_fallback::Kernel<"silu_and_mul", sig::silu_and_mul>::call(input);
-    };
-    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) ||
-        input.dim() == 0) {
-        return host();
-    }
-    const int64_t axis = input.dim() - 1;
-    const int64_t width = input.size(axis);
-    if ((width & 1) != 0) return host();
-    const int64_t half = width / 2;
-    const Tensor gate = input.narrow(axis, 0, half);
-    const Tensor up = input.narrow(axis, half, half);
-    const Tensor out = gate.silu().mul(up);
-    return out.device().is_privateuse1() ? out : host();
-}
-
-// -- SiLU gating backward ----------------------------------------------------
-
-// The two branch gradients of silu(gate) * up: the gate receives
-// grad * up * s * (1 + gate * (1 - s)) and the up branch grad * silu(gate),
-// with s the sigmoid of the gate.
+// Separate-tensor SwiGLU backward: fuses 9 elementwise ops into 1 cat + 1
+// aclnnSwiGluGrad kernel (with zero-copy narrow views for gate_grad / up_grad).
 std::optional<std::tuple<Tensor, Tensor>> silu_mul_grad(const Tensor& grad, const Tensor& gate,
                                                         const Tensor& up) {
     if (!grad.device().is_privateuse1() || !gate.device().is_privateuse1() ||
@@ -505,6 +923,17 @@ std::optional<std::tuple<Tensor, Tensor>> silu_mul_grad(const Tensor& grad, cons
         gate.sizes().vec() != up.sizes().vec() || gate.numel() == 0 ||
         has_negative_stride(grad) || has_negative_stride(gate) || has_negative_stride(up)) {
         return std::nullopt;
+    }
+    if (swiglu_grad_api().valid() && gate.dim() >= 1 && gate.dim() <= kMaxAclDims) {
+        const int index = index_of(gate.device());
+        const int64_t axis = gate.dim() - 1;
+        const int64_t half = gate.size(axis);
+        const Tensor packed = Tensor::cat({gate, up}, axis);
+        const Tensor dy = grad.is_contiguous() ? grad : contiguous_on_device(grad);
+        Tensor dx = empty_on(packed.sizes().vec(), packed.dtype(), index);
+        AclArgs args;
+        swiglu_grad_api().run(index, args.tensor(dy), args.tensor(packed), axis, args.tensor(dx));
+        return std::make_tuple(dx.narrow(axis, 0, half), dx.narrow(axis, half, half));
     }
     const Tensor s = gate.sigmoid();
     const Tensor inner = gate.mul(s.neg().add(Scalar(1))).add(Scalar(1));
@@ -517,7 +946,7 @@ std::optional<std::tuple<Tensor, Tensor>> silu_mul_grad(const Tensor& grad, cons
 }
 
 std::tuple<Tensor, Tensor> silu_mul_backward_kernel(const Tensor& grad, const Tensor& gate,
-                                                   const Tensor& up) {
+                                                    const Tensor& up) {
     if (auto r = silu_mul_grad(grad, gate, up)) return *r;
     return cpu_fallback::Kernel<"silu_mul_backward", sig::silu_mul_backward>::call(
         grad, gate, up);
@@ -528,32 +957,6 @@ std::tuple<Tensor, Tensor> fused_swiglu_backward_kernel(const Tensor& grad, cons
     if (auto r = silu_mul_grad(grad, gate, up)) return *r;
     return cpu_fallback::Kernel<"fused_swiglu_backward", sig::fused_swiglu_backward>::call(
         grad, gate, up);
-}
-
-// The packed forward splits the last axis, so the gradient follows the same
-// split and is written back as one packed operand.
-Tensor silu_and_mul_backward_kernel(const Tensor& grad, const Tensor& input) {
-    auto host = [&]() {
-        return cpu_fallback::Kernel<"silu_and_mul_backward",
-                                    sig::silu_and_mul_backward>::call(grad, input);
-    };
-    if (!input.device().is_privateuse1() || !is_native_float(input.dtype()) ||
-        input.dim() == 0 || grad.device() != input.device()) {
-        return host();
-    }
-    const int64_t axis = input.dim() - 1;
-    const int64_t width = input.size(axis);
-    const int64_t half = width / 2;
-    if (width != 2 * half || grad.dim() != input.dim()) return host();
-    std::vector<int64_t> expect = input.sizes().vec();
-    expect[static_cast<size_t>(axis)] = half;
-    if (grad.sizes().vec() != expect) return host();
-    const Tensor gate = input.narrow(axis, 0, half);
-    const Tensor up = input.narrow(axis, half, half);
-    auto r = silu_mul_grad(grad, gate, up);
-    if (!r) return host();
-    const Tensor out = Tensor::cat({std::get<0>(*r), std::get<1>(*r)}, axis);
-    return out.device().is_privateuse1() ? out : host();
 }
 
 } // namespace
