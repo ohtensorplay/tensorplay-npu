@@ -1340,11 +1340,15 @@ Tensor stack_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     if (tensors.empty()) {
         return cpu_fallback::Kernel<"stack", sig::stack>::call(tensors, dim);
     }
-    const DType dtype = tensors[0].dtype();
-    bool native = api.valid() && is_native_float(dtype) && tensors[0].dim() <= kMaxAclDims;
+    DType dtype = tensors[0].dtype();
     for (const Tensor& t : tensors) {
-        native = native && on_device(t) && t.dtype() == dtype && t.sizes().vec() ==
-                                  tensors[0].sizes().vec() &&
+        dtype = promoteTypes(dtype, t.dtype());
+    }
+    aclDataType acl_dt = ACL_DT_UNDEFINED;
+    bool native = api.valid() && acl_dtype_of(dtype, &acl_dt) &&
+                  tensors[0].dim() + 1 <= kMaxAclDims;
+    for (const Tensor& t : tensors) {
+        native = native && on_device(t) && t.sizes().vec() == tensors[0].sizes().vec() &&
                  !has_negative_stride(t);
     }
     const int64_t rank = tensors[0].dim() + 1;
@@ -1360,7 +1364,9 @@ Tensor stack_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     if (out.numel() == 0) return out;
     std::vector<Tensor> operands;
     operands.reserve(tensors.size());
-    for (const Tensor& t : tensors) operands.push_back(dense(t));
+    for (const Tensor& t : tensors) {
+        operands.push_back(dense(t.dtype() == dtype ? t : cast_on_device(t, dtype)));
+    }
     AclArgs args;
     const AclTensorListRef list = args.tensor_list(operands);
     const AclTensorRef outr = args.tensor(out);

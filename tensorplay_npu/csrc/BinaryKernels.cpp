@@ -8,6 +8,7 @@
 
 #include "AscendOpApi.h"
 #include "AscendTensor.h"
+#include "Context.h"
 #include "CpuFallback.h"
 #include "Dispatcher.h"
 #include "Utils.h"
@@ -80,6 +81,36 @@ bool is_host_scalar(const Tensor& t) {
     return t.device().is_cpu() && t.numel() == 1 && t.dim() == 0;
 }
 
+bool is_native_arith(DType dtype) {
+    switch (dtype) {
+        case DType::Float16:
+        case DType::BFloat16:
+        case DType::Float32:
+        case DType::Float64:
+        case DType::Int64:
+        case DType::Int32:
+        case DType::Int16:
+        case DType::Int8:
+        case DType::UInt8:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool can_cast_device_dtype(DType dtype) {
+    aclDataType dt = ACL_DT_UNDEFINED;
+    return acl_dtype_of(dtype, &dt);
+}
+
+Tensor scalar_tensor_on_device(const Scalar& value, DType dtype, int index) {
+    static const OpApi fill_api("aclnnInplaceFillScalar");
+    Tensor t = empty_on({}, dtype, index);
+    AclArgs args;
+    fill_api.run(index, args.tensor(t), args.scalar(value, dtype));
+    return t;
+}
+
 void emit_pair(BinOp op, bool inplace, int index, const AclTensorRef& x, const AclTensorRef& y,
                const AclScalarRef& alpha, const AclTensorRef& out) {
     const OpApi& api = inplace ? pair_inplace_api(op) : pair_api(op);
@@ -127,20 +158,27 @@ void emit_scalar(BinOp op, bool inplace, int index, const AclTensorRef& x,
 // The native path; nullopt when the operands need the host.  ``out``, when
 // given, receives the result in place (it must already have the result's
 // shape and dtype).
-std::optional<Tensor> binary(const Tensor& a, const Tensor& b, double alpha, BinOp op,
+std::optional<Tensor> binary(const Tensor& a, const Tensor& b, const Scalar& alpha, BinOp op,
                              const std::optional<Tensor>& out) {
+    if (alpha.isComplex()) return std::nullopt;
     const bool a_device = a.device().is_privateuse1();
     const bool b_device = b.device().is_privateuse1();
     if (!(a_device || is_host_scalar(a)) || !(b_device || is_host_scalar(b))) return std::nullopt;
     if (!a_device && !b_device) return std::nullopt;
-    if ((a_device && has_negative_stride(a)) || (b_device && has_negative_stride(b))) {
+    if ((a_device && (has_negative_stride(a) || !can_cast_device_dtype(a.dtype()))) ||
+        (b_device && (has_negative_stride(b) || !can_cast_device_dtype(b.dtype())))) {
         return std::nullopt;
     }
-    if (op == BinOp::Div && alpha != 1.0) return std::nullopt;
-    const DType dtype = binary_result_dtype(a, b);
-    if (!is_native_float(dtype)) return std::nullopt;
+    const double alpha_d = alpha.toDouble();
+    if (op == BinOp::Div && alpha_d != 1.0) return std::nullopt;
+    DType dtype = binary_result_dtype(a, b);
+    if (op == BinOp::Div && !isFloatingType(dtype)) {
+        dtype = globalContext().defaultDType();
+    }
+    if (!is_native_arith(dtype)) return std::nullopt;
+    if (!isFloatingType(dtype) && alpha.isFloatingPoint()) return std::nullopt;
     const std::vector<int64_t> shape = broadcast_shapes(a.sizes(), b.sizes());
-    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    if (shape.size() > kMaxAclDims) return std::nullopt;
     const bool inplace = out.has_value();
     if (inplace) {
         if (!out->device().is_privateuse1() || out->dtype() != dtype ||
@@ -150,7 +188,7 @@ std::optional<Tensor> binary(const Tensor& a, const Tensor& b, double alpha, Bin
     }
     const bool both = a_device && b_device;
     const bool scalar_first = !a_device;
-    if (scalar_first && op == BinOp::Div) return std::nullopt;
+    static const OpApi fill_api("aclnnInplaceFillScalar");
 
     // Every entry point the call would need, before any allocation.
     const OpApi* primary = nullptr;
@@ -159,7 +197,10 @@ std::optional<Tensor> binary(const Tensor& a, const Tensor& b, double alpha, Bin
         primary = &(inplace ? pair_inplace_api(op) : pair_api(op));
     } else if (!scalar_first) {
         primary = &(inplace ? scalar_inplace_api(op) : scalar_api(op));
-    } else if (op == BinOp::Mul || (op == BinOp::Add && alpha == 1.0)) {
+    } else if (op == BinOp::Div) {
+        primary = &pair_api(BinOp::Div);
+        secondary = &fill_api;
+    } else if (op == BinOp::Mul || (op == BinOp::Add && alpha_d == 1.0)) {
         primary = &(inplace ? scalar_inplace_api(op == BinOp::Add ? BinOp::Add : BinOp::Mul)
                             : scalar_api(op == BinOp::Add ? BinOp::Add : BinOp::Mul));
     } else {
@@ -188,33 +229,45 @@ std::optional<Tensor> binary(const Tensor& a, const Tensor& b, double alpha, Bin
         emit_pair(op, direct, index, xr, yr, args.scalar(alpha, dtype), tr);
         if (direct) return result;
     } else if (!scalar_first) {
-        const double value = b.item().toDouble();
+        const Scalar value = b.item();
+        if (value.isComplex()) return std::nullopt;
         const Tensor x = compute_operand(a, dtype);
         const AclTensorRef xr = args.tensor(x);
         const AclTensorRef tr = direct ? xr : args.tensor(target);
-        const double scalar_value = op == BinOp::Mul ? alpha * value : value;
+        const Scalar scalar_value =
+            (op == BinOp::Mul && alpha_d != 1.0) ? Scalar(alpha_d * value.toDouble()) : value;
         emit_scalar(op, direct, index, xr, args.scalar(scalar_value, dtype),
                     args.scalar(alpha, dtype), tr);
         if (direct) return result;
     } else {
-        const double value = a.item().toDouble();
+        const Scalar value = a.item();
+        if (value.isComplex()) return std::nullopt;
         const Tensor x = compute_operand(b, dtype);
         const AclTensorRef xr = args.tensor(x);
         const AclTensorRef tr = direct ? xr : args.tensor(target);
-        if (op == BinOp::Mul) {
-            emit_scalar(BinOp::Mul, direct, index, xr, args.scalar(alpha * value, dtype),
+        if (op == BinOp::Div) {
+            const Tensor s_dev = scalar_tensor_on_device(value, dtype, index);
+            emit_pair(BinOp::Div, false, index, args.tensor(s_dev), xr,
+                      args.scalar(Scalar(1), dtype), tr);
+        } else if (op == BinOp::Mul) {
+            const Scalar scalar_value =
+                (alpha_d != 1.0) ? Scalar(alpha_d * value.toDouble()) : value;
+            emit_scalar(BinOp::Mul, direct, index, xr, args.scalar(scalar_value, dtype),
                         args.scalar(alpha, dtype), tr);
-        } else if (op == BinOp::Add && alpha == 1.0) {
+        } else if (op == BinOp::Add && alpha_d == 1.0) {
             emit_scalar(BinOp::Add, direct, index, xr, args.scalar(value, dtype),
-                        args.scalar(1.0, dtype), tr);
+                        args.scalar(Scalar(1), dtype), tr);
         } else {
             // value + alpha * x, or value - alpha * x: scale first, add after.
-            const double scale = op == BinOp::Add ? alpha : -alpha;
+            const Scalar scale = isFloatingType(dtype)
+                                     ? Scalar(op == BinOp::Add ? alpha_d : -alpha_d)
+                                     : Scalar(op == BinOp::Add ? alpha.to<int64_t>()
+                                                               : -alpha.to<int64_t>());
             emit_scalar(BinOp::Mul, direct, index, xr, args.scalar(scale, dtype),
                         args.scalar(scale, dtype), tr);
             const AclTensorRef scaled = tr;
             emit_scalar(BinOp::Add, true, index, scaled, args.scalar(value, dtype),
-                        args.scalar(1.0, dtype), AclTensorRef());
+                        args.scalar(Scalar(1), dtype), AclTensorRef());
         }
         if (direct) return result;
     }
@@ -223,14 +276,25 @@ std::optional<Tensor> binary(const Tensor& a, const Tensor& b, double alpha, Bin
 }
 
 // self (op) alpha * value, one scalar entry point per op.
-std::optional<Tensor> scalar_op(const Tensor& self, double value, double alpha, BinOp op,
-                                const std::optional<Tensor>& out) {
-    if (!self.device().is_privateuse1() || !is_native_float(self.dtype())) return std::nullopt;
+std::optional<Tensor> scalar_op(const Tensor& self, const Scalar& value, const Scalar& alpha,
+                                BinOp op, const std::optional<Tensor>& out) {
+    if (value.isComplex() || alpha.isComplex()) return std::nullopt;
+    if (!self.device().is_privateuse1() || !can_cast_device_dtype(self.dtype())) {
+        return std::nullopt;
+    }
     if (self.dim() > kMaxAclDims || has_negative_stride(self)) return std::nullopt;
-    const DType dtype = self.dtype();
+    DType dtype = self.dtype();
+    if (op == BinOp::Div && !isFloatingType(dtype)) {
+        dtype = globalContext().defaultDType();
+    } else if (!isFloatingType(dtype) && (value.isFloatingPoint() || alpha.isFloatingPoint())) {
+        dtype = globalContext().defaultDType();
+    } else if (dtype == DType::Bool && (value.isIntegral(false) || alpha.isIntegral(false))) {
+        dtype = DType::Int64;
+    }
+    if (!is_native_arith(dtype)) return std::nullopt;
     const bool inplace = out.has_value();
     if (inplace && (!out->device().is_privateuse1() || out->dtype() != dtype ||
-                    out->sizes().vec() != self.sizes().vec())) {
+                    out->sizes().vec() != self.sizes().vec() || self.dtype() != dtype)) {
         return std::nullopt;
     }
     const OpApi* api = &(inplace ? scalar_inplace_api(op) : scalar_api(op));
@@ -247,7 +311,9 @@ std::optional<Tensor> scalar_op(const Tensor& self, double value, double alpha, 
     const Tensor x = compute_operand(self, dtype);
     const AclTensorRef xr = args.tensor(x);
     const AclTensorRef tr = direct ? xr : args.tensor(target);
-    const double scalar_value = op == BinOp::Mul ? alpha * value : value;
+    const double alpha_d = alpha.toDouble();
+    const Scalar scalar_value =
+        (op == BinOp::Mul && alpha_d != 1.0) ? Scalar(alpha_d * value.toDouble()) : value;
     emit_scalar(op, direct, index, xr, args.scalar(scalar_value, dtype),
                 args.scalar(alpha, dtype), tr);
     if (direct) return result;
@@ -258,15 +324,22 @@ std::optional<Tensor> scalar_op(const Tensor& self, double value, double alpha, 
 // value - alpha * self: ``aclnnRsubs`` computes exactly that in one launch,
 // which is the operator torch_npu maps this call onto.  The scaling-then-
 // shifting pair below stays as the fallback for a build without it.
-std::optional<Tensor> rsub_scalar(const Tensor& self, double value, double alpha) {
-    if (!self.device().is_privateuse1() || !is_native_float(self.dtype())) return std::nullopt;
+std::optional<Tensor> rsub_scalar(const Tensor& self, const Scalar& value, const Scalar& alpha) {
+    if (value.isComplex() || alpha.isComplex()) return std::nullopt;
+    if (!self.device().is_privateuse1() || !can_cast_device_dtype(self.dtype())) {
+        return std::nullopt;
+    }
     if (self.dim() > kMaxAclDims || has_negative_stride(self)) return std::nullopt;
+    DType dtype = self.dtype();
+    if (!isFloatingType(dtype) && (value.isFloatingPoint() || alpha.isFloatingPoint())) {
+        dtype = globalContext().defaultDType();
+    }
+    if (!is_native_arith(dtype)) return std::nullopt;
     static const OpApi rsub("aclnnRsubs");
     const OpApi& scale = scalar_api(BinOp::Mul);
     const OpApi& shift = scalar_inplace_api(BinOp::Add);
     if (!rsub.valid() && (!scale.valid() || !shift.valid())) return std::nullopt;
 
-    const DType dtype = self.dtype();
     const int index = index_of(self.device());
     Tensor out = empty_on(self.sizes().vec(), dtype, index);
     if (out.numel() == 0) return out;
@@ -278,8 +351,10 @@ std::optional<Tensor> rsub_scalar(const Tensor& self, double value, double alpha
         rsub.run(index, xr, args.scalar(value, dtype), args.scalar(alpha, dtype), outr);
         return out;
     }
-    scale.run(index, xr, args.scalar(-alpha, dtype), outr);
-    shift.run(index, outr, args.scalar(value, dtype), args.scalar(1.0, dtype));
+    const Scalar neg_alpha = isFloatingType(dtype) ? Scalar(-alpha.toDouble())
+                                                   : Scalar(-alpha.to<int64_t>());
+    scale.run(index, xr, args.scalar(neg_alpha, dtype), outr);
+    shift.run(index, outr, args.scalar(value, dtype), args.scalar(Scalar(1), dtype));
     return out;
 }
 
@@ -312,22 +387,22 @@ Tensor add_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) 
             return out;
         }
     }
-    if (auto r = binary(self, other, alpha.toDouble(), BinOp::Add, std::nullopt)) return *r;
+    if (auto r = binary(self, other, alpha, BinOp::Add, std::nullopt)) return *r;
     return cpu_fallback::Kernel<"add.Tensor", sig::add__Tensor>::call(self, other, alpha);
 }
 
 Tensor sub_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha) {
-    if (auto r = binary(self, other, alpha.toDouble(), BinOp::Sub, std::nullopt)) return *r;
+    if (auto r = binary(self, other, alpha, BinOp::Sub, std::nullopt)) return *r;
     return cpu_fallback::Kernel<"sub.Tensor", sig::sub__Tensor>::call(self, other, alpha);
 }
 
 Tensor mul_kernel(const Tensor& self, const Tensor& other) {
-    if (auto r = binary(self, other, 1.0, BinOp::Mul, std::nullopt)) return *r;
+    if (auto r = binary(self, other, Scalar(1), BinOp::Mul, std::nullopt)) return *r;
     return cpu_fallback::Kernel<"mul.Tensor", sig::mul__Tensor>::call(self, other);
 }
 
 Tensor div_kernel(const Tensor& self, const Tensor& other) {
-    if (auto r = binary(self, other, 1.0, BinOp::Div, std::nullopt)) return *r;
+    if (auto r = binary(self, other, Scalar(1), BinOp::Div, std::nullopt)) return *r;
     return cpu_fallback::Kernel<"div.Tensor", sig::div__Tensor>::call(self, other);
 }
 
@@ -407,51 +482,51 @@ Tensor copysign_scalar_kernel(const Tensor& self, const Scalar& other) {
 }
 
 Tensor& add__kernel(Tensor& self, const Tensor& other, const Scalar& alpha) {
-    if (binary(self, other, alpha.toDouble(), BinOp::Add, self)) return self;
+    if (binary(self, other, alpha, BinOp::Add, self)) return self;
     return cpu_fallback::Kernel<"add_.Tensor", sig::add___Tensor>::call(self, other, alpha);
 }
 
 Tensor& sub__kernel(Tensor& self, const Tensor& other, const Scalar& alpha) {
-    if (binary(self, other, alpha.toDouble(), BinOp::Sub, self)) return self;
+    if (binary(self, other, alpha, BinOp::Sub, self)) return self;
     return cpu_fallback::Kernel<"sub_.Tensor", sig::sub___Tensor>::call(self, other, alpha);
 }
 
 Tensor& mul__kernel(Tensor& self, const Tensor& other) {
-    if (binary(self, other, 1.0, BinOp::Mul, self)) return self;
+    if (binary(self, other, Scalar(1), BinOp::Mul, self)) return self;
     return cpu_fallback::Kernel<"mul_.Tensor", sig::mul___Tensor>::call(self, other);
 }
 
 Tensor& div__kernel(Tensor& self, const Tensor& other) {
-    if (binary(self, other, 1.0, BinOp::Div, self)) return self;
+    if (binary(self, other, Scalar(1), BinOp::Div, self)) return self;
     return cpu_fallback::Kernel<"div_.Tensor", sig::div___Tensor>::call(self, other);
 }
 
 Tensor add_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& alpha) {
-    if (auto r = scalar_op(self, other.toDouble(), alpha.toDouble(), BinOp::Add, std::nullopt)) {
+    if (auto r = scalar_op(self, other, alpha, BinOp::Add, std::nullopt)) {
         return *r;
     }
     return cpu_fallback::Kernel<"add.Scalar", sig::add__Scalar>::call(self, other, alpha);
 }
 
 Tensor sub_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& alpha) {
-    if (auto r = scalar_op(self, other.toDouble(), alpha.toDouble(), BinOp::Sub, std::nullopt)) {
+    if (auto r = scalar_op(self, other, alpha, BinOp::Sub, std::nullopt)) {
         return *r;
     }
     return cpu_fallback::Kernel<"sub.Scalar", sig::sub__Scalar>::call(self, other, alpha);
 }
 
 Tensor rsub_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& alpha) {
-    if (auto r = rsub_scalar(self, other.toDouble(), alpha.toDouble())) return *r;
+    if (auto r = rsub_scalar(self, other, alpha)) return *r;
     return cpu_fallback::Kernel<"rsub.Scalar", sig::rsub__Scalar>::call(self, other, alpha);
 }
 
 Tensor mul_scalar_kernel(const Tensor& self, const Scalar& other) {
-    if (auto r = scalar_op(self, other.toDouble(), 1.0, BinOp::Mul, std::nullopt)) return *r;
+    if (auto r = scalar_op(self, other, Scalar(1), BinOp::Mul, std::nullopt)) return *r;
     return cpu_fallback::Kernel<"mul.Scalar", sig::mul__Scalar>::call(self, other);
 }
 
 Tensor div_scalar_kernel(const Tensor& self, const Scalar& other) {
-    if (auto r = scalar_op(self, other.toDouble(), 1.0, BinOp::Div, std::nullopt)) return *r;
+    if (auto r = scalar_op(self, other, Scalar(1), BinOp::Div, std::nullopt)) return *r;
     return cpu_fallback::Kernel<"div.Scalar", sig::div__Scalar>::call(self, other);
 }
 
@@ -516,7 +591,7 @@ std::optional<Tensor> pair_result(const Tensor& a, const Tensor& b, const OpApi&
         dtype = binary_result_dtype(a, b);
         shape = broadcast_shapes(a.sizes(), b.sizes());
     }
-    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    if (shape.size() > kMaxAclDims) return std::nullopt;
     const Tensor& anchor = a_scalar.has_value() ? b : a;
     const int index = index_of(anchor.device());
     Tensor out = empty_on(shape, dtype, index);
@@ -706,23 +781,23 @@ Tensor& float_power__tensor_kernel(Tensor& self, const Tensor& exponent) {
 }
 
 Tensor& add__scalar_kernel(Tensor& self, const Scalar& other, const Scalar& alpha) {
-    if (scalar_op(self, other.toDouble(), alpha.toDouble(), BinOp::Add, self)) return self;
+    if (scalar_op(self, other, alpha, BinOp::Add, self)) return self;
     return cpu_fallback::Kernel<"add_.Scalar", sig::add___Scalar>::call(self, other, alpha);
 }
 
 // self - alpha * other, written back through the same in-place entry point.
 Tensor& sub__scalar_kernel(Tensor& self, const Scalar& other, const Scalar& alpha) {
-    if (scalar_op(self, other.toDouble(), alpha.toDouble(), BinOp::Sub, self)) return self;
+    if (scalar_op(self, other, alpha, BinOp::Sub, self)) return self;
     return cpu_fallback::Kernel<"sub_.Scalar", sig::sub___Scalar>::call(self, other, alpha);
 }
 
 Tensor& mul__scalar_kernel(Tensor& self, const Scalar& other) {
-    if (scalar_op(self, other.toDouble(), 1.0, BinOp::Mul, self)) return self;
+    if (scalar_op(self, other, Scalar(1), BinOp::Mul, self)) return self;
     return cpu_fallback::Kernel<"mul_.Scalar", sig::mul___Scalar>::call(self, other);
 }
 
 Tensor& div__scalar_kernel(Tensor& self, const Scalar& other) {
-    if (scalar_op(self, other.toDouble(), 1.0, BinOp::Div, self)) return self;
+    if (scalar_op(self, other, Scalar(1), BinOp::Div, self)) return self;
     return cpu_fallback::Kernel<"div_.Scalar", sig::div___Scalar>::call(self, other);
 }
 
@@ -773,7 +848,7 @@ bool native_compare(const Tensor& a, const Tensor& b) {
 }
 
 Tensor compare_tensor(const Tensor& a, const Tensor& b, CmpOp op) {
-    if (!native_compare(a, b) || !cmp_tensor_api(op).valid()) {
+    auto fallback = [&]() -> Tensor {
         switch (op) {
             case CmpOp::Eq: return cpu_fallback::Kernel<"eq.Tensor", sig::eq__Tensor>::call(a, b);
             case CmpOp::Ne: return cpu_fallback::Kernel<"ne.Tensor", sig::ne__Tensor>::call(a, b);
@@ -782,33 +857,36 @@ Tensor compare_tensor(const Tensor& a, const Tensor& b, CmpOp op) {
             case CmpOp::Ge: return cpu_fallback::Kernel<"ge.Tensor", sig::ge__Tensor>::call(a, b);
             default: return cpu_fallback::Kernel<"le.Tensor", sig::le__Tensor>::call(a, b);
         }
+    };
+    const bool a_dev = a.device().is_privateuse1();
+    const bool b_dev = b.device().is_privateuse1();
+    if (!a_dev || !b_dev || !cmp_tensor_api(op).valid() ||
+        a.dim() > kMaxAclDims || b.dim() > kMaxAclDims ||
+        has_negative_stride(a) || has_negative_stride(b) ||
+        !can_cast_device_dtype(a.dtype()) || !can_cast_device_dtype(b.dtype())) {
+        return fallback();
     }
-    const DType dtype = a.dtype();
+    const DType dtype = binary_result_dtype(a, b);
+    const bool dtype_ok = is_native_arith(dtype) ||
+                          (dtype == DType::Bool && (op == CmpOp::Eq || op == CmpOp::Ne));
+    if (!dtype_ok) return fallback();
     const std::vector<int64_t> shape = broadcast_shapes(a.sizes(), b.sizes());
-    if (shape.empty() || shape.size() > kMaxAclDims) {
-        switch (op) {
-            case CmpOp::Eq: return cpu_fallback::Kernel<"eq.Tensor", sig::eq__Tensor>::call(a, b);
-            case CmpOp::Ne: return cpu_fallback::Kernel<"ne.Tensor", sig::ne__Tensor>::call(a, b);
-            case CmpOp::Lt: return cpu_fallback::Kernel<"lt.Tensor", sig::lt__Tensor>::call(a, b);
-            case CmpOp::Gt: return cpu_fallback::Kernel<"gt.Tensor", sig::gt__Tensor>::call(a, b);
-            case CmpOp::Ge: return cpu_fallback::Kernel<"ge.Tensor", sig::ge__Tensor>::call(a, b);
-            default: return cpu_fallback::Kernel<"le.Tensor", sig::le__Tensor>::call(a, b);
-        }
-    }
+    if (shape.size() > kMaxAclDims) return fallback();
     const int index = index_of(a.device());
     Tensor out = empty_on(shape, DType::Bool, index);
     if (out.numel() == 0) return out;
+    const Tensor x = compute_operand(a, dtype);
+    const Tensor y = compute_operand(b, dtype);
     AclArgs args;
-    const AclTensorRef ar = args.tensor(a);
-    const AclTensorRef br = args.tensor(b);
+    const AclTensorRef ar = args.tensor(x);
+    const AclTensorRef br = args.tensor(y);
     const AclTensorRef outr = args.tensor(out);
     cmp_tensor_api(op).run(index, ar, br, outr);
     return out;
 }
 
 Tensor compare_scalar(const Tensor& self, const Scalar& other, CmpOp op) {
-    if (!self.device().is_privateuse1() || !is_native_float(self.dtype()) ||
-        self.dim() > kMaxAclDims || has_negative_stride(self) || !cmp_scalar_api(op).valid()) {
+    auto fallback = [&]() -> Tensor {
         switch (op) {
             case CmpOp::Eq: return cpu_fallback::Kernel<"eq.Scalar", sig::eq__Scalar>::call(self, other);
             case CmpOp::Ne: return cpu_fallback::Kernel<"ne.Scalar", sig::ne__Scalar>::call(self, other);
@@ -817,13 +895,27 @@ Tensor compare_scalar(const Tensor& self, const Scalar& other, CmpOp op) {
             case CmpOp::Ge: return cpu_fallback::Kernel<"ge.Scalar", sig::ge__Scalar>::call(self, other);
             default: return cpu_fallback::Kernel<"le.Scalar", sig::le__Scalar>::call(self, other);
         }
+    };
+    if (other.isComplex() || !self.device().is_privateuse1() ||
+        !can_cast_device_dtype(self.dtype()) || self.dim() > kMaxAclDims ||
+        has_negative_stride(self) || !cmp_scalar_api(op).valid()) {
+        return fallback();
     }
+    DType dtype = self.dtype();
+    if (!isFloatingType(dtype) && other.isFloatingPoint()) {
+        dtype = globalContext().defaultDType();
+    }
+    const bool dtype_ok = is_native_arith(dtype) ||
+                          (dtype == DType::Bool && (op == CmpOp::Eq || op == CmpOp::Ne) &&
+                           other.isBoolean());
+    if (!dtype_ok) return fallback();
     const int index = index_of(self.device());
     Tensor out = empty_on(self.sizes().vec(), DType::Bool, index);
     if (out.numel() == 0) return out;
+    const Tensor x = compute_operand(self, dtype);
     AclArgs args;
-    const AclTensorRef sr = args.tensor(self);
-    const AclScalarRef val = args.scalar(other, self.dtype());
+    const AclTensorRef sr = args.tensor(x);
+    const AclScalarRef val = args.scalar(other, dtype);
     const AclTensorRef outr = args.tensor(out);
     cmp_scalar_api(op).run(index, sr, val, outr);
     return out;
@@ -883,7 +975,7 @@ Tensor maximum_kernel(const Tensor& self, const Tensor& other) {
     }
     const DType dtype = self.dtype();
     const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
-    if (shape.empty() || shape.size() > kMaxAclDims) {
+    if (shape.size() > kMaxAclDims) {
         return cpu_fallback::Kernel<"maximum", sig::maximum>::call(self, other);
     }
     const int index = index_of(self.device());
@@ -903,7 +995,7 @@ Tensor minimum_kernel(const Tensor& self, const Tensor& other) {
     }
     const DType dtype = self.dtype();
     const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
-    if (shape.empty() || shape.size() > kMaxAclDims) {
+    if (shape.size() > kMaxAclDims) {
         return cpu_fallback::Kernel<"minimum", sig::minimum>::call(self, other);
     }
     const int index = index_of(self.device());
@@ -922,7 +1014,7 @@ Tensor minimum_kernel(const Tensor& self, const Tensor& other) {
 // A clamp reads up to two bounds; a scalar bound is handed to the operator as
 // an optional scalar, a tensor bound as a broadcast operand.
 bool clampable(const Tensor& t) {
-    return t.device().is_privateuse1() && is_native_float(t.dtype()) && t.dim() <= kMaxAclDims &&
+    return t.device().is_privateuse1() && is_native_arith(t.dtype()) && t.dim() <= kMaxAclDims &&
            !has_negative_stride(t);
 }
 
@@ -932,18 +1024,34 @@ const OpApi& clamp_tensor_api(bool lower) {
     return lower ? min_api : max_api;
 }
 
+DType clamp_scalar_dtype(const Tensor& self, const std::optional<Scalar>& min,
+                         const std::optional<Scalar>& max) {
+    DType dtype = self.dtype();
+    const bool float_bound = (min.has_value() && min->isFloatingPoint()) ||
+                             (max.has_value() && max->isFloatingPoint());
+    if (!isFloatingType(dtype) && float_bound) {
+        dtype = globalContext().defaultDType();
+    }
+    return dtype;
+}
+
 Tensor clamp_kernel(const Tensor& self, const std::optional<Scalar>& min,
                     const std::optional<Scalar>& max) {
     static const OpApi api("aclnnClamp");
-    if (!clampable(self) || !api.valid() || (!min.has_value() && !max.has_value())) {
+    if (!clampable(self) || !api.valid() ||
+        (min.has_value() && min->isComplex()) || (max.has_value() && max->isComplex())) {
         return cpu_fallback::Kernel<"clamp", sig::clamp>::call(self, min, max);
     }
+    if (!min.has_value() && !max.has_value()) {
+        return self.clone();
+    }
     const int index = index_of(self.device());
-    const DType dtype = self.dtype();
+    const DType dtype = clamp_scalar_dtype(self, min, max);
     Tensor out = empty_on(self.sizes().vec(), dtype, index);
     if (out.numel() == 0) return out;
+    const Tensor x = compute_operand(self, dtype);
     AclArgs args;
-    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef xr = args.tensor(x);
     const AclMaybeScalarRef lo = args.maybe_scalar(min, dtype);
     const AclMaybeScalarRef hi = args.maybe_scalar(max, dtype);
     const AclTensorRef outr = args.tensor(out);
@@ -953,15 +1061,16 @@ Tensor clamp_kernel(const Tensor& self, const std::optional<Scalar>& min,
 
 Tensor clamp_min_kernel(const Tensor& self, const Scalar& min) {
     static const OpApi api("aclnnClampMin");
-    if (!clampable(self) || !api.valid()) {
+    if (!clampable(self) || !api.valid() || min.isComplex()) {
         return cpu_fallback::Kernel<"clamp_min", sig::clamp_min>::call(self, min);
     }
     const int index = index_of(self.device());
-    const DType dtype = self.dtype();
+    const DType dtype = clamp_scalar_dtype(self, min, std::nullopt);
     Tensor out = empty_on(self.sizes().vec(), dtype, index);
     if (out.numel() == 0) return out;
+    const Tensor x = compute_operand(self, dtype);
     AclArgs args;
-    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef xr = args.tensor(x);
     const AclScalarRef lo = args.scalar(min, dtype);
     const AclTensorRef outr = args.tensor(out);
     api.run(index, xr, lo, outr);
@@ -970,15 +1079,16 @@ Tensor clamp_min_kernel(const Tensor& self, const Scalar& min) {
 
 Tensor clamp_max_kernel(const Tensor& self, const Scalar& max) {
     static const OpApi api("aclnnClampMax");
-    if (!clampable(self) || !api.valid()) {
+    if (!clampable(self) || !api.valid() || max.isComplex()) {
         return cpu_fallback::Kernel<"clamp_max", sig::clamp_max>::call(self, max);
     }
     const int index = index_of(self.device());
-    const DType dtype = self.dtype();
+    const DType dtype = clamp_scalar_dtype(self, std::nullopt, max);
     Tensor out = empty_on(self.sizes().vec(), dtype, index);
     if (out.numel() == 0) return out;
+    const Tensor x = compute_operand(self, dtype);
     AclArgs args;
-    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef xr = args.tensor(x);
     const AclScalarRef hi = args.scalar(max, dtype);
     const AclTensorRef outr = args.tensor(out);
     api.run(index, xr, hi, outr);
@@ -995,7 +1105,7 @@ Tensor clamp_tensor_one(const Tensor& self, const Tensor& bound, bool lower) {
     }
     const DType dtype = binary_result_dtype(self, bound);
     const std::vector<int64_t> shape = broadcast_shapes(self.sizes().vec(), bound.sizes().vec());
-    if (!is_native_float(dtype) || shape.empty() || shape.size() > kMaxAclDims) {
+    if (!is_native_arith(dtype) || shape.size() > kMaxAclDims) {
         return lower ? cpu_fallback::Kernel<"clamp_min.Tensor", sig::clamp_min__Tensor>::call(
                            self, bound)
                      : cpu_fallback::Kernel<"clamp_max.Tensor", sig::clamp_max__Tensor>::call(
@@ -1027,6 +1137,9 @@ Tensor clamp_tensor_kernel(const Tensor& self, const std::optional<Tensor>& min,
     static const OpApi api("aclnnClampTensor");
     const bool has_min = min.has_value() && min->defined();
     const bool has_max = max.has_value() && max->defined();
+    if (clampable(self) && !has_min && !has_max) {
+        return self.clone();
+    }
     const bool usable = clampable(self) && (has_min || has_max) &&
                         (!has_min || clampable(*min)) && (!has_max || clampable(*max)) &&
                         api.valid();
@@ -1043,7 +1156,7 @@ Tensor clamp_tensor_kernel(const Tensor& self, const std::optional<Tensor>& min,
         dtype = promoteTypes(dtype, max->dtype());
         shape = broadcast_shapes(shape, max->sizes().vec());
     }
-    if (!is_native_float(dtype) || shape.empty() || shape.size() > kMaxAclDims) {
+    if (!is_native_arith(dtype) || shape.size() > kMaxAclDims) {
         return cpu_fallback::Kernel<"clamp.Tensor", sig::clamp__Tensor>::call(self, min, max);
     }
     const int index = index_of(self.device());
@@ -1097,9 +1210,13 @@ Tensor clamp_backward_kernel(const Tensor& grad_output, const Tensor& self,
 Tensor& clamp__kernel(Tensor& self, const std::optional<Scalar>& min,
                       const std::optional<Scalar>& max) {
     static const OpApi api("aclnnClamp");
-    if (!clampable(self) || !api.valid() || (!min.has_value() && !max.has_value())) {
+    if (!clampable(self) || !api.valid() ||
+        (min.has_value() && min->isComplex()) || (max.has_value() && max->isComplex()) ||
+        clamp_scalar_dtype(self, min, max) != self.dtype()) {
         return cpu_fallback::Kernel<"clamp_", sig::clamp_>::call(self, min, max);
     }
+    if (!min.has_value() && !max.has_value()) return self;
+    if (self.numel() == 0) return self;
     if (self.is_contiguous()) {
         AclArgs args;
         const AclTensorRef selfr = args.tensor(self);
@@ -1114,9 +1231,11 @@ Tensor& clamp__kernel(Tensor& self, const std::optional<Scalar>& min,
 
 Tensor& clamp_min__kernel(Tensor& self, const Scalar& min) {
     static const OpApi api("aclnnClampMin");
-    if (!clampable(self) || !api.valid()) {
+    if (!clampable(self) || !api.valid() || min.isComplex() ||
+        clamp_scalar_dtype(self, min, std::nullopt) != self.dtype()) {
         return cpu_fallback::Kernel<"clamp_min_", sig::clamp_min_>::call(self, min);
     }
+    if (self.numel() == 0) return self;
     if (self.is_contiguous()) {
         AclArgs args;
         const AclTensorRef selfr = args.tensor(self);
@@ -1130,9 +1249,11 @@ Tensor& clamp_min__kernel(Tensor& self, const Scalar& min) {
 
 Tensor& clamp_max__kernel(Tensor& self, const Scalar& max) {
     static const OpApi api("aclnnInplaceClampMax");
-    if (!clampable(self) || !api.valid()) {
+    if (!clampable(self) || !api.valid() || max.isComplex() ||
+        clamp_scalar_dtype(self, std::nullopt, max) != self.dtype()) {
         return cpu_fallback::Kernel<"clamp_max_", sig::clamp_max_>::call(self, max);
     }
+    if (self.numel() == 0) return self;
     if (self.is_contiguous()) {
         AclArgs args;
         const AclTensorRef selfr = args.tensor(self);
@@ -1210,7 +1331,7 @@ Tensor logaddexp_kernel(const Tensor& self, const Tensor& other) {
         return cpu_fallback::Kernel<"logaddexp", sig::logaddexp>::call(self, other);
     }
     const std::vector<int64_t> shape = broadcast_shapes(self.sizes().vec(), other.sizes().vec());
-    if (shape.empty() || shape.size() > kMaxAclDims) {
+    if (shape.size() > kMaxAclDims) {
         return cpu_fallback::Kernel<"logaddexp", sig::logaddexp>::call(self, other);
     }
     const int index = index_of(self.device());
@@ -1230,7 +1351,7 @@ Tensor logaddexp2_kernel(const Tensor& self, const Tensor& other) {
         return cpu_fallback::Kernel<"logaddexp2", sig::logaddexp2>::call(self, other);
     }
     const std::vector<int64_t> shape = broadcast_shapes(self.sizes().vec(), other.sizes().vec());
-    if (shape.empty() || shape.size() > kMaxAclDims) {
+    if (shape.size() > kMaxAclDims) {
         return cpu_fallback::Kernel<"logaddexp2", sig::logaddexp2>::call(self, other);
     }
     const int index = index_of(self.device());
@@ -1305,7 +1426,7 @@ std::optional<Tensor> pair_op(const Tensor& a, const Tensor& b, const OpApi& api
     const DType dtype = binary_result_dtype(a, b);
     if (!is_native_float(dtype)) return std::nullopt;
     const std::vector<int64_t> shape = broadcast_shapes(a.sizes(), b.sizes());
-    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    if (shape.size() > kMaxAclDims) return std::nullopt;
     const bool inplace = out.has_value();
     if (inplace && (!out->device().is_privateuse1() || out->dtype() != dtype ||
                     out->sizes().vec() != shape)) {
@@ -1338,7 +1459,7 @@ std::optional<Tensor> pair_self_ref(const Tensor& a, const Tensor& b, const OpAp
     const DType dtype = binary_result_dtype(a, b);
     if (dtype != a.dtype() || !is_native_float(dtype)) return std::nullopt;
     const std::vector<int64_t> shape = broadcast_shapes(a.sizes(), b.sizes());
-    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    if (shape.size() > kMaxAclDims) return std::nullopt;
     if (a.sizes().vec() != shape) return std::nullopt;
     const int index = index_of(a.device());
     if (a.numel() == 0) return a;
@@ -1451,7 +1572,7 @@ Tensor lerp_scalar_kernel(const Tensor& self, const Tensor& end, const Scalar& w
     }
     const int index = index_of(self.device());
     const std::vector<int64_t> shape = broadcast_shapes(self.sizes().vec(), end.sizes().vec());
-    if (shape.empty() || shape.size() > kMaxAclDims) {
+    if (shape.size() > kMaxAclDims) {
         return cpu_fallback::Kernel<"lerp", sig::lerp>::call(self, end, weight);
     }
     Tensor out = empty_on(shape, self.dtype(), index);
@@ -1476,7 +1597,7 @@ Tensor lerp_tensor_kernel(const Tensor& self, const Tensor& end, const Tensor& w
     const std::vector<int64_t> shape =
         broadcast_shapes(broadcast_shapes(self.sizes().vec(), end.sizes().vec()),
                          weight.sizes().vec());
-    if (shape.empty() || shape.size() > kMaxAclDims) {
+    if (shape.size() > kMaxAclDims) {
         return cpu_fallback::Kernel<"lerp.Tensor", sig::lerp__Tensor>::call(self, end, weight);
     }
     Tensor out = empty_on(shape, common, index);
@@ -1585,7 +1706,7 @@ std::optional<Tensor> triple_op(const Tensor& self, const Tensor& tensor1, const
     if (!is_native_float(dtype)) return std::nullopt;
     const std::vector<int64_t> shape =
         broadcast_shapes(self.sizes(), tensor1.sizes(), tensor2.sizes());
-    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    if (shape.size() > kMaxAclDims) return std::nullopt;
     const bool inplace = out.has_value();
     if (inplace && (!out->device().is_privateuse1() || out->dtype() != dtype ||
                     out->sizes().vec() != shape)) {
@@ -1630,7 +1751,7 @@ std::optional<Tensor> triple_self_ref(const Tensor& a, const Tensor& tensor1,
     if (dtype != a.dtype() || !is_native_float(dtype)) return std::nullopt;
     const std::vector<int64_t> shape =
         broadcast_shapes(a.sizes(), tensor1.sizes(), tensor2.sizes());
-    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    if (shape.size() > kMaxAclDims) return std::nullopt;
     if (a.sizes().vec() != shape) return std::nullopt;
     const int index = index_of(a.device());
     if (a.numel() == 0) return a;
@@ -1716,7 +1837,7 @@ std::optional<Tensor> bitwise_tensor(const Tensor& self, const Tensor& other, co
         return std::nullopt;
     }
     const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
-    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    if (shape.size() > kMaxAclDims) return std::nullopt;
     const int index = index_of(self.device());
     Tensor out = empty_on(shape, self.dtype(), index);
     if (out.numel() == 0) return out;
@@ -1911,7 +2032,7 @@ std::optional<Tensor> shift_tensor_kernel(const Tensor& self, const Tensor& othe
         return std::nullopt;
     }
     const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
-    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    if (shape.size() > kMaxAclDims) return std::nullopt;
     const int index = index_of(self.device());
     Tensor out = empty_on(shape, self.dtype(), index);
     if (out.numel() == 0) return out;
@@ -2030,7 +2151,7 @@ std::optional<Tensor> nan_aware_extreme(const Tensor& self, const Tensor& other,
         return std::nullopt;
     }
     const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
-    if (shape.empty() || shape.size() > kMaxAclDims) return std::nullopt;
+    if (shape.size() > kMaxAclDims) return std::nullopt;
     const int index = index_of(self.device());
     Tensor nan_other = empty_on(shape, DType::Bool, index);
     if (nan_other.numel() == 0) return std::nullopt;
@@ -2096,12 +2217,12 @@ Tensor& subtract__scalar_kernel(Tensor& self, const Scalar& other, const Scalar&
     return sub__scalar_kernel(self, other, alpha);
 }
 
-// ``divide`` and ``true_divide`` always produce a fractional result, which is
-// what div does for floating operands; an integral operand keeps the host
-// behaviour, where the promotion to a floating type happens.
+// ``divide`` and ``true_divide`` always produce a fractional result, which
+// ``div`` now computes on device for both floating and integral operands.
 bool true_division_operands(const Tensor& self, const Tensor& other) {
-    return self.device().is_privateuse1() && other.device().is_privateuse1() &&
-           is_native_float(self.dtype()) && is_native_float(other.dtype());
+    return (self.device().is_privateuse1() || is_host_scalar(self)) &&
+           (other.device().is_privateuse1() || is_host_scalar(other)) &&
+           (self.device().is_privateuse1() || other.device().is_privateuse1());
 }
 
 Tensor divide_tensor_kernel(const Tensor& self, const Tensor& other) {
@@ -2110,7 +2231,7 @@ Tensor divide_tensor_kernel(const Tensor& self, const Tensor& other) {
 }
 
 Tensor divide_scalar_kernel(const Tensor& self, const Scalar& other) {
-    if (self.device().is_privateuse1() && is_native_float(self.dtype())) {
+    if (self.device().is_privateuse1() && can_cast_device_dtype(self.dtype())) {
         return div_scalar_kernel(self, other);
     }
     return cpu_fallback::Kernel<"divide.Scalar", sig::divide__Scalar>::call(self, other);
@@ -2134,7 +2255,7 @@ Tensor true_divide_tensor_kernel(const Tensor& self, const Tensor& other) {
 }
 
 Tensor true_divide_scalar_kernel(const Tensor& self, const Scalar& other) {
-    if (self.device().is_privateuse1() && is_native_float(self.dtype())) {
+    if (self.device().is_privateuse1() && can_cast_device_dtype(self.dtype())) {
         return div_scalar_kernel(self, other);
     }
     return cpu_fallback::Kernel<"true_divide.Scalar", sig::true_divide__Scalar>::call(self, other);

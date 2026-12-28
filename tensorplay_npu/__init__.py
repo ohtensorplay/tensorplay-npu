@@ -251,6 +251,127 @@ def load(verbose: bool = False) -> None:
         from . import _stax_npu
 
         _stax_npu.register_stax_npu_backend()
+        _patch_optim_for_npu()
+
+
+def _patch_optim_for_npu() -> None:
+    """Register ``npu`` as a foreach/fused/capturable optimizer device and route
+    default NPU ``Adam``/``AdamW`` to single-kernel ``aclnnFusedAdamw``.
+    """
+    import functools
+
+    import tensorplay as tp
+    from tensorplay.optim import adam as _adam_mod
+    from tensorplay.optim import adamw as _adamw_mod
+    from tensorplay.optim import optimizer as _opt_mod
+    from tensorplay.utils import _foreach_utils
+
+    if getattr(_foreach_utils, "_npu_patched", False):
+        return
+    _foreach_utils._npu_patched = True
+
+    orig_foreach = _foreach_utils._get_foreach_kernels_supported_devices
+    orig_fused = _foreach_utils._get_fused_kernels_supported_devices
+    orig_capturable = _opt_mod._get_capturable_supported_devices
+
+    def _foreach_devices() -> list[str]:
+        devs = list(orig_foreach())
+        if "npu" not in devs:
+            devs.append("npu")
+        return devs
+
+    def _fused_devices() -> list[str]:
+        devs = list(orig_fused())
+        if "npu" not in devs:
+            devs.append("npu")
+        return devs
+
+    def _capturable_devices(supports_xla: bool = True) -> list[str]:
+        devs = list(orig_capturable(supports_xla))
+        if "npu" not in devs:
+            devs.append("npu")
+        return devs
+
+    _foreach_utils._get_foreach_kernels_supported_devices = _foreach_devices
+    _foreach_utils._get_fused_kernels_supported_devices = _fused_devices
+    _opt_mod._get_foreach_kernels_supported_devices = _foreach_devices
+    _opt_mod._get_fused_kernels_supported_devices = _fused_devices
+    _opt_mod._get_capturable_supported_devices = _capturable_devices
+    _adam_mod._get_capturable_supported_devices = _capturable_devices
+
+    try:
+        from tensorplay.optim import swa_utils as _swa_mod
+
+        _swa_mod._get_foreach_kernels_supported_devices = _foreach_devices
+    except Exception:
+        pass
+
+    orig_moments_dtype = _adam_mod._moments_dtype
+
+    def _npu_moments_dtype(param, group):
+        if param.device.type == "npu":
+            return param.dtype
+        return orig_moments_dtype(param, group)
+
+    _adam_mod._moments_dtype = _npu_moments_dtype
+
+    _native_dtypes = (tp.float32, tp.bfloat16, tp.float16)
+    orig_adam = _adam_mod.adam
+
+    @functools.wraps(orig_adam)
+    def _npu_adam(
+        params, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, state_steps,
+        foreach=None, capturable=False, differentiable=False, fused=None,
+        grad_scale=None, found_inf=None, has_complex=False,
+        decoupled_weight_decay=False, *, amsgrad, beta1, beta2, lr,
+        weight_decay, eps, maximize,
+    ):
+        if (
+            fused is None
+            and foreach is None
+            and not capturable
+            and not differentiable
+            and not has_complex
+            and not tp.compiler.is_compiling()
+            and params
+            and not isinstance(beta1, tp.Tensor)
+            and not isinstance(beta2, tp.Tensor)
+            and not isinstance(weight_decay, tp.Tensor)
+            and not isinstance(eps, tp.Tensor)
+            and all(
+                p.device.type == "npu"
+                and p.dtype in _native_dtypes
+                and g.device.type == "npu"
+                and g.dtype == p.dtype
+                and m.device.type == "npu"
+                and m.dtype == p.dtype
+                and v.device.type == "npu"
+                and v.dtype == p.dtype
+                for p, g, m, v in zip(params, grads, exp_avgs, exp_avg_sqs)
+            )
+            and (
+                not amsgrad
+                or all(
+                    mv.device.type == "npu" and mv.dtype == p.dtype
+                    for p, mv in zip(params, max_exp_avg_sqs)
+                )
+            )
+        ):
+            fused = True
+            foreach = False
+        return orig_adam(
+            params, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, state_steps,
+            foreach=foreach, capturable=capturable,
+            differentiable=differentiable, fused=fused,
+            grad_scale=grad_scale, found_inf=found_inf,
+            has_complex=has_complex,
+            decoupled_weight_decay=decoupled_weight_decay,
+            amsgrad=amsgrad, beta1=beta1, beta2=beta2, lr=lr,
+            weight_decay=weight_decay, eps=eps, maximize=maximize,
+        )
+
+    _adam_mod.adam = _npu_adam
+    _adamw_mod.adam = _npu_adam
 
 
 def set_host_call_counting(enabled: bool = True) -> None:

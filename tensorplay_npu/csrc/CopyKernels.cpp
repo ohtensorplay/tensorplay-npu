@@ -10,6 +10,7 @@
 #include "AscendPinnedAllocator.h"
 #include "AscendRuntime.h"
 #include "AscendTensor.h"
+#include "Context.h"
 #include "Dispatcher.h"
 #include "LocalDispatchKeySet.h"
 #include "tensorplay/ops/KernelSignatures.h"
@@ -147,12 +148,25 @@ void device_to_device(Tensor& self, const Tensor& src) {
 
 } // namespace
 
+DType infer_full_dtype(const Scalar& fill_value) {
+    if (fill_value.isBoolean()) return DType::Bool;
+    if (fill_value.isIntegral(false)) return DType::Int64;
+    if (fill_value.isComplex()) {
+        return globalContext().defaultDType() == DType::Float64 ? DType::ComplexDouble
+                                                                : DType::ComplexFloat;
+    }
+    return globalContext().defaultDType();
+}
+
 Tensor empty_kernel(const std::vector<int64_t>& size, std::optional<DType> dtype,
                     std::optional<Device> device, bool pin_memory) {
     TP_CHECK(!pin_memory, "NPU tensors cannot be pinned host memory");
     numel_of(size);
     const int index = device ? index_of(*device) : current_device();
-    return empty_on(size, dtype.value_or(DType::Float32), index);
+    const DType resolved = (!dtype.has_value() || *dtype == DType::Undefined)
+                               ? globalContext().defaultDType()
+                               : *dtype;
+    return empty_on(size, resolved, index);
 }
 
 Tensor empty_memory_format_kernel(const std::vector<int64_t>& size, std::optional<DType> dtype,
@@ -269,7 +283,8 @@ Tensor ones_kernel(const std::vector<int64_t>& size, std::optional<DType> dtype,
 
 Tensor full_kernel(const std::vector<int64_t>& size, const Scalar& fill_value, DType dtype,
                    std::optional<Device> device, bool pin_memory) {
-    Tensor out = empty_kernel(size, dtype, device, pin_memory);
+    const DType resolved = dtype == DType::Undefined ? infer_full_dtype(fill_value) : dtype;
+    Tensor out = empty_kernel(size, resolved, device, pin_memory);
     if (out.numel() > 0) fill_kernel(out, fill_value);
     return out;
 }

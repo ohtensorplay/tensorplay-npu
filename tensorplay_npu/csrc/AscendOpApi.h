@@ -326,6 +326,10 @@ inline void hash_arg(uint64_t& h, const char* v) {
 }
 
 inline void append_arg(std::string& buf, const AclTensorRef& t) {
+    if (t.ptr == nullptr) {
+        buf.append(",", 1);
+        return;
+    }
     buf.append(reinterpret_cast<const char*>(t.sizes), sizeof(int64_t) * t.ndim);
     buf.append(reinterpret_cast<const char*>(&t.dtype), sizeof(t.dtype));
     buf.append(",", 1);
@@ -415,13 +419,15 @@ const ExecCacheApi& exec_cache_api();
 template <typename A>
 inline void note_tensor_addr(const ExecCacheApi&, const A&) {}
 inline void note_tensor_addr(const ExecCacheApi& cache, const AclTensorRef& t) {
-    cache.add_tensor_addr(t.storage);
+    if (t.ptr != nullptr) cache.add_tensor_addr(t.storage);
 }
 inline void note_tensor_addr(const ExecCacheApi& cache, const AclMaybeTensorRef& t) {
-    if (t.defined) cache.add_tensor_addr(t.tensor.storage);
+    if (t.defined && t.tensor.ptr != nullptr) cache.add_tensor_addr(t.tensor.storage);
 }
 inline void note_tensor_addr(const ExecCacheApi& cache, const AclTensorListRef& l) {
-    for (int64_t i = 0; i < l.size; ++i) cache.add_tensor_addr(l.tensors[i].storage);
+    for (int64_t i = 0; i < l.size; ++i) {
+        if (l.tensors[i].ptr != nullptr) cache.add_tensor_addr(l.tensors[i].storage);
+    }
 }
 template <typename... A>
 inline void note_tensor_addrs(const ExecCacheApi& cache, A... args) {
@@ -721,13 +727,69 @@ inline bool pipeline_enabled() {
     return enabled;
 }
 
-// Opt-in testing knob for caching plans with workspace_size != 0 on CANN 9.2+.
+// Cache executors even when workspace_size != 0 on CANN 9.2+ (the workspace
+// pointer is supplied dynamically at Phase 2 and per-stream scratch drains on
+// growth).  Set ``TP_NPU_CACHE_WORKSPACE=0`` to disable.
 inline bool cache_workspace_enabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("TP_NPU_CACHE_WORKSPACE");
-        return env != nullptr && env[0] == '1';
+        return env == nullptr || env[0] != '0';
     }();
     return enabled;
+}
+
+inline uint64_t splitmix64_step(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+// CANN's PTA executor cache rejects keys larger than 4 KiB (hitting multi-tensor
+// ops such as aclnnFusedAdamw and aclnnForeach* when N > ~11..30).  When a key
+// exceeds 3800 bytes, fold it into a collision-proof 256-bit digest keyed with
+// the op name and original byte length (~60 bytes total).
+inline void compact_cache_key_if_needed(std::string& buf, const char* name) {
+    static constexpr size_t kMaxRawKeyBytes = 3800;
+    if (buf.size() <= kMaxRawKeyBytes) [[likely]] return;
+    const uint64_t orig_len = static_cast<uint64_t>(buf.size());
+    uint64_t h0 = 0x243f6a8885a308d3ull ^ orig_len;
+    uint64_t h1 = 0x13198a2e03707344ull ^ (orig_len * 0x9e3779b97f4a7c15ull);
+    uint64_t h2 = 0xa4093822299f31d0ull ^ (orig_len * 0xbf58476d1ce4e5b9ull);
+    uint64_t h3 = 0x082efa98ec4e6c89ull ^ (orig_len * 0x94d049bb133111ebull);
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(buf.data());
+    size_t i = 0;
+    for (; i + 8 <= buf.size(); i += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, p + i, sizeof(w));
+        h0 = splitmix64_step(h0 ^ w);
+        h1 = splitmix64_step(h1 ^ (w * 0x9e3779b97f4a7c15ull));
+        h2 = splitmix64_step(h2 ^ ((w << 17) | (w >> 47)));
+        h3 = splitmix64_step(h3 ^ ((w << 31) | (w >> 33)));
+    }
+    if (i < buf.size()) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, p + i, buf.size() - i);
+        h0 = splitmix64_step(h0 ^ tail);
+        h1 = splitmix64_step(h1 ^ (tail * 0x9e3779b97f4a7c15ull));
+        h2 = splitmix64_step(h2 ^ ((tail << 17) | (tail >> 47)));
+        h3 = splitmix64_step(h3 ^ ((tail << 31) | (tail >> 33)));
+    }
+    // Final cross-lane avalanche.
+    h0 = splitmix64_step(h0 ^ h2);
+    h1 = splitmix64_step(h1 ^ h3);
+    h2 = splitmix64_step(h2 ^ h1);
+    h3 = splitmix64_step(h3 ^ h0);
+
+    buf.clear();
+    buf.append(name);
+    buf.push_back('\0');
+    buf.push_back(static_cast<char>(0xFF));
+    buf.append(reinterpret_cast<const char*>(&orig_len), sizeof(orig_len));
+    buf.append(reinterpret_cast<const char*>(&h0), sizeof(h0));
+    buf.append(reinterpret_cast<const char*>(&h1), sizeof(h1));
+    buf.append(reinterpret_cast<const char*>(&h2), sizeof(h2));
+    buf.append(reinterpret_cast<const char*>(&h3), sizeof(h3));
 }
 
 // Opt-in launch tracing (TP_NPU_TRACE=1).
@@ -832,7 +894,8 @@ public:
         const bool cacheable =
             !capturing && cacheable_ &&
             (allow_ws_cache || !needs_workspace_.load(std::memory_order_relaxed)) &&
-            cache_misses_.load(std::memory_order_relaxed) < kCacheMissBudget &&
+            (ever_hit_.load(std::memory_order_relaxed) ||
+             cache_misses_.load(std::memory_order_relaxed) < kUnprovenMissBudget) &&
             cache.find != nullptr && cache.init != nullptr &&
             cache.set_key != nullptr && cache.add_tensor_addr != nullptr;
         uint64_t workspace_size = 0;
@@ -850,6 +913,7 @@ public:
             detail::append_arg(cache_buf, static_cast<uint64_t>(index));
             detail::append_arg(cache_buf,
                                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stream)));
+            detail::compact_cache_key_if_needed(cache_buf, name_);
             detail::note_tensor_addrs(cache, args...);
             cache.set_key(reinterpret_cast<const uint8_t*>(cache_buf.data()), cache_buf.size());
             executor = cache.find(reinterpret_cast<const uint8_t*>(cache_buf.data()),
@@ -860,7 +924,15 @@ public:
         }
         if (trace) [[unlikely]] detail::trace_now(&t_cache);
         const bool cache_hit = executor != nullptr;
-        if (cacheable && !cache_hit) cache_misses_.fetch_add(1, std::memory_order_relaxed);
+        if (cacheable) {
+            if (cache_hit) {
+                if (!ever_hit_.load(std::memory_order_relaxed)) {
+                    ever_hit_.store(true, std::memory_order_relaxed);
+                }
+            } else if (!ever_hit_.load(std::memory_order_relaxed)) {
+                cache_misses_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         struct Release {
             const detail::ExecCacheApi* cache;
             bool live;
@@ -1010,11 +1082,12 @@ public:
     }
 
 private:
-    static constexpr int kCacheMissBudget = 4;
+    static constexpr int kUnprovenMissBudget = 512;
     const char* name_;
     void* get_workspace_ = nullptr;
     void* execute_ = nullptr;
     bool cacheable_ = false;
+    mutable std::atomic<bool> ever_hit_{false};
     mutable std::atomic<int> cache_misses_{0};
     mutable std::atomic<bool> needs_workspace_{false};
 };

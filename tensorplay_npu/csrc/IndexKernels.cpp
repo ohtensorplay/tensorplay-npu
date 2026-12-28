@@ -13,6 +13,7 @@
 #include "AscendTensor.h"
 #include "CpuFallback.h"
 #include "Dispatcher.h"
+#include "TypePromotion.h"
 #include "Utils.h"
 #include "tensorplay/ops/KernelSignatures.h"
 
@@ -1028,8 +1029,8 @@ Tensor argsort_kernel(const Tensor& self, int64_t dim, bool descending) {
 
 // ``cat`` takes a variable number of operands through ``aclTensorList``.  A
 // one-element zero-width operand contributes nothing; the device operator
-// rejects a zero-width element, so those operands are skipped here.  Every operand must agree in type and
-// rank, as the host kernel requires.
+// rejects a zero-width element, so those operands are skipped here.  Mixed
+// dtypes are promoted on-device so AMP workloads never bounce to CPU.
 Tensor cat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     static const OpApi api("aclnnCat");
     bool native = api.valid() && !tensors.empty();
@@ -1038,20 +1039,27 @@ Tensor cat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     }
     if (!native) return cpu_fallback::Kernel<"cat", sig::cat>::call(tensors, dim);
 
+    DType dtype = tensors[0].dtype();
+    for (const Tensor& t : tensors) {
+        dtype = promoteTypes(dtype, t.dtype());
+    }
+    aclDataType acl_dt = ACL_DT_UNDEFINED;
+    if (!acl_dtype_of(dtype, &acl_dt)) {
+        return cpu_fallback::Kernel<"cat", sig::cat>::call(tensors, dim);
+    }
+
     std::vector<Tensor> operands;
     operands.reserve(tensors.size());
     for (const Tensor& t : tensors) {
         if (t.dim() == 1 && t.sizes()[0] == 0) continue;
-        if (t.dim() == 0 || t.dtype() != tensors[0].dtype()) {
+        if (t.dim() == 0) {
             return cpu_fallback::Kernel<"cat", sig::cat>::call(tensors, dim);
         }
         operands.push_back(t);
     }
     if (operands.empty()) {
-        // Every operand was a zero-length vector: the result is the same
-        // zero-length vector of the first operand's type.
         const int index = index_of(tensors[0].device());
-        return empty_on({0}, tensors[0].dtype(), index);
+        return empty_on({0}, dtype, index);
     }
 
     const int64_t rank = operands[0].dim();
@@ -1075,10 +1083,11 @@ Tensor cat_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     shape[static_cast<size_t>(axis)] = width;
 
     const int index = index_of(operands[0].device());
-    const DType dtype = operands[0].dtype();
     std::vector<Tensor> dense_operands;
     dense_operands.reserve(operands.size());
-    for (const Tensor& t : operands) dense_operands.push_back(dense(t));
+    for (const Tensor& t : operands) {
+        dense_operands.push_back(dense(t.dtype() == dtype ? t : cast_on_device(t, dtype)));
+    }
     Tensor out = empty_on(shape, dtype, index);
     if (out.numel() == 0) return out;
     AclArgs args;
@@ -1169,6 +1178,151 @@ Tensor& index_add_inplace_kernel(Tensor& self, int64_t dim, const Tensor& index,
     const AclTensorRef srcr = args.tensor(src);
     api.run(i, sr_, axis, ir, srcr, args.scalar(Scalar(1), self.dtype()), sr_);
     return self;
+}
+
+// -- index.Tensor (advanced integer indexing via aclnnIndex) ----------------
+
+bool index_tensor_operands(const Tensor& self,
+                           const std::vector<std::optional<Tensor>>& indices) {
+    if (!self.device().is_privateuse1() || self.dim() > kMaxAclDims ||
+        has_negative_stride(self)) {
+        return false;
+    }
+    aclDataType dt = ACL_DT_UNDEFINED;
+    if (!acl_dtype_of(self.dtype(), &dt)) return false;
+    if (indices.size() > static_cast<size_t>(self.dim())) return false;
+    for (const std::optional<Tensor>& index : indices) {
+        if (index.has_value() && index->defined()) {
+            if (!is_index_dtype(index->dtype()) || index->dim() > kMaxAclDims ||
+                has_negative_stride(*index)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::optional<Tensor> index_tensor_native(const Tensor& self,
+                                          const std::vector<std::optional<Tensor>>& indices) {
+    static const OpApi api("aclnnIndex");
+    if (!index_tensor_operands(self, indices) || !api.valid()) return std::nullopt;
+
+    const int dev = index_of(self.device());
+    int64_t last_defined = -1;
+    int64_t first_defined = -1;
+    int64_t defined_count = 0;
+    bool contiguous_subspace = true;
+    for (size_t i = 0; i < indices.size(); ++i) {
+        if (indices[i].has_value() && indices[i]->defined()) {
+            if (first_defined < 0) first_defined = static_cast<int64_t>(i);
+            if (last_defined >= 0 && static_cast<int64_t>(i) != last_defined + 1) {
+                contiguous_subspace = false;
+            }
+            last_defined = static_cast<int64_t>(i);
+            ++defined_count;
+        }
+    }
+    if (defined_count == 0) {
+        Tensor out = empty_on(self.sizes().vec(), self.dtype(), dev);
+        if (out.numel() > 0) strided_copy(out, self);
+        return out;
+    }
+
+    // Reorder non-adjacent indexed dims to the front (matching PyTorch/NumPy).
+    Tensor source = self;
+    std::vector<std::optional<Tensor>> work_indices = indices;
+    int64_t before = first_defined;
+    if (!contiguous_subspace) {
+        std::vector<int64_t> perm;
+        perm.reserve(static_cast<size_t>(self.dim()));
+        std::vector<std::optional<Tensor>> reordered;
+        reordered.reserve(static_cast<size_t>(defined_count));
+        for (size_t d = 0; d < indices.size(); ++d) {
+            if (indices[d].has_value() && indices[d]->defined()) {
+                perm.push_back(static_cast<int64_t>(d));
+                reordered.push_back(indices[d]);
+            }
+        }
+        for (int64_t d = 0; d < self.dim(); ++d) {
+            const bool is_def = static_cast<size_t>(d) < indices.size() &&
+                                indices[static_cast<size_t>(d)].has_value() &&
+                                indices[static_cast<size_t>(d)]->defined();
+            if (!is_def) perm.push_back(d);
+        }
+        source = self.permute(perm);
+        work_indices = std::move(reordered);
+        before = 0;
+        last_defined = defined_count - 1;
+    } else {
+        work_indices.resize(static_cast<size_t>(last_defined) + 1);
+    }
+
+    // Compute broadcast shape of all defined index tensors.
+    std::vector<int64_t> replacement;
+    bool has_rep = false;
+    for (const auto& opt : work_indices) {
+        if (!opt.has_value() || !opt->defined()) continue;
+        if (!has_rep) {
+            replacement = opt->sizes().vec();
+            has_rep = true;
+        } else {
+            replacement = broadcast_shapes(replacement, opt->sizes().vec());
+        }
+    }
+
+    std::vector<int64_t> out_shape = source.sizes().vec();
+    out_shape.erase(out_shape.begin() + before, out_shape.begin() + before + defined_count);
+    out_shape.insert(out_shape.begin() + before, replacement.begin(), replacement.end());
+    if (out_shape.size() > kMaxAclDims) return std::nullopt;
+
+    Tensor out = empty_on(out_shape, source.dtype(), dev);
+    if (out.numel() == 0) return out;
+
+    // Build aclTensorList with empty Int64 placeholders for leading None slices.
+    std::vector<Tensor> operands;
+    operands.reserve(work_indices.size());
+    for (const auto& opt : work_indices) {
+        if (opt.has_value() && opt->defined()) {
+            operands.push_back(dense(*opt));
+        } else {
+            operands.push_back(empty_on({0}, DType::Int64, dev));
+        }
+    }
+
+    const Tensor src_dense = dense(source);
+    AclArgs args;
+    const AclTensorRef srcr = args.tensor(src_dense);
+    const AclTensorListRef list = args.tensor_list(operands);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(dev, srcr, list, outr);
+    return out;
+}
+
+Tensor index_tensor_kernel(const Tensor& self,
+                           const std::vector<std::optional<Tensor>>& indices) {
+    if (auto r = index_tensor_native(self, indices)) return *r;
+    return cpu_fallback::Kernel<"index.Tensor", sig::index__Tensor>::call(self, indices);
+}
+
+Tensor& index_tensor_out_kernel(const Tensor& self,
+                                const std::vector<std::optional<Tensor>>& indices, Tensor& out) {
+    if (out.device().is_privateuse1()) {
+        if (auto r = index_tensor_native(self, indices)) {
+            if (out.sizes().vec() != r->sizes().vec()) {
+                out.resize_(r->sizes().vec());
+            }
+            if (out.numel() > 0) {
+                if (out.dtype() == r->dtype()) {
+                    strided_copy(out, *r);
+                } else {
+                    strided_copy(out, cast_on_device(*r, out.dtype()));
+                }
+            }
+            return out;
+        }
+    }
+    return cpu_fallback::Kernel<"index.Tensor_out", sig::index__Tensor_out>::call(self, indices,
+                                                                                  out);
 }
 
 // -- index_put --------------------------------------------------------------
@@ -1586,6 +1740,8 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUIndexKernels) {
     m.impl("take", static_cast<sig::take*>(&take_kernel));
     m.impl("index_copy", static_cast<sig::index_copy*>(&index_copy_kernel));
     m.impl("index_copy_", static_cast<sig::index_copy_*>(&index_copy__kernel));
+    m.impl("index.Tensor", static_cast<sig::index__Tensor*>(&index_tensor_kernel));
+    m.impl("index.Tensor_out", static_cast<sig::index__Tensor_out*>(&index_tensor_out_kernel));
     m.impl("index_put", static_cast<sig::index_put*>(&index_put_kernel));
     m.impl("index_put_", static_cast<sig::index_put_*>(&index_put__kernel));
     m.impl("_index_put_impl_", static_cast<sig::_index_put_impl_*>(&index_put_impl__kernel));
