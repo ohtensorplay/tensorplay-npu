@@ -1,8 +1,7 @@
 #pragma once
 
-// Ascend runtime glue: error checking, the per-device stream every kernel of
-// this backend is ordered on, the thread's current device, and a guard that
-// makes a device current for the length of a call.
+// Ascend runtime glue: error checking, per-device streams, thread-local device
+// state, direct dual-chip P2P transfers, ACLGraph capture tracking, and events.
 
 #include <cstddef>
 #include <cstdint>
@@ -20,7 +19,8 @@ namespace npu {
     do {                                                                       \
         const aclError tp_acl_status = (expr);                                 \
         TP_CHECK(tp_acl_status == ACL_SUCCESS, "Ascend runtime error: ",       \
-                 aclGetRecentErrMsg(), " (", #expr, ")");                      \
+                 aclGetRecentErrMsg(), " (", #expr, ", code=",                 \
+                 static_cast<int>(tp_acl_status), ")");                        \
     } while (0)
 
 // Number of visible Ascend devices (0 when the driver is absent).
@@ -47,6 +47,10 @@ private:
     int current_;
 };
 
+// Drain any pipelined aclnn launches queued for ``index`` so subsequent
+// direct runtime / Triton / HCCL / ACLGraph calls stay strictly ordered.
+void flush_launches(int index);
+
 // Streams.  Every device has a default stream, created on first use, and
 // each thread selects the stream its work is issued to; the selection starts
 // out as the device's default.  ``stream`` is that selected stream, so the
@@ -68,6 +72,34 @@ aclrtStream stream(int index);
 // Block until all work issued to the device has finished.
 void synchronize(int index);
 
+// ACLGraph capture tracking (fast-path zero-overhead when no capture is active).
+bool is_any_stream_capturing() noexcept;
+bool is_stream_capturing(int index, aclrtStream value);
+bool is_current_stream_capturing(int index);
+void notify_capture_begin(int index, aclrtStream value) noexcept;
+void notify_capture_end(int index, aclrtStream value) noexcept;
+
+// Temporarily relaxes the calling thread's ACLGraph capture mode (e.g. around
+// driver memory allocation into a graph-private MemPool).  Zero-cost no-op
+// when no stream capture is active in the process.
+class RelaxedCaptureGuard {
+public:
+    RelaxedCaptureGuard();
+    ~RelaxedCaptureGuard();
+    RelaxedCaptureGuard(const RelaxedCaptureGuard&) = delete;
+    RelaxedCaptureGuard& operator=(const RelaxedCaptureGuard&) = delete;
+
+private:
+    bool active_ = false;
+    aclmdlRICaptureMode prev_mode_ = ACL_MODEL_RI_CAPTURE_MODE_GLOBAL;
+};
+
+// Direct peer-to-peer (HCCS on Ascend A3) queries and cross-device copies.
+bool can_access_peer(int device, int peer_device);
+bool enable_peer_access(int device, int peer_device);
+void copy_between_devices(void* dst, int dst_index, const void* src, int src_index,
+                          size_t nbytes, bool non_blocking = false);
+
 // Byte copies between the host and a device, ordered on the device's stream;
 // they return once the bytes have landed.
 void copy_to_device(void* device_dst, const void* host_src, size_t nbytes, int index);
@@ -85,7 +117,7 @@ void memset_on_device(void* dst, int32_t value, size_t nbytes, int index);
 std::pair<size_t, size_t> memory_info(int index);
 
 // Name of the SoC this build of the runtime is running on, as the vendor
-// reports it (for example ``Ascend910B4``); empty when it cannot be read.
+// reports it (for example ``Ascend910_9382``); empty when it cannot be read.
 const char* device_name();
 
 // Device events: a timestamp recorded on the stream, for timing intervals.

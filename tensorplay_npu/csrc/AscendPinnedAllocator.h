@@ -23,5 +23,9 @@ void record_pinned_stream(int index, void* base);
 // Return every cached, unused pinned block to the runtime.
 void empty_pinned_cache();
 
+// Notify the pinned allocator that ``stream`` on ``index`` has been
+// synchronized and is about to be destroyed.
+void on_pinned_stream_destroyed(int index, void* stream);
+
 } // namespace npu
 } // namespace tensorplay

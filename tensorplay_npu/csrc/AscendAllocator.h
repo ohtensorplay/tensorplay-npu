@@ -1,11 +1,15 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "Allocator.h"
 
 namespace tensorplay {
 namespace npu {
+
+// Identifier of a graph / private memory pool (0 = default global pool).
+using MemPoolId = uint64_t;
 
 // One counter of the allocator's statistics: the value now, the highest it
 // has been, everything it has counted up over the process's life and the
@@ -35,7 +39,7 @@ struct Stat {
 
 // The metrics one memory pool reports.  A pool holds blocks of a size class:
 // small requests share fixed 2 MiB segments, large ones get a segment of
-// their own.
+// their own (or expandable VMM segments when enabled).
 struct PoolStats {
     Stat allocation;           // number of live blocks
     Stat segment;              // number of segments taken from the driver
@@ -65,13 +69,7 @@ struct MemoryStats {
 constexpr int kMemoryStatCount = 119;
 
 // Fills ``out`` with the device's statistics in a fixed order; the Python
-// binding maps the values to their names.  The order is, for each of
-// allocation, segment, active, inactive_split, allocated_bytes,
-// reserved_bytes, active_bytes, inactive_split_bytes and requested_bytes, the
-// pools all, small_pool and large_pool, and for each the current, peak,
-// accumulated and freed value; then num_alloc_retries, num_ooms and
-// max_split_size; then the same four values for oversize_allocations and
-// oversize_segments.
+// binding maps the values to their names.
 void write_memory_stats(int index, int64_t* out);
 
 // The backend's allocator (also registered for DeviceType::PrivateUse1).
@@ -80,13 +78,36 @@ Allocator* allocator();
 MemoryStats memory_stats(int index);
 void reset_peak_memory_stats(int index);
 void reset_accumulated_memory_stats(int index);
-// Return every cached, unused segment to the driver.
+// Return every cached, unused segment (not pinned by an active MemPool) to the driver.
 void empty_cache();
 
-// Record that the allocation based at ``base`` is used by the stream the
-// calling thread submits to on ``index``.  The block is then reused only
-// after that stream's work has drained.
+// Record that the allocation based at ``base`` is used by ``stream`` (or the
+// calling thread's current stream on ``index``).  The block is then reused
+// only after that stream's work has drained.
 void record_stream(int index, void* base);
+void record_stream_on(int index, void* base, void* stream);
+
+// Notify the allocator that ``stream`` on ``index`` has been synchronized and
+// is about to be destroyed, so deferred frees never record events on a stale
+// stream handle (e.g. arbitrary GC / interpreter-exit ordering).
+void on_stream_destroyed(int index, void* stream);
+
+// Private memory pools (used by ACLGraph capture and tp.npu.MemPool).
+MemPoolId next_mem_pool_id();
+void begin_allocate_to_pool(int index, MemPoolId pool_id);
+void end_allocate_to_pool(int index, MemPoolId pool_id);
+void release_mem_pool(int index, MemPoolId pool_id);
+int64_t mem_pool_use_count(int index, MemPoolId pool_id);
+MemPoolId current_mem_pool(int index);
+
+// True when expandable VMM segments (TP_NPU_ALLOC_CONF=expandable_segments:True)
+// are enabled.
+bool expandable_segments_enabled();
+
+// Raw caching-allocator blocks for workspaces and Triton-Ascend scratch buffers.
+// Honors the calling thread's current stream and active MemPool.
+void* raw_alloc(size_t nbytes, int index);
+void raw_delete(void* ptr);
 
 } // namespace npu
 } // namespace tensorplay

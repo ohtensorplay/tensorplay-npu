@@ -88,14 +88,49 @@ void device_to_host(Tensor& self, const Tensor& src, bool non_blocking) {
 }
 
 void device_to_device(Tensor& self, const Tensor& src) {
-    const int index = index_of(self.device());
-    if (index_of(src.device()) != index) {
-        host_to_device(self, to_host_dense(src), false);
+    const int dst_index = index_of(self.device());
+    const int src_index = index_of(src.device());
+    if (src_index != dst_index) {
+        // Direct cross-device P2P DMA (HCCS on Ascend A3) without CPU bounce.
+        Tensor source = src;
+        if (source.sizes().vec() != self.sizes().vec()) {
+            source = source.expand(self.sizes().vec());
+        }
+        if (source.dtype() != self.dtype()) {
+            source = cast_on_device(source, self.dtype());
+        }
+        if (!source.is_contiguous()) {
+            source = contiguous_on_device(source);
+        }
+        const size_t nbytes = static_cast<size_t>(self.numel()) * elementSize(self.dtype());
+        if (self.is_contiguous()) {
+            copy_between_devices(bytes_of(self), dst_index, bytes_of(source), src_index, nbytes);
+            return;
+        }
+        Tensor staging = empty_on(self.sizes().vec(), self.dtype(), dst_index);
+        copy_between_devices(bytes_of(staging), dst_index, bytes_of(source), src_index, nbytes);
+        strided_copy(self, staging);
         return;
     }
     Tensor source = src;
     if (source.sizes().vec() != self.sizes().vec()) source = source.expand(self.sizes().vec());
     if (source.dtype() == self.dtype()) {
+        // On Ascend A3/910C, AI Core vector copy (aclnnInplaceCopy) reaches
+        // ~1 TB/s HBM bandwidth (~2x faster than SDMA aclrtMemcpyAsync) for
+        // large contiguous buffers, while SDMA stays faster for small buffers.
+        constexpr size_t kAiCoreCopyThreshold = size_t(1) << 20;  // 1 MiB
+        const size_t nbytes = static_cast<size_t>(self.numel()) * elementSize(self.dtype());
+        if (nbytes >= kAiCoreCopyThreshold && self.is_contiguous() && source.is_contiguous() &&
+            self.dim() <= kMaxAclDims && source.dim() <= kMaxAclDims) {
+            static const OpApi copy_api("aclnnInplaceCopy");
+            if (copy_api.valid()) {
+                AclArgs args;
+                const AclTensorRef dst_ref = args.tensor(self);
+                const AclTensorRef src_ref = args.tensor(source);
+                copy_api.run(dst_index, dst_ref, src_ref);
+                return;
+            }
+        }
         strided_copy(self, source);
         return;
     }

@@ -1,10 +1,11 @@
-"""``tensorplay.npu``: device management, streams and memory statistics."""
+"""``tensorplay.npu``: devices, streams, events, ACLGraph, MemPool, P2P, and memory stats."""
 
 from __future__ import annotations
 
 import collections
 import contextlib
 import ctypes
+import sys
 
 import tensorplay as tp
 
@@ -12,9 +13,13 @@ from . import _library
 
 __all__ = [
     "Event",
+    "Graph",
+    "MemPool",
+    "NPUGraph",
     "Stream",
     "caching_allocator_alloc",
     "caching_allocator_delete",
+    "can_device_access_peer",
     "current_device",
     "current_stream",
     "default_stream",
@@ -24,7 +29,10 @@ __all__ = [
     "empty_pinned_cache",
     "get_allocator_backend",
     "get_device_name",
+    "graph",
+    "graph_pool_handle",
     "is_available",
+    "is_current_stream_capturing",
     "is_initialized",
     "max_memory_allocated",
     "max_memory_reserved",
@@ -40,7 +48,15 @@ __all__ = [
     "set_stream",
     "stream",
     "synchronize",
+    "use_mem_pool",
 ]
+
+
+def _check_status(status: int, action: str) -> None:
+    if status != 0:
+        raw = _library().tp_npu_last_error()
+        detail = raw.decode("utf-8", "replace") if raw else "unknown NPU runtime error"
+        raise RuntimeError(f"{action} failed: {detail}")
 
 
 def is_available() -> bool:
@@ -87,18 +103,15 @@ def synchronize(device=None) -> None:
     tp._C._privateuse1_synchronize(_index(device))
 
 
+def can_device_access_peer(device, peer_device) -> bool:
+    """Whether ``device`` can directly access memory on ``peer_device`` via P2P (HCCS)."""
+    return bool(
+        _library().tp_npu_can_device_access_peer(_index(device), _index(peer_device))
+    )
+
+
 class Stream:
-    """A linear sequence of work on one device.
-
-    Work submitted to a stream runs in the order it was submitted; two streams
-    have no order between them unless an event ties them together.  Every
-    thread starts on its device's default stream, so kernels, copies and
-    allocator reuse stay in program order until a caller selects another one.
-
-    Arguments:
-        device: the device the stream belongs to; the current device when
-            ``None`` or a negative index.
-    """
+    """A linear sequence of work on one Ascend NPU device."""
 
     __slots__ = ("_handle", "_device", "_owned")
 
@@ -124,7 +137,7 @@ class Stream:
         """Raw ``aclrtStream`` handle."""
         return self._handle
 
-    # The name a generic stream consumer looks for.
+    # Generic accelerator stream alias.
     cuda_stream = npu_stream
 
     @property
@@ -150,11 +163,7 @@ class Stream:
         event.wait(self)
 
     def wait_stream(self, stream: "Stream") -> None:
-        """Make every later work item on this stream wait for ``stream``.
-
-        Only work already submitted to ``stream`` when this returns matters;
-        the call itself does not wait.
-        """
+        """Make every later work item on this stream wait for ``stream``."""
         self.wait_event(stream.record_event())
 
     def record_event(self, event: "Event | None" = None) -> "Event":
@@ -183,11 +192,13 @@ class Stream:
 
     def __del__(self) -> None:
         if getattr(self, "_owned", False) and getattr(self, "_handle", 0):
+            self._owned = False
+            if sys.is_finalizing():
+                return
             try:
                 _library().tp_npu_stream_destroy(self._handle, self._device)
             except Exception:
                 pass
-            self._owned = False
 
 
 def _as_stream(value) -> Stream:
@@ -196,6 +207,19 @@ def _as_stream(value) -> Stream:
     if isinstance(value, int):
         return Stream._wrap(value, current_device(), False)
     raise TypeError(f"expected a Stream, got {type(value).__name__}")
+
+
+def _stream_handle(value) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, Stream):
+        return value.npu_stream
+    if isinstance(value, int):
+        return int(value)
+    handle = getattr(value, "npu_stream", getattr(value, "cuda_stream", None))
+    if handle is not None:
+        return int(handle)
+    raise TypeError(f"expected a Stream, int, or None; got {type(value).__name__}")
 
 
 def default_stream(device=None) -> Stream:
@@ -223,19 +247,15 @@ def set_stream(stream) -> None:
 
 
 def record_stream(tensor, stream=None) -> None:
-    """Mark a tensor's storage as used by ``stream``.
-
-    The allocator keeps one free list per stream, so a block freed on one
-    stream is not reused by work on another until that work drains.  A tensor
-    handed to a second stream must be recorded on it first.  ``stream``
-    defaults to the calling thread's current stream.
-    """
+    """Mark a tensor's storage as used by ``stream``."""
     device = tensor.device
     if device.type != "npu":
         raise TypeError(f"record_stream() expects an npu tensor, got {device.type}")
     value = current_stream(device) if stream is None else _as_stream(stream)
     base = int(tensor.data_ptr()) - int(tensor.storage_offset()) * int(tensor.element_size())
-    _library().tp_npu_record_stream(ctypes.c_void_p(base), value.device_index)
+    _library().tp_npu_record_stream_on(
+        ctypes.c_void_p(base), value.device_index, value.npu_stream
+    )
 
 
 @contextlib.contextmanager
@@ -251,29 +271,23 @@ def stream(stream):
 
 
 def get_device_name(device=None) -> str:
-    """SoC name the driver reports for the device, e.g. ``Ascend910B4``."""
+    """SoC name the driver reports for the device, e.g. ``Ascend910_9382``."""
     _index(device)
     name = _library().tp_npu_device_name()
     return name.decode() if isinstance(name, bytes) else str(name)
 
 
 class Event:
-    """A marker recorded on a stream, used to order streams and to time work.
-
-    Recording returns immediately; a stream that waits for the event only
-    orders later work behind it.  The interval between two events is the time
-    the work between them took on the device.
-
-    Arguments:
-        enable_timing: every event this runtime creates carries a timestamp.
-        blocking: makes :meth:`synchronize` a blocking wait for the host.
-        interprocess: accepted for interface compatibility; ignored.
-    """
+    """A marker recorded on a stream, used to order streams and to time work."""
 
     __slots__ = ("_handle", "_device")
 
-    def __init__(self, enable_timing: bool = False, blocking: bool = False,
-                 interprocess: bool = False) -> None:
+    def __init__(
+        self,
+        enable_timing: bool = False,
+        blocking: bool = False,
+        interprocess: bool = False,
+    ) -> None:
         del enable_timing, interprocess
         self._handle = int(_library().tp_npu_event_create(1 if blocking else 0))
         self._device = current_device()
@@ -293,11 +307,7 @@ class Event:
             )
 
     def wait(self, stream: "Stream | None" = None) -> None:
-        """Make later work wait for this event.
-
-        With no stream the host waits (this returns once the event is
-        complete); with one, only later work on that stream is ordered.
-        """
+        """Make later work wait for this event."""
         if stream is None:
             self.synchronize()
             return
@@ -321,12 +331,272 @@ class Event:
     def __del__(self) -> None:
         handle = getattr(self, "_handle", 0)
         if handle:
+            self._handle = 0
+            if sys.is_finalizing():
+                return
             try:
                 _library().tp_npu_event_destroy(handle)
             except Exception:
                 pass
-            self._handle = 0
 
+
+# ---------------------------------------------------------------------------
+# Private memory pools & native ACLGraph (aclmdlRI)
+# ---------------------------------------------------------------------------
+
+
+def graph_pool_handle(device=None) -> tuple[int, int]:
+    """Return an opaque ``(pool_id, device_index)`` handle for sharing a graph pool."""
+    pool_id = int(_library().tp_npu_next_mem_pool_id())
+    return (pool_id, _index(device))
+
+
+class MemPool:
+    """Private memory pool managed by the Ascend caching allocator.
+
+    Allocations routed into a ``MemPool`` (either via :func:`use_mem_pool` or
+    ``NPUGraph`` capture) stay isolated from the default global pool so tensors
+    captured inside an ACLGraph are never overwritten by non-graph streams.
+    """
+
+    def __init__(
+        self,
+        allocator=None,
+        use_on_oom: bool = False,
+        no_split: bool = False,
+        device=None,
+    ) -> None:
+        self._allocator = allocator
+        self._use_on_oom = bool(use_on_oom)
+        self._no_split = bool(no_split)
+        self._device = _index(device)
+        self._pool_id = int(_library().tp_npu_next_mem_pool_id())
+
+    @property
+    def id(self) -> tuple[int, int]:
+        """``(pool_id, device_index)`` identifier of this pool."""
+        return (self._pool_id, self._device)
+
+    @property
+    def allocator(self):
+        return self._allocator
+
+    def use_count(self) -> int:
+        """Active reference count of this pool."""
+        return int(_library().tp_npu_mem_pool_use_count(self._device, self._pool_id))
+
+    def __repr__(self) -> str:
+        return f"<tensorplay.npu.MemPool id={self._pool_id} device=npu:{self._device}>"
+
+
+@contextlib.contextmanager
+def use_mem_pool(pool: MemPool, device=None):
+    """Route current-thread NPU allocations to ``pool`` within the block."""
+    pool_id, pool_device = _resolve_pool_pair(pool, device)
+    if pool_id == 0:
+        raise ValueError("use_mem_pool() requires a valid MemPool or pool handle")
+    lib = _library()
+    _check_status(
+        lib.tp_npu_begin_allocate_to_pool(pool_device, pool_id),
+        "begin_allocate_to_pool",
+    )
+    try:
+        yield
+    finally:
+        lib.tp_npu_end_allocate_to_pool(pool_device, pool_id)
+        lib.tp_npu_release_mem_pool(pool_device, pool_id)
+
+
+def _resolve_pool_pair(pool, device=None) -> tuple[int, int]:
+    dev = _index(device)
+    if pool is None:
+        return (0, dev)
+    if isinstance(pool, NPUGraph):
+        return pool.pool()
+    if isinstance(pool, MemPool):
+        return pool.id
+    if isinstance(pool, int):
+        return (int(pool), dev)
+    if isinstance(pool, (tuple, list)) and len(pool) >= 1 and isinstance(pool[0], int):
+        pool_dev = int(pool[1]) if len(pool) >= 2 and isinstance(pool[1], int) else dev
+        return (int(pool[0]), pool_dev)
+    pool_attr = getattr(pool, "pool", None)
+    if callable(pool_attr):
+        return _resolve_pool_pair(pool_attr(), device)
+    id_attr = getattr(pool, "id", None)
+    if isinstance(id_attr, (tuple, list)) and len(id_attr) >= 1 and isinstance(id_attr[0], int):
+        pool_dev = int(id_attr[1]) if len(id_attr) >= 2 and isinstance(id_attr[1], int) else dev
+        return (int(id_attr[0]), pool_dev)
+    raise TypeError(
+        "pool must be None, a pool handle from graph_pool_handle(), a MemPool, "
+        f"or another NPUGraph; got {type(pool).__name__}"
+    )
+
+
+def _resolve_pool_id(pool) -> int:
+    return _resolve_pool_pair(pool)[0]
+
+
+def is_current_stream_capturing(device=None) -> bool:
+    """Return True if ACLGraph capture is active on the current stream."""
+    return bool(_library().tp_npu_is_current_stream_capturing(_index(device)))
+
+
+class NPUGraph:
+    """Native CANN 9.2+ ACLGraph (``aclmdlRI``) capture and replay wrapper.
+
+    Compatible with both ``tp.npu.NPUGraph`` and ``tp.accelerator.Graph``.
+    """
+
+    def __init__(self) -> None:
+        handle = int(_library().tp_npu_graph_create())
+        if not handle:
+            _check_status(1, "NPUGraph create")
+        self._handle = handle
+
+    def capture_begin(
+        self,
+        pool=None,
+        capture_error_mode: str = "global",
+        stream=None,
+    ) -> None:
+        """Begin ACLGraph capture on ``stream`` (or current stream if ``None``)."""
+        pool_id = _resolve_pool_id(pool)
+        mode_bytes = str(capture_error_mode).encode("utf-8")
+        stream_h = _stream_handle(stream)
+        _check_status(
+            _library().tp_npu_graph_capture_begin(
+                self._handle, pool_id, mode_bytes, stream_h
+            ),
+            "NPUGraph.capture_begin",
+        )
+
+    def capture_end(self) -> None:
+        """Finish ACLGraph capture and compile the ``aclmdlRI`` executable."""
+        _check_status(
+            _library().tp_npu_graph_capture_end(self._handle),
+            "NPUGraph.capture_end",
+        )
+
+    def instantiate(self) -> None:
+        """Verify the captured executable is ready (eagerly built at ``capture_end``)."""
+        _check_status(
+            _library().tp_npu_graph_instantiate(self._handle),
+            "NPUGraph.instantiate",
+        )
+
+    def replay(self, stream=None) -> None:
+        """Replay the captured ACLGraph on ``stream`` (or the current stream)."""
+        stream_h = _stream_handle(stream)
+        _check_status(
+            _library().tp_npu_graph_replay(self._handle, stream_h),
+            "NPUGraph.replay",
+        )
+
+    def update(self) -> None:
+        """Invoke ``aclmdlRIUpdate`` on the captured graph."""
+        _check_status(
+            _library().tp_npu_graph_update(self._handle),
+            "NPUGraph.update",
+        )
+
+    def reset(self) -> None:
+        """Destroy the captured ``aclmdlRI`` and release its memory pool reference."""
+        handle = getattr(self, "_handle", 0)
+        if not handle:
+            return
+        _check_status(_library().tp_npu_graph_reset(handle), "NPUGraph.reset")
+
+    def pool(self) -> tuple[int, int]:
+        """Opaque ``(pool_id, device_index)`` of this graph's private memory pool."""
+        lib = _library()
+        pid = int(lib.tp_npu_graph_pool_id(self._handle))
+        dev = int(lib.tp_npu_graph_device(self._handle))
+        if dev < 0:
+            dev = current_device()
+        return (pid, dev)
+
+    @property
+    def pool_id(self) -> int:
+        """Numeric allocator pool id this graph captured into."""
+        return int(_library().tp_npu_graph_pool_id(self._handle))
+
+    def enable_debug_mode(self) -> None:
+        """Enable verbose JSON graph dump diagnostics."""
+        _check_status(
+            _library().tp_npu_graph_enable_debug_mode(self._handle),
+            "NPUGraph.enable_debug_mode",
+        )
+
+    def debug_dump(self, debug_path: str, verbose: bool = False) -> None:
+        """Dump captured ACLGraph task structure as JSON to ``debug_path``."""
+        _check_status(
+            _library().tp_npu_graph_debug_dump(
+                self._handle, str(debug_path).encode("utf-8"), 1 if verbose else 0
+            ),
+            "NPUGraph.debug_dump",
+        )
+
+    def __del__(self) -> None:
+        handle = getattr(self, "_handle", 0)
+        if handle:
+            self._handle = 0
+            if sys.is_finalizing():
+                return
+            try:
+                _library().tp_npu_graph_destroy(handle)
+            except Exception:
+                pass
+
+
+# Alias required so ``tp.accelerator.Graph()`` resolves automatically on NPU.
+Graph = NPUGraph
+
+
+@contextlib.contextmanager
+def graph(
+    npu_graph: NPUGraph,
+    pool=None,
+    stream: Stream | int | None = None,
+    capture_error_mode: str = "global",
+):
+    """Context manager that captures NPU operations into ``npu_graph``.
+
+    If ``stream`` is provided, switches the current stream to ``stream`` for
+    the duration of the capture and restores the previous stream on exit.
+    """
+    if not isinstance(npu_graph, NPUGraph):
+        raise TypeError(
+            f"npu_graph must be a tensorplay.npu.NPUGraph; got {type(npu_graph).__name__}"
+        )
+    if stream is not None:
+        capture_stream = _as_stream(stream)
+        previous = current_stream(capture_stream.device_index)
+        set_stream(capture_stream)
+        switched = True
+    else:
+        capture_stream = current_stream()
+        previous = None
+        switched = False
+
+    try:
+        npu_graph.capture_begin(
+            pool=pool,
+            capture_error_mode=capture_error_mode,
+            stream=capture_stream,
+        )
+        try:
+            yield npu_graph
+        finally:
+            npu_graph.capture_end()
+    finally:
+        if switched and previous is not None:
+            set_stream(previous)
+
+
+# ---------------------------------------------------------------------------
+# Memory statistics & caching allocator helpers
+# ---------------------------------------------------------------------------
 
 _STAT_FAMILIES = (
     "allocation",
@@ -376,11 +646,7 @@ def memory_stats_as_nested_dict(device=None) -> dict:
 
 
 def memory_stats(device=None) -> dict:
-    """Allocator statistics of a device as a flat mapping.
-
-    The keys are dotted paths such as ``"allocated_bytes.all.current"``; the
-    nested form is :func:`memory_stats_as_nested_dict`.
-    """
+    """Allocator statistics of a device as a flat mapping."""
     flat: dict = {}
 
     def flatten(prefix: str, value) -> None:
@@ -419,7 +685,9 @@ def reset_accumulated_memory_stats(device=None) -> None:
 
 
 def get_allocator_backend() -> str:
-    """Name of the allocator behind the device; this backend is ``native``."""
+    """Name of the allocator behind the device (``native`` or ``native_vmm``)."""
+    if int(_library().tp_npu_expandable_segments_enabled()):
+        return "native_vmm"
     return "native"
 
 
@@ -439,21 +707,24 @@ def mem_get_info(device=None) -> tuple[int, int]:
 
 
 def caching_allocator_alloc(size: int, device=None, stream=None) -> int:
-    """Raw allocator block of ``size`` bytes, returned as a pointer value.
+    """Raw caching-allocator block of ``size`` bytes, returned as a pointer value.
 
-    The block is not a tensor; release it with :func:`caching_allocator_delete`.
+    Backed directly by ``tp_npu_raw_alloc`` so it honors active ``MemPool``s
+    and avoids Python tensor wrapper overhead.  Release with
+    :func:`caching_allocator_delete`.
     """
-    del stream  # the block belongs to the caller until it is deleted
-    index = _index(device)
-    block = tp.empty(size, dtype=tp.uint8, device=f"npu:{index}")
-    pointer = int(block.data_ptr())
-    _RAW_BLOCKS[pointer] = block
-    return pointer
+    del stream
+    nbytes = int(size)
+    if nbytes <= 0:
+        return 0
+    ptr = _library().tp_npu_raw_alloc(nbytes, _index(device))
+    if not ptr:
+        _check_status(1, "caching_allocator_alloc")
+    return int(ptr)
 
 
 def caching_allocator_delete(pointer: int) -> None:
-    """Release a block returned by :func:`caching_allocator_alloc`."""
-    _RAW_BLOCKS.pop(int(pointer), None)
-
-
-_RAW_BLOCKS: dict[int, object] = {}
+    """Release a raw block returned by :func:`caching_allocator_alloc`."""
+    addr = int(pointer)
+    if addr:
+        _library().tp_npu_raw_delete(ctypes.c_void_p(addr))

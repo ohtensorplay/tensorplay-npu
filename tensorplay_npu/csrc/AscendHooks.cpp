@@ -1,28 +1,18 @@
-// Device-level hooks for the Ascend slot: device count, current device,
-// synchronization, byte copies and memory information.
+// Device-level hooks for the Ascend PrivateUse1 backend targeting TensorPlay
+// StableABI v1.0 cleanly (zero pre-StableABI legacy code).
 
 #include <cstring>
 #include <exception>
-#include <memory>
 
 #include "AscendAllocator.h"
 #include "AscendPinnedAllocator.h"
 #include "AscendRuntime.h"
-
-#if __has_include("tensorplay/stable/c_api.h")
 #include "tensorplay/stable/c_api.h"
-#define TP_NPU_USE_STABLE_ABI 1
-#else
-#include "PrivateUse1Hooks.h"
-#define TP_NPU_USE_STABLE_ABI 0
-#endif
 
 namespace tensorplay {
 namespace npu {
 
 namespace {
-
-#if TP_NPU_USE_STABLE_ABI
 
 int32_t stable_is_available(void*) { return npu::device_count() > 0 ? 1 : 0; }
 int64_t stable_device_count(void*) { return npu::device_count(); }
@@ -68,11 +58,10 @@ TP_Status stable_copy_bytes(void*, void* dst, TP_Device dst_device, const void* 
             const int src_index = stable_index_of(src_device);
             if (dst_index == src_index) {
                 copy_on_device(dst, src, nbytes, dst_index);
-                return TP_OK;
+            } else {
+                // Direct P2P (HCCS on Ascend A3) with automatic host fallback.
+                copy_between_devices(dst, dst_index, src, src_index, nbytes);
             }
-            std::unique_ptr<char[]> bounce(new char[nbytes]);
-            copy_to_host(bounce.get(), src, nbytes, src_index);
-            copy_to_device(dst, bounce.get(), nbytes, dst_index);
         } else if (dst_npu) {
             copy_to_device(dst, src, nbytes, stable_index_of(dst_device));
         } else if (src_npu) {
@@ -168,63 +157,6 @@ struct AscendStableHooksRegistrar {
 };
 
 AscendStableHooksRegistrar g_hooks_registrar;
-
-#else
-
-struct AscendHooks final : PrivateUse1HooksInterface {
-    bool is_available() const override { return device_count() > 0; }
-    int64_t device_count() const override { return npu::device_count(); }
-    int64_t current_device() const override { return npu::current_device(); }
-    void set_device(int64_t index) const override { npu::set_device(static_cast<int>(index)); }
-    void synchronize(int64_t index) const override {
-        npu::synchronize(index < 0 ? npu::current_device() : static_cast<int>(index));
-    }
-
-    void copy_bytes(void* dst, const Device& dst_device, const void* src,
-                    const Device& src_device, size_t nbytes) const override {
-        const bool dst_npu = dst_device.is_privateuse1();
-        const bool src_npu = src_device.is_privateuse1();
-        if (dst_npu && src_npu) {
-            const int dst_index = index_of(dst_device);
-            const int src_index = index_of(src_device);
-            if (dst_index == src_index) {
-                copy_on_device(dst, src, nbytes, dst_index);
-                return;
-            }
-            // Between two cards: through the host.
-            std::unique_ptr<char[]> bounce(new char[nbytes]);
-            copy_to_host(bounce.get(), src, nbytes, src_index);
-            copy_to_device(dst, bounce.get(), nbytes, dst_index);
-        } else if (dst_npu) {
-            copy_to_device(dst, src, nbytes, index_of(dst_device));
-        } else if (src_npu) {
-            copy_to_host(dst, src, nbytes, index_of(src_device));
-        } else {
-            std::memcpy(dst, src, nbytes);
-        }
-    }
-
-    std::pair<size_t, size_t> memory_info(int64_t index) const override {
-        return npu::memory_info(index < 0 ? npu::current_device() : static_cast<int>(index));
-    }
-
-    bool is_pinned_ptr(const void* data) const override { return npu::is_pinned_ptr(data); }
-
-    // Host memory that a transfer can use asynchronously.  Declared without
-    // ``override`` so the file also builds against a core whose hook
-    // interface predates these two methods.
-    Allocator* pinned_allocator() const { return npu::pinned_allocator(); }
-
-    void record_stream(int64_t index, void* data) const {
-        const int device = index < 0 ? npu::current_device() : static_cast<int>(index);
-        npu::record_stream(device, data);
-    }
-};
-
-AscendHooks g_hooks;
-REGISTER_PRIVATEUSE1_HOOKS(&g_hooks);
-
-#endif
 
 } // namespace
 

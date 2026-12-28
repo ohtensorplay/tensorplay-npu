@@ -1,37 +1,30 @@
-// Caching allocator for Ascend device memory.
-//
-// aclrtMalloc and aclrtFree are slow, and a free must not race work still
-// queued for the block, so memory is taken from the driver in segments and
-// handed out again as blocks.  Blocks are tracked per stream: a block freed
-// while one stream is current returns to that stream's pool and is reused
-// only by work on the same stream, where program order already orders the
-// reuse behind every kernel that read it.  Work on another stream reaches
-// the block only through an event the caller records, so a per-stream pool is
-// what keeps reuse safe.
-//
-// A request is rounded to 512 bytes.  Requests up to 1 MiB share 2 MiB
-// segments, requests between 1 and 10 MiB share 20 MiB segments, and larger
-// ones get a segment rounded to 2 MiB; a segment is split into a block for
-// the request and a free tail.  When a block is freed it coalesces with a
-// free neighbour, so a segment that becomes idle again is one whole free
-// block.  When the device runs out of memory the cache is returned to the
-// driver and the allocation retried once; both attempts are counted.
-//
-// The numbers reported are those of the two pools: what live blocks hold
-// (allocated_bytes), what was taken from the driver (reserved_bytes), what
-// callers asked for (requested_bytes) and the free blocks a split left
-// behind (inactive_split, inactive_split_bytes).
+// Next-gen caching allocator for Ascend device memory:
+// - Fast size-class exact bins + best-fit fallback + handle slab pool
+// - Optional VMM expandable segments (TP_NPU_ALLOC_CONF=expandable_segments:True)
+//   using aclrtReserveMemAddress / aclrtMallocPhysical / aclrtMapMem
+// - Graph-private MemPool support for ACLGraph (isolated per-pool segments,
+//   refcounted pool retention across replays, capture-safe RelaxedCaptureGuard)
+// - Direct raw_alloc / raw_delete for aclnn workspaces and Triton-Ascend
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include "Allocator.h"
 #include "AscendAllocator.h"
@@ -46,18 +39,75 @@ namespace {
 
 constexpr int kMaxDevices = 64;
 constexpr size_t kMB = size_t(1) << 20;
+constexpr size_t kGB = size_t(1) << 30;
 // Requests up to this size share a 2 MiB segment.
 constexpr size_t kSmallSize = kMB;
 constexpr size_t kSmallBuffer = 2 * kMB;
 constexpr size_t kMinBlockSize = 512;
-// Requests between kMinLargeAlloc and a larger size get a 20 MiB segment.
+// Requests between kSmallSize and kMinLargeAlloc share a 20 MiB segment.
 constexpr size_t kMinLargeAlloc = 10 * kMB;
 constexpr size_t kLargeSegment = 20 * kMB;
 constexpr size_t kRoundLarge = 2 * kMB;
 
+// VMM expandable segment defaults.
+constexpr size_t kVmmDefaultGranularity = 2 * kMB;
+constexpr size_t kVmmSmallReserveSize = 256 * kMB;
+constexpr size_t kVmmLargeReserveSize = 2 * kGB;
+
+// Number of fast power-of-2 size-class bins for small requests:
+// 512B, 1KB, 2KB, 4KB, 8KB, 16KB, 32KB, 64KB, 128KB, 256KB, 512KB, 1MB -> 12 bins.
+constexpr int kNumSmallBins = 12;
+
+struct AllocConfig {
+    bool expandable_segments = false;
+    size_t max_split_size = SIZE_MAX;
+};
+
+std::string to_lower_copy(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+const AllocConfig& alloc_config() {
+    static const AllocConfig cfg = [] {
+        AllocConfig out;
+        const char* env = std::getenv("TP_NPU_ALLOC_CONF");
+        if (env == nullptr || env[0] == '\0') return out;
+        std::string text(env);
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t comma = text.find(',', pos);
+            if (comma == std::string::npos) comma = text.size();
+            std::string item = text.substr(pos, comma - pos);
+            pos = comma + 1;
+            const size_t colon = item.find(':');
+            if (colon == std::string::npos) continue;
+            const std::string key = to_lower_copy(item.substr(0, colon));
+            const std::string val = to_lower_copy(item.substr(colon + 1));
+            if (key == "expandable_segments") {
+                out.expandable_segments = (val == "true" || val == "1" || val == "on");
+            } else if (key == "max_split_size_mb") {
+                const long long mb = std::atoll(val.c_str());
+                if (mb > 0) {
+                    out.max_split_size = static_cast<size_t>(mb) * kMB;
+                }
+            }
+        }
+        return out;
+    }();
+    return cfg;
+}
+
 size_t round_size(size_t nbytes) {
     if (nbytes < kMinBlockSize) return kMinBlockSize;
     return (nbytes + kMinBlockSize - 1) / kMinBlockSize * kMinBlockSize;
+}
+
+size_t align_up(size_t value, size_t alignment) {
+    if (alignment <= 1) return value;
+    return (value + alignment - 1) / alignment * alignment;
 }
 
 // Segment a request of ``size`` bytes (already rounded) is taken from.
@@ -69,16 +119,38 @@ size_t segment_size(size_t size) {
 
 bool is_small_request(size_t size) { return size <= kSmallSize; }
 
-// What one allocation's release needs to find its block again.  The address
-// ``ctx`` of a DataPtr is this object, not the block itself, because a block
-// moves when its neighbours coalesce.
+// Exact power-of-2 bin index in [0, kNumSmallBins) or -1 if not a bin size.
+inline int exact_bin_of(size_t size) {
+    if (size < kMinBlockSize || size > kSmallSize) return -1;
+    if ((size & (size - 1)) != 0) return -1;
+    return static_cast<int>(__builtin_ctzll(static_cast<unsigned long long>(size))) - 9;
+}
+
+// Per-thread active MemPool stack per device.
+struct ThreadPoolState {
+    std::array<std::vector<MemPoolId>, kMaxDevices> stacks;
+    std::array<MemPoolId, kMaxDevices> current{};
+};
+
+ThreadPoolState& thread_pool_state() {
+    thread_local ThreadPoolState state;
+    return state;
+}
+
+struct VmmChunk {
+    size_t offset = 0;
+    size_t size = 0;
+    aclrtDrvMemHandle handle = nullptr;
+};
+
 struct Handle {
-    int device;
-    size_t requested;
-    void* segment;  // Segment*, opaque here to keep the layout simple
-    size_t offset;
-    aclrtStream stream;              // the stream the block was taken on
-    std::vector<aclrtStream> uses;   // other streams that touched the bytes
+    int device = 0;
+    size_t requested = 0;
+    void* segment = nullptr;  // Segment*
+    size_t offset = 0;
+    aclrtStream stream = nullptr;
+    MemPoolId pool_id = 0;
+    std::vector<aclrtStream> uses;
 };
 
 struct Block {
@@ -89,43 +161,62 @@ struct Block {
 
 struct Segment {
     char* base = nullptr;
-    size_t size = 0;
+    size_t size = 0;  // currently mapped/usable bytes
     int device = 0;
     aclrtStream stream = nullptr;
+    MemPoolId pool_id = 0;
     bool small = true;
+    // VMM expandable segment state (unused when vmm == false).
+    bool vmm = false;
+    size_t reserved_va_size = 0;
+    size_t vmm_granularity = kVmmDefaultGranularity;
+    aclrtMemAttr vmm_mem_attr = ACL_HBM_MEM_HUGE;
+    std::vector<VmmChunk> vmm_chunks;
+
     std::map<size_t, Block> blocks;  // offset -> block
-    // The inactive-split numbers this segment last contributed to its pool;
-    // every mutation adjusts the pool by the difference.
     int64_t reported_inactive = 0;
     int64_t reported_inactive_bytes = 0;
 };
 
-// A block that was freed while another stream still had work on it: the
-// events below are recorded on those streams, and the block returns to its
-// stream's free list only once they have all completed.
 struct Pending {
     Handle* handle;
     std::vector<uint64_t> events;
+};
+
+struct PoolKey {
+    aclrtStream stream = nullptr;
+    MemPoolId pool_id = 0;
+    bool small = true;
+
+    bool operator==(const PoolKey& other) const {
+        return stream == other.stream && pool_id == other.pool_id && small == other.small;
+    }
+    bool operator<(const PoolKey& other) const {
+        return std::tie(stream, pool_id, small) <
+               std::tie(other.stream, other.pool_id, other.small);
+    }
+};
+
+struct FreeBucket {
+    using FreeEntries = std::set<std::tuple<size_t, size_t, Segment*>>;
+    FreeEntries all;
+    // Fast exact-fit lifo stacks for power-of-2 small blocks (512B..1MB).
+    // Entries mirror items in `all` for O(1) pop on exact-size hits.
+    std::array<std::vector<std::pair<Segment*, size_t>>, kNumSmallBins> exact_bins;
 };
 
 struct DevicePool {
     std::vector<std::unique_ptr<Segment>> segments;
     std::vector<Pending> pending;
     MemoryStats stats;
-    // Best-fit index over the free blocks of every segment, one multimap per
-    // (stream, pool class) because a block is only reusable on its own stream.
-    // Without it each request walked every segment and block, which is what
-    // made a cached allocation cost several microseconds as soon as a workload
-    // had split a few hundred segments.
-    // Keyed by (block size, offset, segment) so the entry is unique: an erase
-    // is then a lookup rather than a walk over every block of that size, which
-    // matters once a workload holds hundreds of same-sized pieces.
-    using FreeEntries = std::set<std::tuple<size_t, size_t, Segment*>>;
-    std::map<std::pair<aclrtStream, bool>, FreeEntries> free;
+    std::map<PoolKey, FreeBucket> free;
+    std::unordered_map<MemPoolId, int64_t> pool_refcounts;
+    bool vmm_probed = false;
+    bool vmm_supported = false;
+    size_t vmm_granularity = kVmmDefaultGranularity;
+    aclrtMemAttr vmm_mem_attr = ACL_HBM_MEM_HUGE;
 };
 
-// Add ``value`` (negative for a decrease) to one metric of one pool, keeping
-// the aggregate in step.
 void bump(MemoryStats& stats, bool small, Stat PoolStats::*member, int64_t value) {
     PoolStats& pool = small ? stats.small_pool : stats.large_pool;
     if (value >= 0) {
@@ -139,6 +230,14 @@ void bump(MemoryStats& stats, bool small, Stat PoolStats::*member, int64_t value
 
 class CachingAllocator final : public Allocator {
 public:
+    CachingAllocator() {
+        const size_t max_split = alloc_config().max_split_size;
+        for (auto& pool : pools_) {
+            pool.stats.max_split_size =
+                max_split == SIZE_MAX ? -1 : static_cast<int64_t>(max_split);
+        }
+    }
+
     DataPtr allocate(size_t nbytes) const override {
         return allocate(nbytes, Device(DeviceType::PrivateUse1, current_device()));
     }
@@ -149,11 +248,34 @@ public:
         if (nbytes == 0) return DataPtr(nullptr, nullptr, &release, placed);
         const size_t radix = round_size(nbytes);
         const aclrtStream s = current_stream(index);
-        Handle* handle = take(index, radix, nbytes, s);
-        prof::mem_record_alloc(handle->segment ? block_ptr(*handle) : nullptr,
-                               static_cast<int64_t>(nbytes), /*cuda=*/true, index,
+        const MemPoolId pool_id = thread_pool_state().current[index];
+        Handle* handle = take(index, radix, nbytes, s, pool_id);
+        void* ptr = block_ptr(*handle);
+        prof::mem_record_alloc(ptr, static_cast<int64_t>(nbytes), /*cuda=*/true, index,
                                reinterpret_cast<int64_t>(s));
-        return DataPtr(block_ptr(*handle), handle, &release, placed);
+        return DataPtr(ptr, handle, &release, placed);
+    }
+
+    void* raw_alloc(size_t nbytes, int index) const {
+        if (nbytes == 0) return nullptr;
+        if (index < 0) index = current_device();
+        const size_t radix = round_size(nbytes);
+        const aclrtStream s = current_stream(index);
+        const MemPoolId pool_id = thread_pool_state().current[index];
+        Handle* handle = take(index, radix, nbytes, s, pool_id);
+        return block_ptr(*handle);
+    }
+
+    void raw_delete(void* ptr) {
+        if (ptr == nullptr) return;
+        Handle* handle = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = live_.find(ptr);
+            if (it == live_.end()) return;
+            handle = it->second;
+        }
+        give_back(handle);
     }
 
     MemoryStats stats(int index) {
@@ -184,21 +306,91 @@ public:
     }
 
     void empty_cache() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (int index = 0; index < device_count(); ++index) {
-            synchronize(index);
-            drain(pools_.at(index));
-            release_cached(index);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (int index = 0; index < device_count(); ++index) {
+                if (is_any_stream_capturing()) continue;
+                synchronize(index);
+                drain(pools_.at(index));
+                release_cached(index, /*allow_sync=*/false);
+            }
         }
+#if defined(__GLIBC__)
+        // Return stale 4 KiB-fragmented free heap pages to the OS so future
+        // large host allocations fault clean 2 MiB THPs for full DMA speed.
+        (void)malloc_trim(0);
+#endif
     }
 
     void record(int index, void* base, aclrtStream s) {
-        // A launch queued on the worker has not reached its stream yet; record
-        // the other stream's event only after it has, or the event would order
-        // the free ahead of work that still reads the block.
-        detail::TaskQueue::get().wait(index);
+        if (!is_stream_capturing(index, s)) {
+            detail::TaskQueue::get().wait(index);
+        }
         record_locked(index, base, s);
     }
+
+    void on_stream_destroyed(int index, aclrtStream s) {
+        if (s == nullptr) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        // Stream has already been synchronized prior to destruction, so any
+        // live handles referencing it no longer need deferred event waits.
+        for (auto& [ptr, handle] : live_) {
+            (void)ptr;
+            if (handle->device != index || handle->uses.empty()) continue;
+            auto& uses = handle->uses;
+            uses.erase(std::remove(uses.begin(), uses.end(), s), uses.end());
+        }
+        drain(pools_.at(index));
+    }
+
+    void begin_pool(int index, MemPoolId pool_id) {
+        TP_CHECK(pool_id != 0, "begin_allocate_to_pool requires a non-zero MemPoolId");
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pools_.at(index).pool_refcounts[pool_id] += 1;
+        }
+        auto& st = thread_pool_state();
+        st.stacks[index].push_back(pool_id);
+        st.current[index] = pool_id;
+    }
+
+    void end_pool(int index, MemPoolId pool_id) {
+        auto& st = thread_pool_state();
+        auto& stack = st.stacks[index];
+        if (!stack.empty() && stack.back() == pool_id) {
+            stack.pop_back();
+        } else {
+            auto it = std::find(stack.rbegin(), stack.rend(), pool_id);
+            if (it != stack.rend()) {
+                stack.erase(std::next(it).base());
+            }
+        }
+        st.current[index] = stack.empty() ? 0 : stack.back();
+    }
+
+    void release_pool(int index, MemPoolId pool_id) {
+        if (pool_id == 0) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        DevicePool& pool = pools_.at(index);
+        auto it = pool.pool_refcounts.find(pool_id);
+        if (it == pool.pool_refcounts.end()) return;
+        it->second -= 1;
+        if (it->second <= 0) {
+            pool.pool_refcounts.erase(it);
+            // Reclaim any wholly-free segments from this retired private pool.
+            drain(pool);
+            release_pool_segments_locked(index, pool_id);
+        }
+    }
+
+    int64_t pool_use_count(int index, MemPoolId pool_id) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto& refs = pools_.at(index).pool_refcounts;
+        auto it = refs.find(pool_id);
+        return it == refs.end() ? 0 : it->second;
+    }
+
+    bool is_expandable_enabled() const { return alloc_config().expandable_segments; }
 
 private:
     static void reset_peak(PoolStats& pool) {
@@ -236,86 +428,347 @@ private:
         CachingAllocator::instance().give_back(handle);
     }
 
-    // ``size`` is the rounded request; ``requested`` is what the caller asked
-    // for.  The new block's handle is returned.
-    Handle* take(int index, size_t size, size_t requested, aclrtStream s) const {
+    Handle* alloc_handle(int index, size_t requested, Segment& seg, size_t offset,
+                         aclrtStream s, MemPoolId pool_id) const {
+        Handle* h = nullptr;
+        if (!free_handles_.empty()) {
+            h = free_handles_.back();
+            free_handles_.pop_back();
+            h->uses.clear();
+        } else {
+            h = new Handle();
+        }
+        h->device = index;
+        h->requested = requested;
+        h->segment = &seg;
+        h->offset = offset;
+        h->stream = s;
+        h->pool_id = pool_id;
+        return h;
+    }
+
+    void recycle_handle(Handle* h) const {
+        h->uses.clear();
+        if (free_handles_.size() < 4096) {
+            free_handles_.push_back(h);
+        } else {
+            delete h;
+        }
+    }
+
+    static void probe_vmm(DevicePool& pool, int index) {
+        if (pool.vmm_probed) return;
+        pool.vmm_probed = true;
+        if (!alloc_config().expandable_segments) {
+            pool.vmm_supported = false;
+            return;
+        }
+        DeviceGuard guard(index);
+        RelaxedCaptureGuard cap_guard;
+        for (aclrtMemAttr attr : {ACL_HBM_MEM_HUGE, ACL_HBM_MEM_NORMAL, ACL_MEM_HUGE}) {
+            aclrtPhysicalMemProp prop{};
+            prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+            prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+            prop.memAttr = attr;
+            prop.location.id = static_cast<uint32_t>(index);
+            prop.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+            prop.reserve = 0;
+            size_t gran = 0;
+            if (aclrtMemGetAllocationGranularity(
+                    &prop, ACL_RT_MEM_ALLOC_GRANULARITY_RECOMMENDED, &gran) == ACL_SUCCESS &&
+                gran > 0) {
+                // Verify one tiny reserve/release succeeds on this driver.
+                void* test_va = nullptr;
+                if (aclrtReserveMemAddress(&test_va, gran, 0, nullptr, 0) == ACL_SUCCESS &&
+                    test_va != nullptr) {
+                    (void)aclrtReleaseMemAddress(test_va);
+                    pool.vmm_supported = true;
+                    pool.vmm_granularity = gran;
+                    pool.vmm_mem_attr = attr;
+                    return;
+                }
+            }
+        }
+        pool.vmm_supported = false;
+    }
+
+    // Attempt to expand an existing VMM segment in-place for (s, pool_id, small).
+    static bool try_expand_vmm_segment(DevicePool& pool, int index, aclrtStream s,
+                                       MemPoolId pool_id, bool small, size_t needed,
+                                       Segment** out_seg, size_t* out_offset) {
+        if (!pool.vmm_supported) return false;
+        DeviceGuard guard(index);
+        RelaxedCaptureGuard cap_guard;
+        for (auto& owned : pool.segments) {
+            Segment& seg = *owned;
+            if (!seg.vmm || seg.stream != s || seg.pool_id != pool_id || seg.small != small) {
+                continue;
+            }
+            // Check how much free space sits at the tail of this segment.
+            size_t tail_free = 0;
+            size_t tail_offset = seg.size;
+            if (!seg.blocks.empty()) {
+                auto last = std::prev(seg.blocks.end());
+                if (last->second.free && last->first + last->second.size == seg.size) {
+                    tail_free = last->second.size;
+                    tail_offset = last->first;
+                }
+            }
+            if (tail_free >= needed) {
+                *out_seg = &seg;
+                *out_offset = tail_offset;
+                return true;
+            }
+            const size_t deficit = needed - tail_free;
+            const size_t expand = align_up(std::max(deficit, seg.small ? kSmallBuffer : seg.vmm_granularity),
+                                           seg.vmm_granularity);
+            if (seg.size + expand > seg.reserved_va_size) continue;
+
+            aclrtPhysicalMemProp prop{};
+            prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+            prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+            prop.memAttr = seg.vmm_mem_attr;
+            prop.location.id = static_cast<uint32_t>(index);
+            prop.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+            prop.reserve = 0;
+
+            aclrtDrvMemHandle handle = nullptr;
+            if (aclrtMallocPhysical(&handle, expand, &prop, 0) != ACL_SUCCESS) {
+                return false;
+            }
+            void* map_addr = seg.base + seg.size;
+            if (aclrtMapMem(map_addr, expand, 0, handle, 0) != ACL_SUCCESS) {
+                (void)aclrtFreePhysical(handle);
+                return false;
+            }
+
+            const size_t old_size = seg.size;
+            seg.vmm_chunks.push_back(VmmChunk{old_size, expand, handle});
+            seg.size += expand;
+            bump(pool.stats, seg.small, &PoolStats::reserved_bytes,
+                 static_cast<int64_t>(expand));
+
+            if (tail_free > 0) {
+                auto last = std::prev(seg.blocks.end());
+                index_erase(pool, seg, last->first, last->second.size);
+                last->second.size += expand;
+                index_add(pool, seg, last->first, last->second.size);
+                *out_seg = &seg;
+                *out_offset = last->first;
+            } else {
+                seg.blocks.emplace(old_size, Block{expand, true, 0});
+                index_add(pool, seg, old_size, expand);
+                *out_seg = &seg;
+                *out_offset = old_size;
+            }
+            refresh_segment(pool, seg);
+            return true;
+        }
+        return false;
+    }
+
+    static std::unique_ptr<Segment> create_vmm_segment(DevicePool& pool, int index,
+                                                       aclrtStream s, MemPoolId pool_id,
+                                                       bool small, size_t initial_size) {
+        if (!pool.vmm_supported) return nullptr;
+        const size_t gran = pool.vmm_granularity;
+        const size_t mapped = align_up(initial_size, gran);
+        const size_t reserve = align_up(
+            std::max(mapped, small ? kVmmSmallReserveSize : kVmmLargeReserveSize), gran);
+
+        DeviceGuard guard(index);
+        RelaxedCaptureGuard cap_guard;
+
+        void* va = nullptr;
+        if (aclrtReserveMemAddress(&va, reserve, 0, nullptr, 0) != ACL_SUCCESS || va == nullptr) {
+            return nullptr;
+        }
+
+        aclrtPhysicalMemProp prop{};
+        prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+        prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+        prop.memAttr = pool.vmm_mem_attr;
+        prop.location.id = static_cast<uint32_t>(index);
+        prop.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+        prop.reserve = 0;
+
+        aclrtDrvMemHandle handle = nullptr;
+        if (aclrtMallocPhysical(&handle, mapped, &prop, 0) != ACL_SUCCESS) {
+            (void)aclrtReleaseMemAddress(va);
+            return nullptr;
+        }
+        if (aclrtMapMem(va, mapped, 0, handle, 0) != ACL_SUCCESS) {
+            (void)aclrtFreePhysical(handle);
+            (void)aclrtReleaseMemAddress(va);
+            return nullptr;
+        }
+
+        auto owned = std::make_unique<Segment>();
+        owned->base = static_cast<char*>(va);
+        owned->size = mapped;
+        owned->device = index;
+        owned->stream = s;
+        owned->pool_id = pool_id;
+        owned->small = small;
+        owned->vmm = true;
+        owned->reserved_va_size = reserve;
+        owned->vmm_granularity = gran;
+        owned->vmm_mem_attr = pool.vmm_mem_attr;
+        owned->vmm_chunks.push_back(VmmChunk{0, mapped, handle});
+        owned->blocks.emplace(0, Block{mapped, true, 0});
+        return owned;
+    }
+
+    static void free_segment_backing(Segment& seg) {
+        DeviceGuard guard(seg.device);
+        if (seg.vmm) {
+            for (const VmmChunk& chunk : seg.vmm_chunks) {
+                (void)aclrtUnmapMem(seg.base + chunk.offset);
+                (void)aclrtFreePhysical(chunk.handle);
+            }
+            seg.vmm_chunks.clear();
+            if (seg.base != nullptr) {
+                (void)aclrtReleaseMemAddress(seg.base);
+            }
+        } else if (seg.base != nullptr) {
+            (void)aclrtFree(seg.base);
+        }
+        seg.base = nullptr;
+    }
+
+    Handle* take(int index, size_t size, size_t requested, aclrtStream s,
+                 MemPoolId pool_id) const {
         std::lock_guard<std::mutex> lock(mutex_);
         DevicePool& pool = pools_.at(index);
         const bool small = is_small_request(size);
         drain(pool);
 
-        std::pair<Segment*, size_t> slot = find_free(pool, s, small, size);
+        std::pair<Segment*, size_t> slot = find_free(pool, s, pool_id, small, size);
         if (slot.first != nullptr) {
             reserve(pool, size, requested, *slot.first, slot.second);
-            Handle* handle = make_handle(index, requested, *slot.first, slot.second);
+            Handle* handle = alloc_handle(index, requested, *slot.first, slot.second, s, pool_id);
             live_[block_ptr(*handle)] = handle;
             return handle;
         }
 
-        void* ptr = nullptr;
+        probe_vmm(pool, index);
+
+        // Try expanding an existing VMM segment in-place before allocating a new segment.
+        Segment* expanded_seg = nullptr;
+        size_t expanded_offset = 0;
+        if (try_expand_vmm_segment(pool, index, s, pool_id, small, size, &expanded_seg,
+                                   &expanded_offset)) {
+            reserve(pool, size, requested, *expanded_seg, expanded_offset);
+            Handle* handle =
+                alloc_handle(index, requested, *expanded_seg, expanded_offset, s, pool_id);
+            live_[block_ptr(*handle)] = handle;
+            return handle;
+        }
+
         const size_t seg_size = segment_size(size);
-        {
-            DeviceGuard guard(index);
-            if (aclrtMalloc(&ptr, seg_size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
+        std::unique_ptr<Segment> owned;
+
+        if (pool.vmm_supported) {
+            owned = create_vmm_segment(pool, index, s, pool_id, small, seg_size);
+            if (!owned && !is_stream_capturing(index, s)) {
                 pool.stats.num_alloc_retries += 1;
-                release_cached(index);
-                ptr = nullptr;
-                const aclError retry = aclrtMalloc(&ptr, seg_size, ACL_MEM_MALLOC_HUGE_FIRST);
-                if (retry != ACL_SUCCESS) {
-                    pool.stats.num_ooms += 1;
-                    TP_ACL_CHECK(retry);
-                }
+                release_cached(index, /*allow_sync=*/true);
+                owned = create_vmm_segment(pool, index, s, pool_id, small, seg_size);
             }
         }
-        auto owned = std::make_unique<Segment>();
+
+        if (!owned) {
+            void* ptr = nullptr;
+            {
+                DeviceGuard guard(index);
+                RelaxedCaptureGuard cap_guard;
+                if (aclrtMalloc(&ptr, seg_size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
+                    if (!is_stream_capturing(index, s)) {
+                        pool.stats.num_alloc_retries += 1;
+                        release_cached(index, /*allow_sync=*/true);
+                    }
+                    ptr = nullptr;
+                    const aclError retry = aclrtMalloc(&ptr, seg_size, ACL_MEM_MALLOC_HUGE_FIRST);
+                    if (retry != ACL_SUCCESS) {
+                        pool.stats.num_ooms += 1;
+                        TP_ACL_CHECK(retry);
+                    }
+                }
+            }
+            owned = std::make_unique<Segment>();
+            owned->base = static_cast<char*>(ptr);
+            owned->size = seg_size;
+            owned->device = index;
+            owned->stream = s;
+            owned->pool_id = pool_id;
+            owned->small = small;
+            owned->blocks.emplace(0, Block{seg_size, true, 0});
+        }
+
         Segment& seg = *owned;
-        seg.base = static_cast<char*>(ptr);
-        seg.size = seg_size;
-        seg.device = index;
-        seg.stream = s;
-        seg.small = small;
-        seg.blocks.emplace(0, Block{seg_size, true, 0});
         bump(pool.stats, small, &PoolStats::segment, 1);
         bump(pool.stats, small, &PoolStats::reserved_bytes,
-             static_cast<int64_t>(seg_size));
+             static_cast<int64_t>(seg.size));
+        index_add(pool, seg, 0, seg.size);
 
         reserve(pool, size, requested, seg, 0);
         pool.segments.push_back(std::move(owned));
-        Handle* handle = make_handle(index, requested, seg, 0);
+        Handle* handle = alloc_handle(index, requested, seg, 0, s, pool_id);
         live_[block_ptr(*handle)] = handle;
         return handle;
     }
 
     static void index_add(DevicePool& pool, Segment& seg, size_t offset, size_t size) {
-        pool.free[{seg.stream, seg.small}].emplace(size, offset, &seg);
+        FreeBucket& bucket = pool.free[PoolKey{seg.stream, seg.pool_id, seg.small}];
+        bucket.all.emplace(size, offset, &seg);
+        if (seg.small) {
+            const int bin = exact_bin_of(size);
+            if (bin >= 0) {
+                bucket.exact_bins[static_cast<size_t>(bin)].emplace_back(&seg, offset);
+            }
+        }
     }
 
     static void index_erase(DevicePool& pool, Segment& seg, size_t offset, size_t size) {
-        auto kit = pool.free.find({seg.stream, seg.small});
+        auto kit = pool.free.find(PoolKey{seg.stream, seg.pool_id, seg.small});
         if (kit == pool.free.end()) return;
-        kit->second.erase(std::make_tuple(size, offset, &seg));
+        kit->second.all.erase(std::make_tuple(size, offset, &seg));
     }
 
-    // Smallest free block of the ``(stream, pool class)`` set that fits
-    // ``size``; {nullptr, 0} when none is.
-    static std::pair<Segment*, size_t> find_free(DevicePool& pool, aclrtStream s, bool small,
-                                                 size_t size) {
-        auto kit = pool.free.find({s, small});
+    // Smallest free block of the (stream, pool_id, small) set that fits ``size``.
+    static std::pair<Segment*, size_t> find_free(DevicePool& pool, aclrtStream s,
+                                                 MemPoolId pool_id, bool small, size_t size) {
+        auto kit = pool.free.find(PoolKey{s, pool_id, small});
         if (kit == pool.free.end()) return {nullptr, 0};
-        auto it = kit->second.lower_bound(std::make_tuple(size, size_t(0), nullptr));
-        if (it == kit->second.end()) return {nullptr, 0};
+        FreeBucket& bucket = kit->second;
+        if (small) {
+            const int bin = exact_bin_of(size);
+            if (bin >= 0) {
+                auto& vec = bucket.exact_bins[static_cast<size_t>(bin)];
+                while (!vec.empty()) {
+                    auto [seg, offset] = vec.back();
+                    vec.pop_back();
+                    auto bit = seg->blocks.find(offset);
+                    if (bit != seg->blocks.end() && bit->second.free && bit->second.size == size) {
+                        return {seg, offset};
+                    }
+                }
+            }
+        }
+        auto it = bucket.all.lower_bound(std::make_tuple(size, size_t(0), nullptr));
+        if (it == bucket.all.end()) return {nullptr, 0};
         return {std::get<2>(*it), std::get<1>(*it)};
     }
 
-    // Turn the free block at ``offset`` into a live block of ``size`` bytes,
-    // splitting off the remainder when it is worth keeping.
     static void reserve(DevicePool& pool, size_t size, size_t requested, Segment& seg,
                         size_t offset) {
         auto it = seg.blocks.find(offset);
         Block& block = it->second;
         const size_t remaining = block.size - size;
-        const bool split = seg.small ? remaining >= kMinBlockSize
-                                     : remaining > kSmallSize;
+        const size_t max_split = alloc_config().max_split_size;
+        const bool allowed_split = seg.small || block.size <= max_split;
+        const bool split = allowed_split &&
+                           (seg.small ? remaining >= kMinBlockSize : remaining > kSmallSize);
         index_erase(pool, seg, offset, block.size);
         if (split) {
             block.size = size;
@@ -356,27 +809,32 @@ private:
 
             if (handle->uses.empty()) {
                 finish_free(pool, handle);
-                delete handle;
+                recycle_handle(handle);
             } else {
-                // Another stream's work may still read the block.  Order its
-                // free behind that work and hand the block back when the
-                // recorded events complete.
                 Pending pending;
                 pending.handle = handle;
                 for (aclrtStream used : handle->uses) {
                     const uint64_t event = event_create();
                     if (event == 0) {
-                        // No event: drain that stream before reusing the block.
-                        stream_synchronize(index, used);
+                        try {
+                            stream_synchronize(index, used);
+                        } catch (...) {
+                        }
                         continue;
                     }
-                    event_record_on_stream(event, index, used);
-                    pending.events.push_back(event);
+                    try {
+                        event_record_on_stream(event, index, used);
+                        pending.events.push_back(event);
+                    } catch (...) {
+                        // Never throw from a DataPtr deleter if a side stream
+                        // was already torn down during interpreter shutdown.
+                        event_destroy(event);
+                    }
                 }
                 handle->uses.clear();
                 if (pending.events.empty()) {
                     finish_free(pool, handle);
-                    delete handle;
+                    recycle_handle(handle);
                 } else {
                     pool.pending.push_back(std::move(pending));
                 }
@@ -386,10 +844,7 @@ private:
                               /*cuda=*/true, index, /*stream=*/-1);
     }
 
-    // Mark a live allocation as used by ``s``.  Blocks taken on a stream stay
-    // in that stream's free list, so another stream is recorded here and the
-    // free is deferred until it drains.
-    void record_locked(int index, void* base, aclrtStream s) {
+    void record_locked(int /*index*/, void* base, aclrtStream s) {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = live_.find(base);
         if (it == live_.end()) return;
@@ -401,7 +856,6 @@ private:
         }
     }
 
-    // Return a block whose streams have drained to its pool.
     static void finish_free(DevicePool& pool, Handle* handle) {
         Segment* seg = static_cast<Segment*>(handle->segment);
         Block& block = seg->blocks.at(handle->offset);
@@ -411,8 +865,7 @@ private:
         refresh_segment(pool, *seg);
     }
 
-    // Recycle blocks whose recorded work has completed.
-    static void drain(DevicePool& pool) {
+    void drain(DevicePool& pool) const {
         auto it = pool.pending.begin();
         while (it != pool.pending.end()) {
             bool ready = true;
@@ -428,13 +881,11 @@ private:
             }
             for (uint64_t event : it->events) event_destroy(event);
             finish_free(pool, it->handle);
-            delete it->handle;
+            recycle_handle(it->handle);
             it = pool.pending.erase(it);
         }
     }
 
-    // Coalesce the free block at ``offset`` with a free neighbour, moving the
-    // merged block's index entry with it.
     static void merge_free(DevicePool& pool, Segment& seg, size_t offset) {
         auto it = seg.blocks.find(offset);
         auto next = std::next(it);
@@ -457,8 +908,6 @@ private:
         index_add(pool, seg, it->first, it->second.size);
     }
 
-    // Bring a segment's contribution to its pool's counters up to date after
-    // its blocks changed.
     static void refresh_segment(DevicePool& pool, Segment& seg) {
         const bool pristine = seg.blocks.size() == 1 &&
                               seg.blocks.begin()->second.free &&
@@ -486,36 +935,71 @@ private:
         seg.reported_inactive_bytes = bytes;
     }
 
-    static Handle* make_handle(int index, size_t requested, Segment& seg, size_t offset) {
-        Handle* handle = new Handle{index, requested, &seg, offset};
-        return handle;
+    static bool is_pool_pinned(const DevicePool& pool, MemPoolId pool_id) {
+        if (pool_id == 0) return false;
+        auto it = pool.pool_refcounts.find(pool_id);
+        return it != pool.pool_refcounts.end() && it->second > 0;
     }
 
-    // Caller holds mutex_.  Waits for the device so no queued kernel still
-    // touches a block that goes back to the driver.
-    void release_cached(int index) const {
+    // Caller holds mutex_.  Releases wholly-free segments not pinned by a live MemPool.
+    void release_cached(int index, bool allow_sync) const {
         DevicePool& pool = pools_.at(index);
         bool any = false;
         for (auto& owned : pool.segments) {
-            if (is_whole_free(*owned)) { any = true; break; }
+            if (!is_pool_pinned(pool, owned->pool_id) && is_whole_free(*owned)) {
+                any = true;
+                break;
+            }
         }
         if (!any) return;
-        synchronize(index);
+        if (allow_sync) synchronize(index);
         auto it = pool.segments.begin();
         while (it != pool.segments.end()) {
             Segment& seg = **it;
-            if (!is_whole_free(seg)) { ++it; continue; }
+            if (is_pool_pinned(pool, seg.pool_id) || !is_whole_free(seg)) {
+                ++it;
+                continue;
+            }
             refresh_segment(pool, seg);
             bump(pool.stats, seg.small, &PoolStats::segment, -1);
             bump(pool.stats, seg.small, &PoolStats::reserved_bytes,
                  -static_cast<int64_t>(seg.size));
-            aclrtFree(seg.base);
+            free_segment_backing(seg);
             it = pool.segments.erase(it);
         }
         rebuild_index(pool);
     }
 
-    // Rebuild the best-fit index from the segments that remain.
+    void release_pool_segments_locked(int index, MemPoolId pool_id) const {
+        DevicePool& pool = pools_.at(index);
+        bool any = false;
+        for (auto& owned : pool.segments) {
+            if (owned->pool_id == pool_id && is_whole_free(*owned)) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) return;
+        if (!is_any_stream_capturing()) {
+            synchronize(index);
+        }
+        auto it = pool.segments.begin();
+        while (it != pool.segments.end()) {
+            Segment& seg = **it;
+            if (seg.pool_id != pool_id || !is_whole_free(seg)) {
+                ++it;
+                continue;
+            }
+            refresh_segment(pool, seg);
+            bump(pool.stats, seg.small, &PoolStats::segment, -1);
+            bump(pool.stats, seg.small, &PoolStats::reserved_bytes,
+                 -static_cast<int64_t>(seg.size));
+            free_segment_backing(seg);
+            it = pool.segments.erase(it);
+        }
+        rebuild_index(pool);
+    }
+
     static void rebuild_index(DevicePool& pool) {
         pool.free.clear();
         for (auto& owned : pool.segments) {
@@ -533,8 +1017,6 @@ private:
 
 public:
     static CachingAllocator& instance() {
-        // Never destroyed: tensors released during interpreter teardown
-        // still return their blocks here.
         static auto* allocator = new CachingAllocator();
         return *allocator;
     }
@@ -543,10 +1025,13 @@ private:
     mutable std::mutex mutex_;
     mutable std::array<DevicePool, kMaxDevices> pools_;
     mutable std::unordered_map<void*, Handle*> live_;  // allocation base -> handle
+    mutable std::vector<Handle*> free_handles_;
 };
 
 static ::tensorplay::detail::AllocatorRegisterer g_register_allocator(
     DeviceType::PrivateUse1, &CachingAllocator::instance());
+
+std::atomic<MemPoolId> g_next_pool_id{1};
 
 } // namespace
 
@@ -565,6 +1050,58 @@ void empty_cache() { CachingAllocator::instance().empty_cache(); }
 void record_stream(int index, void* base) {
     if (base == nullptr) return;
     CachingAllocator::instance().record(index, base, current_stream(index));
+}
+
+void record_stream_on(int index, void* base, void* stream) {
+    if (base == nullptr) return;
+    aclrtStream s = stream != nullptr ? reinterpret_cast<aclrtStream>(stream) : current_stream(index);
+    CachingAllocator::instance().record(index, base, s);
+}
+
+void on_stream_destroyed(int index, void* stream) {
+    if (stream == nullptr) return;
+    CachingAllocator::instance().on_stream_destroyed(index, reinterpret_cast<aclrtStream>(stream));
+}
+
+MemPoolId next_mem_pool_id() {
+    return g_next_pool_id.fetch_add(1, std::memory_order_relaxed);
+}
+
+void begin_allocate_to_pool(int index, MemPoolId pool_id) {
+    if (index < 0) index = current_device();
+    CachingAllocator::instance().begin_pool(index, pool_id);
+}
+
+void end_allocate_to_pool(int index, MemPoolId pool_id) {
+    if (index < 0) index = current_device();
+    CachingAllocator::instance().end_pool(index, pool_id);
+}
+
+void release_mem_pool(int index, MemPoolId pool_id) {
+    if (index < 0) index = current_device();
+    CachingAllocator::instance().release_pool(index, pool_id);
+}
+
+int64_t mem_pool_use_count(int index, MemPoolId pool_id) {
+    if (index < 0) index = current_device();
+    return CachingAllocator::instance().pool_use_count(index, pool_id);
+}
+
+MemPoolId current_mem_pool(int index) {
+    if (index < 0) index = current_device();
+    return thread_pool_state().current[index];
+}
+
+bool expandable_segments_enabled() {
+    return CachingAllocator::instance().is_expandable_enabled();
+}
+
+void* raw_alloc(size_t nbytes, int index) {
+    return CachingAllocator::instance().raw_alloc(nbytes, index);
+}
+
+void raw_delete(void* ptr) {
+    CachingAllocator::instance().raw_delete(ptr);
 }
 
 void write_memory_stats(int index, int64_t* out) {

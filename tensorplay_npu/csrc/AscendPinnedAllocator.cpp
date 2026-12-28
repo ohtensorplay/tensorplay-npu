@@ -10,6 +10,7 @@
 
 #include "AscendPinnedAllocator.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -85,12 +86,18 @@ public:
         for (const auto& [index, stream] : block->uses) {
             const uint64_t event = event_create();
             if (event == 0) {
-                // No event available: wait for the copy to finish now.
-                stream_synchronize(index, stream);
+                try {
+                    stream_synchronize(index, stream);
+                } catch (...) {
+                }
                 continue;
             }
-            event_record_on_stream(event, index, stream);
-            pending.events.push_back(event);
+            try {
+                event_record_on_stream(event, index, stream);
+                pending.events.push_back(event);
+            } catch (...) {
+                event_destroy(event);
+            }
         }
         block->uses.clear();
         if (pending.events.empty()) {
@@ -113,6 +120,20 @@ public:
     bool is_pinned(const void* base) const {
         std::lock_guard<std::mutex> lock(mutex_);
         return live_block(base) != nullptr;
+    }
+
+    void on_stream_destroyed(int index, aclrtStream stream) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& [addr, block] : live_) {
+            (void)addr;
+            auto& uses = block->uses;
+            uses.erase(std::remove_if(uses.begin(), uses.end(),
+                                      [&](const std::pair<int, aclrtStream>& u) {
+                                          return u.first == index && u.second == stream;
+                                      }),
+                       uses.end());
+        }
+        drain();
     }
 
     void empty_cache() {
@@ -208,6 +229,12 @@ void record_pinned_stream(int index, void* base) {
 }
 
 void empty_pinned_cache() { PinnedAllocatorState::instance().empty_cache(); }
+
+void on_pinned_stream_destroyed(int index, void* stream) {
+    if (stream == nullptr) return;
+    PinnedAllocatorState::instance().on_stream_destroyed(
+        index, reinterpret_cast<aclrtStream>(stream));
+}
 
 } // namespace npu
 } // namespace tensorplay

@@ -1,8 +1,10 @@
 #pragma once
 
-// aclnn launch plumbing: element type mapping, aclTensor and aclScalar
-// views over device tensors, and the two-phase call with the executor
-// cache the operator library keeps per thread.
+// Next-gen aclnn launch plumbing:
+// - Zero-alloc inline-storage AclArgs with slab pooling
+// - Thread-local pre-reserved executor cache key buffer
+// - Lock-free ring-buffer TaskQueue with zero-heap LaunchTask packets
+// - Capture-aware execution for native CANN 9.2 ACLGraph (aclmdlRI)
 
 #include <acl/acl.h>
 #include <aclnn/acl_meta.h>
@@ -14,19 +16,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <deque>
 #include <functional>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
-#include <tuple>
+#include <utility>
 #include <vector>
 
 #include <unistd.h>
 
+#include "AscendAllocator.h"
 #include "AscendRuntime.h"
 #include "Exception.h"
 #include "Scalar.h"
@@ -36,6 +37,12 @@ namespace tensorplay {
 namespace npu {
 
 constexpr int kMaxAclDims = 8;
+
+namespace detail {
+struct AclArgsImpl;
+void retain_acl_args_impl(AclArgsImpl* impl) noexcept;
+void release_acl_args_impl(AclArgsImpl* impl) noexcept;
+} // namespace detail
 
 // acl element type for ``dtype``; false when the device has none.
 bool acl_dtype_of(DType dtype, aclDataType* data_type);
@@ -81,8 +88,9 @@ struct AclTensorRef {
     int64_t storage_elems = 0;
     int32_t ndim = 0;
     aclFormat format = ACL_FORMAT_ND;
-    // Keeps the AclArgs descriptor storage alive when the launch is queued
-    // onto the worker thread.
+    detail::AclArgsImpl* owner = nullptr;
+    // Optional custom lifetime guard for manually constructed descriptors
+    // outside AclArgs (null on the fast path, zero atomic refcount cost).
     std::shared_ptr<void> keep;
     operator aclTensor*() const { return ptr; }
 };
@@ -91,7 +99,7 @@ struct AclScalarRef {
     aclScalar* ptr = nullptr;
     uint64_t bits = 0;
     DType dtype = DType::Float32;
-    std::shared_ptr<void> keep;
+    detail::AclArgsImpl* owner = nullptr;
     operator aclScalar*() const { return ptr; }
 };
 
@@ -99,7 +107,7 @@ struct AclIntArrayRef {
     aclIntArray* ptr = nullptr;
     const int64_t* values = nullptr;
     int64_t size = 0;
-    std::shared_ptr<void> keep;
+    detail::AclArgsImpl* owner = nullptr;
     operator aclIntArray*() const { return ptr; }
 };
 
@@ -107,49 +115,40 @@ struct AclBoolArrayRef {
     aclBoolArray* ptr = nullptr;
     const bool* values = nullptr;
     int64_t size = 0;
-    std::shared_ptr<void> keep;
+    detail::AclArgsImpl* owner = nullptr;
     operator aclBoolArray*() const { return ptr; }
 };
 
-// A list argument (``aclTensorList``), used by operators such as cat that
-// read a variable number of tensors.  ``tensors`` points into storage owned
-// by the AclArgs that produced the view, so the executor-cache hash can keep
-// reading it after the call returns.
 struct AclTensorListRef {
     aclTensorList* ptr = nullptr;
     const AclTensorRef* tensors = nullptr;
     int64_t size = 0;
-    std::shared_ptr<void> keep;
+    detail::AclArgsImpl* owner = nullptr;
     operator aclTensorList*() const { return ptr; }
 };
 
-// A list of scalars (``aclScalarList``), for the foreach forms that carry
-// one constant per entry.
 struct AclScalarListRef {
     aclScalarList* ptr = nullptr;
     const AclScalarRef* scalars = nullptr;
     int64_t size = 0;
-    std::shared_ptr<void> keep;
+    detail::AclArgsImpl* owner = nullptr;
     operator aclScalarList*() const { return ptr; }
 };
 
-// An optional tensor argument: absent arguments hand the operator a null
-// pointer, which is how aclnn spells "not provided".
 struct AclMaybeTensorRef {
     AclTensorRef tensor;
     bool defined = false;
     operator aclTensor*() const { return defined ? tensor.ptr : nullptr; }
 };
 
-// An optional scalar argument (a clamp bound, for example).  Absent bounds
-// are the null pointer, so one launch can name zero, one or two bounds.
 struct AclMaybeScalarRef {
     AclScalarRef scalar;
     bool defined = false;
     operator aclScalar*() const { return defined ? scalar.ptr : nullptr; }
 };
 
-// Owns the acl descriptors created for one launch.
+// Owns the acl descriptors created for one launch (backed by a pooled
+// inline-storage impl to avoid per-op heap allocations).
 class AclArgs {
 public:
     AclArgs();
@@ -157,41 +156,20 @@ public:
     AclArgs& operator=(const AclArgs&) = delete;
     ~AclArgs();
 
-    // ``t`` must live on a device with a supported rank and type.  The view
-    // is described as it is: real strides and storage extent, so an operand
-    // that is a transposed or sliced view is read without a repack.  A
-    // negative stride has no such descriptor and is refused.
     AclTensorRef tensor(const Tensor& t);
-    // Same as tensor() but with an explicit memory format (NCHW for conv/pooling).
     AclTensorRef tensor_format(const Tensor& t, aclFormat format);
-    // Creates a true 0-d aclTensor (viewDimsNum=0) for operators that require
-    // a scalar output.  The tensor must be 0-d.
     AclTensorRef tensor_0d(const Tensor& t);
-    // ``t`` when it holds a value, a null pointer otherwise.
     AclMaybeTensorRef maybe_tensor(const std::optional<Tensor>& t);
-    // ``value`` narrowed to ``dtype``.
     AclScalarRef scalar(const Scalar& value, DType dtype);
-    // ``value`` when it holds a value, a null pointer otherwise.
     AclMaybeScalarRef maybe_scalar(const std::optional<Scalar>& value, DType dtype);
-    // ``values`` must outlive the launch (a temporary is fine: the view is
-    // read before the call returns).
     AclIntArrayRef ints(const std::vector<int64_t>& values);
-    // Boolean flags, for operators whose arguments are `bool[]`.
     AclBoolArrayRef bools(const std::vector<bool>& values);
-    // A variable-length tensor list, for operators that read `Tensor[]`.
     AclTensorListRef tensor_list(const std::vector<Tensor>& tensors);
-    // Constants of one element type, for operators that read `Scalar[]`.
     AclScalarListRef scalar_list(const std::vector<Scalar>& values, DType dtype);
 
 private:
-    // Builds the descriptor without transferring ownership to this object.
     AclTensorRef make_tensor(const Tensor& t, aclFormat format);
-
-    // Descriptor storage lives in a shared impl so a launch can move the
-    // arguments onto the worker thread: the descriptors stay alive until the
-    // last reference (the queued task) drops them.
-    struct AclArgsImpl;
-    std::shared_ptr<AclArgsImpl> impl_;
+    detail::AclArgsImpl* impl_ = nullptr;
 };
 
 namespace detail {
@@ -236,6 +214,45 @@ struct acl_arg<AclMaybeScalarRef> {
 template <typename A>
 typename acl_arg<A>::type native_arg(A value) {
     return static_cast<typename acl_arg<A>::type>(value);
+}
+
+// Collect unique AclArgsImpl owners referenced by an op's arguments so the
+// async worker retains descriptors until Phase 2 completes (typically 1 ptr).
+struct OwnerBag {
+    static constexpr uint8_t kMaxInline = 4;
+    AclArgsImpl* items[kMaxInline] = {};
+    uint8_t count = 0;
+    bool overflow = false;
+
+    void add(AclArgsImpl* ptr) noexcept {
+        if (ptr == nullptr) return;
+        for (uint8_t i = 0; i < count; ++i) {
+            if (items[i] == ptr) return;
+        }
+        if (count < kMaxInline) {
+            items[count++] = ptr;
+        } else {
+            overflow = true;
+        }
+    }
+};
+
+template <typename A>
+inline void collect_owner(OwnerBag&, const A&) noexcept {}
+inline void collect_owner(OwnerBag& bag, const AclTensorRef& t) noexcept {
+    bag.add(t.owner);
+    if (t.keep != nullptr) [[unlikely]] bag.overflow = true;
+}
+inline void collect_owner(OwnerBag& bag, const AclScalarRef& s) noexcept { bag.add(s.owner); }
+inline void collect_owner(OwnerBag& bag, const AclIntArrayRef& a) noexcept { bag.add(a.owner); }
+inline void collect_owner(OwnerBag& bag, const AclBoolArrayRef& a) noexcept { bag.add(a.owner); }
+inline void collect_owner(OwnerBag& bag, const AclTensorListRef& l) noexcept { bag.add(l.owner); }
+inline void collect_owner(OwnerBag& bag, const AclScalarListRef& l) noexcept { bag.add(l.owner); }
+inline void collect_owner(OwnerBag& bag, const AclMaybeTensorRef& t) noexcept {
+    if (t.defined) bag.add(t.tensor.owner);
+}
+inline void collect_owner(OwnerBag& bag, const AclMaybeScalarRef& s) noexcept {
+    if (s.defined) bag.add(s.scalar.owner);
 }
 
 inline void hash_mix(uint64_t& h, uint64_t v) {
@@ -308,10 +325,6 @@ inline void hash_arg(uint64_t& h, const char* v) {
     for (; v != nullptr && *v != '\0'; ++v) hash_mix(h, static_cast<unsigned char>(*v));
 }
 
-// The executor cache keys on the serialized call signature.  The byte format
-// follows the operator library's own launch record: for a tensor the view
-// shape, the element type, a separator, the strides, the storage offset, the
-// storage length and the layout; arrays close with their element count.
 inline void append_arg(std::string& buf, const AclTensorRef& t) {
     buf.append(reinterpret_cast<const char*>(t.sizes), sizeof(int64_t) * t.ndim);
     buf.append(reinterpret_cast<const char*>(&t.dtype), sizeof(t.dtype));
@@ -346,6 +359,14 @@ inline void append_arg(std::string& buf, const AclMaybeTensorRef& t) {
 inline void append_arg(std::string& buf, const AclMaybeScalarRef& s) {
     if (s.defined) append_arg(buf, s.scalar);
 }
+inline void append_arg(std::string& buf, const AclTensorListRef& l) {
+    for (int64_t i = 0; i < l.size; ++i) append_arg(buf, l.tensors[i]);
+    buf.append(reinterpret_cast<const char*>(&l.size), sizeof(l.size));
+}
+inline void append_arg(std::string& buf, const AclScalarListRef& l) {
+    for (int64_t i = 0; i < l.size; ++i) append_arg(buf, l.scalars[i]);
+    buf.append(reinterpret_cast<const char*>(&l.size), sizeof(l.size));
+}
 inline void append_arg(std::string& buf, int64_t v) {
     buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
 }
@@ -362,19 +383,24 @@ inline void append_arg(std::string& buf, bool v) {
 inline void append_arg(std::string& buf, double v) {
     buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
 }
+inline void append_arg(std::string& buf, float v) {
+    buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
+}
 inline void append_arg(std::string& buf, aclDataType v) {
     append_arg(buf, static_cast<uint64_t>(v));
 }
 inline void append_arg(std::string& buf, int8_t v) {
     buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
 }
+inline void append_arg(std::string& buf, const char* v) {
+    if (v != nullptr) buf.append(v);
+    buf.push_back('\0');
+}
 template <typename... A>
 inline void append_args(std::string& buf, const A&... args) {
     (append_arg(buf, args), ...);
 }
 
-// The operator library's per-thread executor cache.  The lookup key is the
-// serialized call signature: operator name, argument values, stream.
 struct ExecCacheApi {
     void (*init)() = nullptr;
     void (*uninit)() = nullptr;
@@ -386,10 +412,6 @@ struct ExecCacheApi {
 
 const ExecCacheApi& exec_cache_api();
 
-// Every tensor argument's storage base goes into the cache's per-thread
-// address list, in call order.  A hit rewrites the cached plan's tensor
-// addresses from that list, so the list has to describe this call even
-// though its addresses never take part in the key.
 template <typename A>
 inline void note_tensor_addr(const ExecCacheApi&, const A&) {}
 inline void note_tensor_addr(const ExecCacheApi& cache, const AclTensorRef& t) {
@@ -406,115 +428,149 @@ inline void note_tensor_addrs(const ExecCacheApi& cache, A... args) {
     (note_tensor_addr(cache, args), ...);
 }
 
-// Grow-only device scratch reused by every launch of this thread.  It is
-// keyed by stream: with launches pipelined onto one worker, two streams on the
-// same device would otherwise share a scratch buffer while the device still
-// runs the first stream's kernel.
+// Grow-only device scratch reused by non-capturing launches on a stream.
 void* workspace_for(int index, aclrtStream stream, uint64_t nbytes);
 
-// Per-device worker that runs launches off the calling thread, so
-// back-to-back calls pipeline instead of serializing the CPU-side setup
-// behind the device.  Slots are allocated once and never freed: the worker
-// lives as long as the process.
+inline const char* acl_error() {
+    const char* message = aclGetRecentErrMsg();
+    return message != nullptr ? message : "(no runtime message)";
+}
+
+inline void cpu_pause() noexcept {
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
+// Ultra-low-overhead per-device launch worker backed by a fixed-size ring
+// buffer.  Hotpath Phase-2 launches enqueue a compact 128B LaunchTask with
+// zero heap allocation, zero mutex lock, and zero futex syscall while the
+// worker is active.
 class TaskQueue {
 public:
+    struct LaunchTask {
+        enum class Kind : uint8_t { Empty = 0, AclnnLaunch = 1, GenericFn = 2 };
+        Kind kind = Kind::Empty;
+        uint8_t owner_count = 0;
+        int index = 0;
+        void* execute = nullptr;
+        const char* name = nullptr;
+        void* workspace = nullptr;
+        uint64_t workspace_size = 0;
+        aclOpExecutor* executor = nullptr;
+        aclrtStream stream = nullptr;
+        AclArgsImpl* owners[OwnerBag::kMaxInline] = {};
+        std::function<void()>* generic_fn = nullptr;
+    };
+
     static TaskQueue& get() {
-        // Never destroyed: a worker keeps running until the process exits, so
-        // static teardown must not join (or destroy) it underneath a launch.
         static TaskQueue* queue = new TaskQueue;
         return *queue;
     }
 
-    void enqueue(int index, std::function<void()> task) {
+    // Zero-alloc fast path for Phase-2 aclnn launches.
+    void enqueue_launch(int index, const LaunchTask& task) {
         Slot& slot = slot_at(index);
-        std::unique_lock<std::mutex> lock(slot.mu);
-        // A launch that failed on the worker surfaces here, where the caller
-        // can still see it as the exception the synchronous path would throw.
-        rethrow_locked(slot);
-        start_worker(slot, index);
-        slot.in_flight.fetch_add(1, std::memory_order_acq_rel);
-        slot.tasks.push_back(std::move(task));
-        slot.pending.fetch_add(1, std::memory_order_release);
-        slot.cv.notify_one();
+        if (slot.has_error.load(std::memory_order_acquire)) [[unlikely]] {
+            rethrow_error(slot);
+        }
+        if (!slot.worker_started.load(std::memory_order_acquire)) [[unlikely]] {
+            start_worker(slot, index);
+        }
+        push_ring(slot, task);
     }
 
-    // True when nothing is queued and no task is executing on the worker.
-    // Callers that would otherwise flush before touching the stream can skip
-    // the hand-off entirely in that case: there is no queued launch to order
-    // behind, and the fast path is what keeps a lone copy from paying the
-    // cross-thread wake-up.
+    // Generic callable enqueue (cold path).
+    void enqueue(int index, std::function<void()> fn) {
+        LaunchTask task;
+        task.kind = LaunchTask::Kind::GenericFn;
+        task.index = index;
+        task.generic_fn = new std::function<void()>(std::move(fn));
+        enqueue_launch(index, task);
+    }
+
     static bool idle(int index) {
-        return slot_at(index).in_flight.load(std::memory_order_acquire) == 0;
+        const Slot& slot = slot_at(index);
+        return slot.completed.load(std::memory_order_acquire) ==
+               slot.tail.load(std::memory_order_acquire);
     }
 
-    // Blocks until every task submitted so far for ``index`` has run.  Call
-    // this before any host-side wait (stream/device synchronize) so queued
-    // launches cannot slip past it.  A drain issued from the worker itself has
-    // nothing to wait for: tasks run in submission order on that one thread.
-    //
-    // ``wait`` is the noexcept form, for drains that run from a destructor or
-    // another place that cannot throw (an allocating free, an event record).
-    // The failure stays stored and surfaces at the next launch or sync.
+    // Noexcept drain: waits until all tasks submitted prior to this call finish.
     void wait(int index) {
         Slot& slot = slot_at(index);
-        auto done = std::make_shared<std::promise<void>>();
-        {
-            std::unique_lock<std::mutex> lock(slot.mu);
-            if (slot.worker.get_id() == std::this_thread::get_id()) return;
-            start_worker(slot, index);
-            const std::shared_ptr<std::promise<void>> signal = done;
-            slot.in_flight.fetch_add(1, std::memory_order_acq_rel);
-            slot.tasks.push_back([signal] { signal->set_value(); });
-            slot.pending.fetch_add(1, std::memory_order_release);
-            slot.cv.notify_one();
+        if (!slot.worker_started.load(std::memory_order_acquire)) return;
+        if (slot.worker_id == std::this_thread::get_id()) return;
+        const uint64_t target = slot.tail.load(std::memory_order_acquire);
+        if (slot.completed.load(std::memory_order_acquire) >= target) return;
+        for (int spins = 0; spins < kDrainSpinBudget; ++spins) {
+            if (slot.completed.load(std::memory_order_acquire) >= target) return;
+            cpu_pause();
         }
-        done->get_future().wait();
+        slot.drain_waiters.fetch_add(1, std::memory_order_seq_cst);
+        {
+            std::unique_lock<std::mutex> lock(slot.drain_mu);
+            slot.drain_cv.wait(lock, [&] {
+                return slot.completed.load(std::memory_order_acquire) >= target;
+            });
+        }
+        slot.drain_waiters.fetch_sub(1, std::memory_order_release);
     }
 
-    // ``wait`` plus the stored failure, for the synchronous entry points where
-    // the caller can see the exception the old synchronous path would raise.
+    // Waits and rethrows the first deferred launch exception, if any.
     void drain(int index) {
-        Slot& slot = slot_at(index);
-        {
-            std::unique_lock<std::mutex> lock(slot.mu);
-            if (slot.worker.get_id() == std::this_thread::get_id()) return;
-        }
         wait(index);
-        std::unique_lock<std::mutex> lock(slot.mu);
-        rethrow_locked(slot);
+        Slot& slot = slot_at(index);
+        if (slot.has_error.load(std::memory_order_acquire)) [[unlikely]] {
+            rethrow_error(slot);
+        }
     }
 
 private:
     static constexpr int kSlotCount = 64;
-    // Loop iterations the worker stays awake waiting for the next launch.
-    static constexpr int kSpinBudget = 4000;
+    static constexpr size_t kRingCapacity = 4096;
+    static constexpr size_t kRingMask = kRingCapacity - 1;
+    // Spin budget on aarch64 yield (~few tens of microseconds) to avoid futex
+    // sleep/wake between back-to-back eager launches.
+    static constexpr int kWorkerSpinBudget = 20000;
+    static constexpr int kDrainSpinBudget = 4000;
 
     struct Slot {
-        std::deque<std::function<void()>> tasks;
-        std::mutex mu;
-        std::condition_variable cv;
+        alignas(64) std::atomic<uint64_t> tail{0};
+        alignas(64) std::atomic<uint64_t> head{0};
+        alignas(64) std::atomic<uint64_t> completed{0};
+        alignas(64) std::atomic<bool> sleeping{false};
+        alignas(64) std::atomic<uint32_t> drain_waiters{0};
+        alignas(64) std::atomic<bool> has_error{false};
+        alignas(64) std::atomic<bool> worker_started{false};
+        alignas(64) std::atomic_flag producer_lock = ATOMIC_FLAG_INIT;
+
+        LaunchTask* ring = nullptr;
         std::thread worker;
-        // First failure a queued launch hit, rethrown on the calling thread.
+        std::thread::id worker_id{};
+        std::mutex start_mu;
+        std::mutex sleep_mu;
+        std::condition_variable sleep_cv;
+        std::mutex drain_mu;
+        std::condition_variable drain_cv;
+        std::mutex error_mu;
         std::exception_ptr error;
-        // Tasks queued plus the one the worker is running.  The atomic lets a
-        // caller see an idle worker without a lock or a thread hand-off.
-        std::atomic<int> in_flight{0};
-        // Tasks waiting in ``tasks``.  The worker reads it without the lock to
-        // decide whether to stay awake for the next launch.
-        std::atomic<int> pending{0};
     };
 
-    // Requires ``slot.mu``.
-    static void rethrow_locked(Slot& slot) {
-        if (!slot.error) return;
-        std::exception_ptr error = slot.error;
-        slot.error = nullptr;
-        std::rethrow_exception(error);
+    static void rethrow_error(Slot& slot) {
+        std::exception_ptr err;
+        {
+            std::lock_guard<std::mutex> lock(slot.error_mu);
+            err = slot.error;
+            slot.error = nullptr;
+            slot.has_error.store(false, std::memory_order_release);
+        }
+        if (err) std::rethrow_exception(err);
     }
 
-    // A fixed table indexed by device ordinal.  It is leaked so that a worker
-    // is never torn down while it still has queued work, and so the lookup
-    // needs no lock on the launch path.
     static Slot& slot_at(int index) {
         static Slot* slots = new Slot[kSlotCount];
         adopt_process(slots);
@@ -522,99 +578,141 @@ private:
         return slots[index];
     }
 
-    // A fork leaves the worker behind in the parent: the copied slot object
-    // still names a thread that does not exist here, so a launch queued in the
-    // child would wait for a task nobody runs and the caller would hang.
-    // Whoever notices the process change first rebuilds every slot; a process
-    // has one thread at that point, so this needs no lock.
     static void adopt_process(Slot* slots) {
         static std::atomic<int> seen{0};
         const int pid = static_cast<int>(::getpid());
         const int recorded = seen.load(std::memory_order_acquire);
-        if (recorded == pid) return;
+        if (recorded == pid) [[likely]] return;
         if (recorded != 0) {
             for (int i = 0; i < kSlotCount; ++i) {
                 Slot& slot = slots[i];
-                // The inherited thread object is joinable but its thread is
-                // gone, and destroying a joinable thread calls terminate, so
-                // the storage is reused where it lies.
                 new (&slot.worker) std::thread();
-                new (&slot.mu) std::mutex();
-                new (&slot.cv) std::condition_variable();
-                slot.tasks.clear();
+                slot.worker_id = std::thread::id{};
+                new (&slot.start_mu) std::mutex();
+                new (&slot.sleep_mu) std::mutex();
+                new (&slot.sleep_cv) std::condition_variable();
+                new (&slot.drain_mu) std::mutex();
+                new (&slot.drain_cv) std::condition_variable();
+                new (&slot.error_mu) std::mutex();
                 slot.error = nullptr;
-                slot.in_flight.store(0, std::memory_order_relaxed);
-                slot.pending.store(0, std::memory_order_relaxed);
+                slot.ring = nullptr;
+                slot.tail.store(0, std::memory_order_relaxed);
+                slot.head.store(0, std::memory_order_relaxed);
+                slot.completed.store(0, std::memory_order_relaxed);
+                slot.sleeping.store(false, std::memory_order_relaxed);
+                slot.drain_waiters.store(0, std::memory_order_relaxed);
+                slot.has_error.store(false, std::memory_order_relaxed);
+                slot.worker_started.store(false, std::memory_order_relaxed);
+                slot.producer_lock.clear(std::memory_order_relaxed);
             }
         }
         seen.store(pid, std::memory_order_release);
     }
 
     static void start_worker(Slot& slot, int index) {
-        if (!slot.worker.joinable()) {
-            slot.worker = std::thread([index] { TaskQueue::get().work(index); });
+        std::lock_guard<std::mutex> lock(slot.start_mu);
+        if (slot.worker_started.load(std::memory_order_relaxed)) return;
+        if (slot.ring == nullptr) {
+            slot.ring = new LaunchTask[kRingCapacity];
+        }
+        slot.worker = std::thread([index] { TaskQueue::get().work(index); });
+        slot.worker_id = slot.worker.get_id();
+        slot.worker_started.store(true, std::memory_order_release);
+    }
+
+    static void push_ring(Slot& slot, const LaunchTask& task) {
+        while (slot.producer_lock.test_and_set(std::memory_order_acquire)) {
+            cpu_pause();
+        }
+        const uint64_t t = slot.tail.load(std::memory_order_relaxed);
+        while (t - slot.head.load(std::memory_order_acquire) >= kRingCapacity) {
+            cpu_pause();
+        }
+        slot.ring[t & kRingMask] = task;
+        slot.tail.store(t + 1, std::memory_order_seq_cst);
+        slot.producer_lock.clear(std::memory_order_release);
+
+        if (slot.sleeping.load(std::memory_order_seq_cst)) [[unlikely]] {
+            std::lock_guard<std::mutex> lk(slot.sleep_mu);
+            slot.sleep_cv.notify_one();
+        }
+    }
+
+    static void execute_task(const LaunchTask& task) {
+        if (task.kind == LaunchTask::Kind::AclnnLaunch) {
+            DeviceGuard guard(task.index);
+            using Phase2 = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
+            const aclnnStatus status = reinterpret_cast<Phase2>(task.execute)(
+                task.workspace, task.workspace_size, task.executor, task.stream);
+            TP_CHECK(status == ACL_SUCCESS, "aclnn ", task.name, " failed: ", acl_error());
+        } else if (task.kind == LaunchTask::Kind::GenericFn && task.generic_fn != nullptr) {
+            (*task.generic_fn)();
+        }
+    }
+
+    static void release_task(LaunchTask& task) noexcept {
+        for (uint8_t i = 0; i < task.owner_count; ++i) {
+            release_acl_args_impl(task.owners[i]);
+            task.owners[i] = nullptr;
+        }
+        task.owner_count = 0;
+        if (task.generic_fn != nullptr) {
+            delete task.generic_fn;
+            task.generic_fn = nullptr;
         }
     }
 
     void work(int index) {
         Slot& slot = slot_at(index);
+        uint64_t h = slot.head.load(std::memory_order_relaxed);
         for (;;) {
-            // Stay awake briefly between launches: a futex wake costs more
-            // than the launch it announces, and callers submit back to back.
-            // The budget bounds how long an idle worker keeps a core busy.
-            int spins = 0;
-            while (slot.pending.load(std::memory_order_acquire) == 0 && spins < kSpinBudget) {
-                ++spins;
-                std::this_thread::yield();
+            uint64_t t = slot.tail.load(std::memory_order_acquire);
+            if (h == t) {
+                int spins = 0;
+                while ((t = slot.tail.load(std::memory_order_acquire)) == h &&
+                       spins < kWorkerSpinBudget) {
+                    ++spins;
+                    cpu_pause();
+                }
+                if (h == t) {
+                    std::unique_lock<std::mutex> lk(slot.sleep_mu);
+                    slot.sleeping.store(true, std::memory_order_seq_cst);
+                    t = slot.tail.load(std::memory_order_seq_cst);
+                    if (h == t) {
+                        slot.sleep_cv.wait(lk, [&] {
+                            return slot.tail.load(std::memory_order_acquire) != h;
+                        });
+                    }
+                    slot.sleeping.store(false, std::memory_order_release);
+                    continue;
+                }
             }
-            std::function<void()> task;
-            {
-                std::unique_lock<std::mutex> lock(slot.mu);
-                slot.cv.wait(lock, [&] { return !slot.tasks.empty(); });
-                task = std::move(slot.tasks.front());
-                slot.tasks.pop_front();
-                slot.pending.fetch_sub(1, std::memory_order_relaxed);
+            while (h != t) {
+                LaunchTask task = slot.ring[h & kRingMask];
+                slot.ring[h & kRingMask].kind = LaunchTask::Kind::Empty;
+                ++h;
+                slot.head.store(h, std::memory_order_release);
+                try {
+                    execute_task(task);
+                } catch (...) {
+                    std::lock_guard<std::mutex> err_lk(slot.error_mu);
+                    if (!slot.error) {
+                        slot.error = std::current_exception();
+                        slot.has_error.store(true, std::memory_order_release);
+                    }
+                }
+                release_task(task);
+                slot.completed.store(h, std::memory_order_seq_cst);
+                if (slot.drain_waiters.load(std::memory_order_seq_cst) > 0) [[unlikely]] {
+                    std::lock_guard<std::mutex> dlk(slot.drain_mu);
+                    slot.drain_cv.notify_all();
+                }
             }
-            try {
-                task();
-            } catch (...) {
-                // The caller is not on this thread, so keep the failure and
-                // rethrow it at its next enqueue or drain.
-                std::lock_guard<std::mutex> guard(slot.mu);
-                if (!slot.error) slot.error = std::current_exception();
-            }
-            slot.in_flight.fetch_sub(1, std::memory_order_release);
         }
     }
 };
 
-// A queued launch outlives the caller's frame, so an argument that only
-// borrows storage has to be copied before it is handed to the worker.  Kernel
-// code passes mode strings as stack buffers (``char mode[] = "none"``), and
-// those would otherwise be read after the call returned.
-template <typename T>
-struct ArgHolder {
-    explicit ArgHolder(T argument) : value(argument) {}
-    T get() const { return value; }
-    T value;
-};
-
-template <>
-struct ArgHolder<const char*> {
-    explicit ArgHolder(const char* argument) : value(argument != nullptr ? argument : "") {}
-    const char* get() const { return value.c_str(); }
-    std::string value;
-};
-
-template <>
-struct ArgHolder<char*> {
-    explicit ArgHolder(char* argument) : value(argument != nullptr ? argument : "") {}
-    char* get() const { return const_cast<char*>(value.c_str()); }
-    std::string value;
-};
-
-// The pipeline is on by default, matching the launcher behaviour of the
-// reference frontend; ``TP_NPU_PIPELINE=0`` restores synchronous launches.
+// The pipeline is on by default; ``TP_NPU_PIPELINE=0`` forces synchronous launches.
 inline bool pipeline_enabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("TP_NPU_PIPELINE");
@@ -623,14 +721,16 @@ inline bool pipeline_enabled() {
     return enabled;
 }
 
-inline const char* acl_error() {
-    const char* message = aclGetRecentErrMsg();
-    return message != nullptr ? message : "(no runtime message)";
+// Opt-in testing knob for caching plans with workspace_size != 0 on CANN 9.2+.
+inline bool cache_workspace_enabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("TP_NPU_CACHE_WORKSPACE");
+        return env != nullptr && env[0] == '1';
+    }();
+    return enabled;
 }
 
-// Opt-in launch tracing (TP_NPU_TRACE=1) prints where a call spends its
-// host time: the executor-cache lookup, the aclnn workspace query (phase one)
-// and the launch (phase two).  Compiled in, dormant unless the env is set.
+// Opt-in launch tracing (TP_NPU_TRACE=1).
 inline bool trace_enabled() {
     static const bool on = std::getenv("TP_NPU_TRACE") != nullptr;
     return on;
@@ -641,11 +741,20 @@ inline double trace_us(const timespec& a, const timespec& b) {
            static_cast<double>(b.tv_nsec - a.tv_nsec) / 1e3;
 }
 
+// Thread-local pre-reserved buffer for executor-cache lookup keys.
+inline std::string& tls_cache_key_buf() {
+    thread_local std::string buf = [] {
+        std::string s;
+        s.reserve(512);
+        return s;
+    }();
+    buf.clear();
+    return buf;
+}
+
 } // namespace detail
 
 // One aclnn operator, resolved from the operator library on first use.
-// ``run`` takes the arguments in call order: tensor and scalar views, or
-// plain values such as dimensions.  A cache hit skips phase one entirely.
 class OpApi {
 public:
     explicit OpApi(const char* name);
@@ -654,36 +763,45 @@ public:
 
     template <typename... A>
     void run(int index, A... args) const {
-        // Phase one parses the caller's acl descriptors, so it has to run
-        // before this call returns and the caller destroys them — the
-        // reference implementation (torch_npu) runs its workspace query
-        // synchronously for exactly that reason. Only phase two, which needs
-        // nothing but the executor and the stream, is deferred to the worker.
         const aclrtStream stream = npu::stream(index);
-        const PreparedLaunch prepared = prepare_launch(index, stream, args...);
-        if (detail::pipeline_enabled()) {
-            // The executor's tiling may still read the descriptors phase one
-            // saw (DSL operators tile at execute time), so the queued task
-            // must keep them alive: the ArgHolder copies carry the shared
-            // owners of the descriptor storage.
-            auto held = std::make_tuple(detail::ArgHolder<A>(args)...);
-            detail::TaskQueue::get().enqueue(index, [this, index, stream, prepared, held]() {
-                (void)held;  // keeps the descriptor storage alive past phase two
-                execute_body(index, stream, prepared);
-            });
-        } else {
-            execute_body(index, stream, prepared);
+        const bool capturing = npu::is_stream_capturing(index, stream);
+        const PreparedLaunch prepared = prepare_launch(index, stream, capturing, args...);
+        if (!capturing && detail::pipeline_enabled()) {
+            detail::OwnerBag owners;
+            (detail::collect_owner(owners, args), ...);
+            if (!owners.overflow && !prepared.trace) [[likely]] {
+                for (uint8_t i = 0; i < owners.count; ++i) {
+                    detail::retain_acl_args_impl(owners.items[i]);
+                }
+                detail::TaskQueue::LaunchTask task;
+                task.kind = detail::TaskQueue::LaunchTask::Kind::AclnnLaunch;
+                task.index = index;
+                task.execute = execute_;
+                task.name = name_;
+                task.workspace = prepared.workspace;
+                task.workspace_size = prepared.workspace_size;
+                task.executor = prepared.executor;
+                task.stream = stream;
+                task.owner_count = owners.count;
+                for (uint8_t i = 0; i < owners.count; ++i) {
+                    task.owners[i] = owners.items[i];
+                }
+                detail::TaskQueue::get().enqueue_launch(index, task);
+                return;
+            }
+            detail::TaskQueue::get().drain(index);
+        }
+        execute_body(index, stream, prepared);
+        if (prepared.capture_workspace != nullptr) {
+            raw_delete(prepared.capture_workspace);
         }
     }
 
-    // One parsed launch: phase one (executor creation, workspace sizing) ran
-    // on the calling thread while the caller's acl descriptors were alive;
-    // the deferred phase two only needs the executor and the stream.
     struct PreparedLaunch {
         aclOpExecutor* executor = nullptr;
         uint64_t workspace_size = 0;
         void* workspace = nullptr;
-        // Filled only when TP_NPU_TRACE is set.
+        void* capture_workspace = nullptr;
         uint64_t key = 0;
         bool cacheable = false;
         bool cache_hit = false;
@@ -692,13 +810,13 @@ public:
     };
 
     template <typename... A>
-    PreparedLaunch prepare_launch(int index, aclrtStream stream, A... args) const {
+    PreparedLaunch prepare_launch(int index, aclrtStream stream, bool capturing, A... args) const {
         const bool trace = detail::trace_enabled();
         timespec t_start{}, t_hash{}, t_cache{}, t_phase1{};
-        if (trace) detail::trace_now(&t_start);
+        if (trace) [[unlikely]] detail::trace_now(&t_start);
         DeviceGuard guard(index);
         uint64_t key = 0;
-        if (trace) {
+        if (trace) [[unlikely]] {
             key = 0xcbf29ce484222325ull;
             for (const char* p = name_; *p != '\0'; ++p) {
                 detail::hash_mix(key, static_cast<unsigned char>(*p));
@@ -706,26 +824,27 @@ public:
             (detail::hash_arg(key, args), ...);
             detail::hash_mix(key, static_cast<uint64_t>(index));
             detail::hash_mix(key, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stream)));
+            detail::trace_now(&t_hash);
         }
-        if (trace) detail::trace_now(&t_hash);
 
         const detail::ExecCacheApi& cache = detail::exec_cache_api();
+        const bool allow_ws_cache = detail::cache_workspace_enabled();
         const bool cacheable =
-            cacheable_ && !needs_workspace_.load(std::memory_order_relaxed) &&
+            !capturing && cacheable_ &&
+            (allow_ws_cache || !needs_workspace_.load(std::memory_order_relaxed)) &&
             cache_misses_.load(std::memory_order_relaxed) < kCacheMissBudget &&
             cache.find != nullptr && cache.init != nullptr &&
             cache.set_key != nullptr && cache.add_tensor_addr != nullptr;
         uint64_t workspace_size = 0;
         aclOpExecutor* executor = nullptr;
         bool cache_live = false;
-        std::string cache_buf;
+        std::string* cache_buf_ptr = nullptr;
         if (cacheable) {
             cache.init();
             cache_live = true;
-            // The library arms its per-operator caching when the caller asks
-            // whether caching is allowed; without this question the store
-            // never engages.
             if (cache.usable != nullptr) cache.usable(name_);
+            std::string& cache_buf = detail::tls_cache_key_buf();
+            cache_buf_ptr = &cache_buf;
             cache_buf.append(name_);
             detail::append_args(cache_buf, args...);
             detail::append_arg(cache_buf, static_cast<uint64_t>(index));
@@ -735,16 +854,11 @@ public:
             cache.set_key(reinterpret_cast<const uint8_t*>(cache_buf.data()), cache_buf.size());
             executor = cache.find(reinterpret_cast<const uint8_t*>(cache_buf.data()),
                                   cache_buf.size(), &workspace_size);
-            if (executor != nullptr && workspace_size != 0) {
-                // A stored plan that carries a workspace does not survive a
-                // second bracket: replaying one faults the device on an address
-                // it kept from the call that built it, even when the buffer it
-                // names has not moved.  Plans that need no workspace replay
-                // correctly, so those stay.
+            if (executor != nullptr && workspace_size != 0 && !allow_ws_cache) {
                 executor = nullptr;
             }
         }
-        if (trace) detail::trace_now(&t_cache);
+        if (trace) [[unlikely]] detail::trace_now(&t_cache);
         const bool cache_hit = executor != nullptr;
         if (cacheable && !cache_hit) cache_misses_.fetch_add(1, std::memory_order_relaxed);
         struct Release {
@@ -763,18 +877,18 @@ public:
                     detail::trace_now(&after);
                     std::fprintf(stderr, "[TPTRACE]   uninit                   %.2fus\n",
                                  detail::trace_us(before, after));
-                }
-                if (buf != nullptr) {
-                    uint64_t probe_ws = 0;
-                    aclOpExecutor* probe =
-                        cache->find(reinterpret_cast<const uint8_t*>(buf->data()), buf->size(),
-                                    &probe_ws);
-                    std::fprintf(stderr, "[TPTRACE]   post-uninit stored=%d probe_ws=%llu\n",
-                                 probe != nullptr ? 1 : 0,
-                                 static_cast<unsigned long long>(probe_ws));
+                    if (buf != nullptr) {
+                        uint64_t probe_ws = 0;
+                        aclOpExecutor* probe =
+                            cache->find(reinterpret_cast<const uint8_t*>(buf->data()), buf->size(),
+                                        &probe_ws);
+                        std::fprintf(stderr, "[TPTRACE]   post-uninit stored=%d probe_ws=%llu\n",
+                                     probe != nullptr ? 1 : 0,
+                                     static_cast<unsigned long long>(probe_ws));
+                    }
                 }
             }
-        } release{&cache, cache_live, trace, trace ? &cache_buf : nullptr};
+        } release{&cache, cache_live, trace, trace ? cache_buf_ptr : nullptr};
 
         if (executor == nullptr) {
             using Phase1 = aclnnStatus (*)(typename detail::acl_arg<A>::type..., uint64_t*,
@@ -785,30 +899,30 @@ public:
                      " workspace query failed: ", detail::acl_error());
             TP_CHECK(executor != nullptr, "aclnn ", name_, " produced no executor");
         }
-        if (trace) {
-            detail::trace_now(&t_phase1);
-            if (!cache_hit && cacheable) {
-                uint64_t probe_ws = 0;
-                aclOpExecutor* probe = cache.find(
-                    reinterpret_cast<const uint8_t*>(cache_buf.data()), cache_buf.size(),
-                    &probe_ws);
-                std::fprintf(stderr,
-                             "[TPTRACE]   store-check %-18s key=%016llx stored=%d probe_ws=%llu\n",
-                             name_, static_cast<unsigned long long>(key), probe != nullptr ? 1 : 0,
-                             static_cast<unsigned long long>(probe_ws));
-            }
-        }
+        if (trace) [[unlikely]] detail::trace_now(&t_phase1);
         if (workspace_size != 0) {
             needs_workspace_.store(true, std::memory_order_relaxed);
         }
-        void* workspace = workspace_size == 0
-                              ? nullptr
-                              : detail::workspace_for(index, stream, workspace_size);
+
+        void* workspace = nullptr;
+        void* capture_workspace = nullptr;
+        if (workspace_size != 0) {
+            if (capturing) {
+                // Allocate workspace from the active graph MemPool so it never
+                // synchronizes the device and stays valid across graph replays.
+                workspace = raw_alloc(static_cast<size_t>(workspace_size), index);
+                capture_workspace = workspace;
+            } else {
+                workspace = detail::workspace_for(index, stream, workspace_size);
+            }
+        }
+
         PreparedLaunch prepared;
         prepared.executor = executor;
         prepared.workspace_size = workspace_size;
         prepared.workspace = workspace;
-        if (trace) {
+        prepared.capture_workspace = capture_workspace;
+        if (trace) [[unlikely]] {
             prepared.key = key;
             prepared.cacheable = cacheable;
             prepared.cache_hit = cache_hit;
@@ -821,19 +935,16 @@ public:
         return prepared;
     }
 
-    // Phase two: submit the parsed launch to the stream.  Everything it needs
-    // (executor, workspace) outlives the caller's descriptors, so this runs
-    // safely on the pipeline worker.
     void execute_body(int index, aclrtStream stream, const PreparedLaunch& prepared) const {
         DeviceGuard guard(index);
         timespec t_phase2{};
-        if (prepared.trace) detail::trace_now(&t_phase2);
+        if (prepared.trace) [[unlikely]] detail::trace_now(&t_phase2);
         using Phase2 = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
         const aclnnStatus status =
             reinterpret_cast<Phase2>(execute_)(prepared.workspace, prepared.workspace_size,
                                                prepared.executor, stream);
         TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_, " failed: ", detail::acl_error());
-        if (prepared.trace) {
+        if (prepared.trace) [[unlikely]] {
             static thread_local int printed = 0;
             static const int limit = [] {
                 const char* env = std::getenv("TP_NPU_TRACE_LIMIT");
@@ -857,24 +968,13 @@ public:
         }
     }
 
-    // Launches an operator whose output extents the device only decides while
-    // it runs (masked_select, nonzero, unique).  The call waits for the device
-    // before returning, so the caller can read the real shape back from its
-    // output descriptor with ``view_shape_of``.  The executor cache is
-    // bypassed: a cached plan holds the descriptors of the call that built it,
-    // not the fresh ones this call passes in, so the shape read back would be
-    // stale.
     template <typename... A>
     void run_dynamic(int index, A... args) const {
-        // This launch is issued from the calling thread, so queued launches
-        // must reach the stream first or the order would invert.
+        aclrtStream stream = npu::stream(index);
+        TP_CHECK(!npu::is_stream_capturing(index, stream), "aclnn ", name_,
+                 " is a data-dependent dynamic-shape op and cannot run during NPUGraph capture");
         detail::TaskQueue::get().drain(index);
         DeviceGuard guard(index);
-        aclrtStream stream = npu::stream(index);
-        // The reference implementation surrounds a synchronising launch with
-        // the cache's per-thread setup under the null key: nothing is looked
-        // up, but the executor this call creates is handed back to the
-        // thread-local on the way out instead of being leaked.
         const detail::ExecCacheApi& cache = detail::exec_cache_api();
         const bool session = cache.init != nullptr && cache.uninit != nullptr;
         if (session) {
@@ -906,33 +1006,19 @@ public:
         using Phase2 = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
         status = reinterpret_cast<Phase2>(execute_)(workspace, workspace_size, executor, stream);
         TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_, " failed: ", detail::acl_error());
-        // The output extents live on the device until the launch completes.
         synchronize(index);
     }
 
 private:
-    // The toolkit cache only pays off when the same tensor addresses come
-    // back: a hit skips phase one (29.9us for aclnnMedian, 0.02us once cached),
-    // a miss costs the key build plus a store.  Operators whose inputs and
-    // outputs are freshly allocated every call never hit, and there the
-    // stores pin blocks the allocator would otherwise reuse.  So the cache
-    // stays on but gives up per operator after a few misses: the loss is then
-    // a few tens of microseconds once, not on every call.
     static constexpr int kCacheMissBudget = 4;
     const char* name_;
     void* get_workspace_ = nullptr;
     void* execute_ = nullptr;
     bool cacheable_ = false;
     mutable std::atomic<int> cache_misses_{0};
-    // Once an operator has asked for a workspace its stored plans are known to
-    // be unusable here, so later calls skip the key build and the probe.
     mutable std::atomic<bool> needs_workspace_{false};
-
 };
 
-// The extents an operator wrote into an output descriptor.  Dynamic-output
-// operators decide them during execution, so read this after a synchronized
-// launch (``OpApi::run_dynamic``) and describe the result with them.
 std::vector<int64_t> view_shape_of(const aclTensor* tensor);
 
 } // namespace npu
