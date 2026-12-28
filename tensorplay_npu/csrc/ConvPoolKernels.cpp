@@ -26,6 +26,40 @@ const OpApi& convolution_api() {
     return api;
 }
 
+// Cube math mode for convolutions (matches matmul_cube_math_type policy:
+// default 0 = KEEP_DTYPE for strict FP32 accuracy; opt-in HF32 via
+// TP_NPU_CONV_ALLOW_HF32=1 or TP_NPU_CUBE_MATH_TYPE=<0..4>).
+int8_t conv_cube_math_type(DType dtype) {
+    if (dtype != DType::Float32) return 0;
+    static const int8_t fp32_mode = []() -> int8_t {
+        if (const char* explicit_mode = std::getenv("TP_NPU_CUBE_MATH_TYPE")) {
+            if (*explicit_mode != '\0') {
+                const int val = std::atoi(explicit_mode);
+                if (val >= 0 && val <= 4) return static_cast<int8_t>(val);
+            }
+        }
+        if (const char* hf32 = std::getenv("TP_NPU_CONV_ALLOW_HF32")) {
+            if (hf32[0] == '1' || hf32[0] == 't' || hf32[0] == 'T') return 1;
+        }
+        return 0;
+    }();
+    return fp32_mode;
+}
+
+Tensor align_conv_bias(const Tensor& bias, DType dtype) {
+    if (!bias.defined()) return bias;
+    Tensor b = bias.dtype() == dtype ? bias : cast_on_device(bias, dtype);
+    return b.is_contiguous() ? b : contiguous_on_device(b);
+}
+
+Tensor conv_grad_bias_fast(const Tensor& grad_output) {
+    std::vector<int64_t> dims;
+    dims.reserve(static_cast<size_t>(grad_output.dim() - 1));
+    dims.push_back(0);
+    for (int64_t d = 2; d < grad_output.dim(); ++d) dims.push_back(d);
+    return grad_output.sum(dims, /*keepdim=*/false);
+}
+
 Tensor conv2d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bias,
                      const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
                      const std::vector<int64_t>& dilation, int64_t groups) {
@@ -58,16 +92,18 @@ Tensor conv2d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
     const std::vector<int64_t> out_shape = {N, C_out, H_out, W_out};
     Tensor out = empty_on(out_shape, dtype, index);
     if (out.numel() == 0) return out;
+    const Tensor b_aligned = align_conv_bias(bias, dtype);
     AclArgs args;
     const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCHW);
     const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCHW);
-    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclMaybeTensorRef br = args.maybe_tensor(b_aligned);
     const AclIntArrayRef strr = args.ints(stride.empty() ? std::vector<int64_t>{1, 1} : stride);
     const AclIntArrayRef padr = args.ints(padding.empty() ? std::vector<int64_t>{0, 0} : padding);
     const AclIntArrayRef dilr = args.ints(dilation.empty() ? std::vector<int64_t>{1, 1} : dilation);
     const AclIntArrayRef outpr = args.ints({0, 0});
     const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
-    convolution_api().run(index, ir, wr, br, strr, padr, dilr, false, outpr, groups, outr, 0);
+    convolution_api().run(index, ir, wr, br, strr, padr, dilr, false, outpr, groups, outr,
+                          conv_cube_math_type(dtype));
     return out;
 }
 
@@ -347,16 +383,18 @@ Tensor conv3d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
     const std::vector<int64_t> out_shape = {N, C_out, D_out, H_out, W_out};
     Tensor out = empty_on(out_shape, dtype, index);
     if (out.numel() == 0) return out;
+    const Tensor b_aligned = align_conv_bias(bias, dtype);
     AclArgs args;
     const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCDHW);
     const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCDHW);
-    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclMaybeTensorRef br = args.maybe_tensor(b_aligned);
     const AclIntArrayRef strr = args.ints(stride.empty() ? std::vector<int64_t>{1, 1, 1} : stride);
     const AclIntArrayRef padr = args.ints(padding.empty() ? std::vector<int64_t>{0, 0, 0} : padding);
     const AclIntArrayRef dilr = args.ints(dilation.empty() ? std::vector<int64_t>{1, 1, 1} : dilation);
     const AclIntArrayRef outpr = args.ints({0, 0, 0});
     const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCDHW);
-    convolution_api().run(index, ir, wr, br, strr, padr, dilr, false, outpr, groups, outr, 0);
+    convolution_api().run(index, ir, wr, br, strr, padr, dilr, false, outpr, groups, outr,
+                          conv_cube_math_type(dtype));
     return out;
 }
 
@@ -404,16 +442,18 @@ Tensor conv1d_kernel(const Tensor& input, const Tensor& weight, const Tensor& bi
     const int64_t L_out = (L_in + 2 * pL - dL * (kL - 1) - 1) / sL + 1;
     Tensor out = empty_on({N, C_out, L_out}, dtype, index);
     if (out.numel() == 0) return out;
+    const Tensor b_aligned = align_conv_bias(bias, dtype);
     AclArgs args;
     const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCL);
     const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCL);
-    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclMaybeTensorRef br = args.maybe_tensor(b_aligned);
     const AclIntArrayRef strr = args.ints(stride.empty() ? std::vector<int64_t>{1} : stride);
     const AclIntArrayRef padr = args.ints(padding.empty() ? std::vector<int64_t>{0} : padding);
     const AclIntArrayRef dilr = args.ints(dilation.empty() ? std::vector<int64_t>{1} : dilation);
     const AclIntArrayRef outpr = args.ints({0});
     const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCL);
-    convolution_api().run(index, ir, wr, br, strr, padr, dilr, false, outpr, groups, outr, 0);
+    convolution_api().run(index, ir, wr, br, strr, padr, dilr, false, outpr, groups, outr,
+                          conv_cube_math_type(dtype));
     return out;
 }
 
@@ -470,7 +510,8 @@ std::tuple<Tensor, Tensor, Tensor> conv_backward_launch(
     const AclTensorRef dwr = args.tensor_format(grad_weight, format);
     const AclTensorRef dbr = args.tensor(grad_bias);
     convolution_backward_api().run(index, gr, ir, wr, bsr, strr, padr, dilr, transposed, opr,
-                                   static_cast<int>(groups), maskr, 0, dxr, dwr, dbr);
+                                   static_cast<int>(groups), maskr, conv_cube_math_type(dtype),
+                                   dxr, dwr, dbr);
     return {mask.size() > 0 && mask[0] ? grad_input : Tensor(),
             mask.size() > 1 && mask[1] ? grad_weight : Tensor(),
             mask.size() > 2 && mask[2] ? grad_bias : Tensor()};
@@ -481,6 +522,12 @@ std::tuple<Tensor, Tensor, Tensor> conv_backward_launch(
                          const Tensor& weight, const std::vector<int64_t>& stride, \
                          const std::vector<int64_t>& padding,                      \
                          const std::vector<int64_t>& dilation, int64_t groups) {    \
+        if constexpr (WANT == 2) {                                                 \
+            if (grad_output.device().is_privateuse1() &&                           \
+                is_native_float(grad_output.dtype()) && grad_output.dim() >= 3) {  \
+                return conv_grad_bias_fast(grad_output);                           \
+            }                                                                      \
+        }                                                                          \
         if (!conv_backward_operands(grad_output, input, weight, groups)) {         \
             return cpu_fallback::Kernel<#NAME, sig::NAME>::call(                   \
                 grad_output, input, weight, stride, padding, dilation, groups);     \
@@ -511,6 +558,12 @@ TP_NPU_CONV_GRAD(conv3d_grad_bias, 2)
                          const std::vector<int64_t>& padding,                      \
                          const std::vector<int64_t>& output_padding, int64_t groups, \
                          const std::vector<int64_t>& dilation) {                   \
+        if constexpr (WANT == 2) {                                                 \
+            if (grad_output.device().is_privateuse1() &&                           \
+                is_native_float(grad_output.dtype()) && grad_output.dim() >= 3) {  \
+                return conv_grad_bias_fast(grad_output);                           \
+            }                                                                      \
+        }                                                                          \
         if (!conv_backward_operands(grad_output, input, weight, groups)) {         \
             return cpu_fallback::Kernel<#NAME, sig::NAME>::call(                   \
                 grad_output, input, weight, stride, padding, output_padding, groups, \
@@ -593,17 +646,19 @@ Tensor conv_transpose1d_kernel(const Tensor& input, const Tensor& weight, const 
     const int64_t L_out = (L_in - 1) * sL - 2 * pL + dL * (kL - 1) + 1 + oL;
     Tensor out = empty_on({N, C_out, L_out}, input.dtype(), index);
     if (out.numel() == 0) return out;
+    const Tensor b_aligned = align_conv_bias(bias, input.dtype());
     AclArgs args;
     const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCL);
     const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCL);
-    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclMaybeTensorRef br = args.maybe_tensor(b_aligned);
     const AclIntArrayRef strr = args.ints(stride.empty() ? std::vector<int64_t>{1} : stride);
     const AclIntArrayRef padr = args.ints(padding.empty() ? std::vector<int64_t>{0} : padding);
     const AclIntArrayRef dilr = args.ints(dilation.empty() ? std::vector<int64_t>{1} : dilation);
     const AclIntArrayRef outpr = args.ints(output_padding.empty() ? std::vector<int64_t>{0}
                                                                   : output_padding);
     const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCL);
-    convolution_api().run(index, ir, wr, br, strr, padr, dilr, true, outpr, groups, outr, 0);
+    convolution_api().run(index, ir, wr, br, strr, padr, dilr, true, outpr, groups, outr,
+                          conv_cube_math_type(input.dtype()));
     return out;
 }
 
@@ -639,17 +694,19 @@ Tensor conv_transpose2d_kernel(const Tensor& input, const Tensor& weight, const 
     const int64_t W_out = (W_in - 1) * sW - 2 * pW + dW * (kW - 1) + 1 + oW;
     Tensor out = empty_on({N, C_out, H_out, W_out}, input.dtype(), index);
     if (out.numel() == 0) return out;
+    const Tensor b_aligned = align_conv_bias(bias, input.dtype());
     AclArgs args;
     const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCHW);
     const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCHW);
-    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclMaybeTensorRef br = args.maybe_tensor(b_aligned);
     const AclIntArrayRef strr = args.ints(stride.empty() ? std::vector<int64_t>{1, 1} : stride);
     const AclIntArrayRef padr = args.ints(padding.empty() ? std::vector<int64_t>{0, 0} : padding);
     const AclIntArrayRef dilr = args.ints(dilation.empty() ? std::vector<int64_t>{1, 1} : dilation);
     const AclIntArrayRef outpr = args.ints(output_padding.empty() ? std::vector<int64_t>{0, 0}
                                                                   : output_padding);
     const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
-    convolution_api().run(index, ir, wr, br, strr, padr, dilr, true, outpr, groups, outr, 0);
+    convolution_api().run(index, ir, wr, br, strr, padr, dilr, true, outpr, groups, outr,
+                          conv_cube_math_type(input.dtype()));
     return out;
 }
 
@@ -692,10 +749,11 @@ Tensor conv_transpose3d_kernel(const Tensor& input, const Tensor& weight, const 
     const int64_t W_out = (W_in - 1) * sW - 2 * pW + dW * (kW - 1) + 1 + oW;
     Tensor out = empty_on({N, C_out, D_out, H_out, W_out}, input.dtype(), index);
     if (out.numel() == 0) return out;
+    const Tensor b_aligned = align_conv_bias(bias, input.dtype());
     AclArgs args;
     const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCDHW);
     const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCDHW);
-    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclMaybeTensorRef br = args.maybe_tensor(b_aligned);
     const AclIntArrayRef strr = args.ints(stride.empty() ? std::vector<int64_t>{1, 1, 1} : stride);
     const AclIntArrayRef padr = args.ints(padding.empty() ? std::vector<int64_t>{0, 0, 0} : padding);
     const AclIntArrayRef dilr = args.ints(dilation.empty() ? std::vector<int64_t>{1, 1, 1} : dilation);
@@ -703,7 +761,8 @@ Tensor conv_transpose3d_kernel(const Tensor& input, const Tensor& weight, const 
                                                ? std::vector<int64_t>{0, 0, 0}
                                                : output_padding);
     const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCDHW);
-    convolution_api().run(index, ir, wr, br, strr, padr, dilr, true, outpr, groups, outr, 0);
+    convolution_api().run(index, ir, wr, br, strr, padr, dilr, true, outpr, groups, outr,
+                          conv_cube_math_type(input.dtype()));
     return out;
 }
 

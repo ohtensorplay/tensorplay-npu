@@ -48,6 +48,21 @@ bool native_float_on_device(const Tensor& t) {
            !has_negative_stride(t);
 }
 
+// Align an optional normalization parameter (gamma/beta) to ``target_dtype``
+// and contiguity on device so AMP mixed-precision (e.g. bf16/fp16 input with
+// fp32 weight/bias) never falls back to CPU.
+std::optional<Tensor> align_norm_param(const std::optional<Tensor>& opt, DType target_dtype) {
+    if (!opt.has_value() || !opt->defined()) return std::nullopt;
+    Tensor t = opt->dtype() == target_dtype ? *opt : cast_on_device(*opt, target_dtype);
+    if (!t.is_contiguous()) t = contiguous_on_device(t);
+    return t;
+}
+
+Tensor ensure_contiguous_dtype(const Tensor& t, DType target_dtype) {
+    Tensor out = t.dtype() == target_dtype ? t : cast_on_device(t, target_dtype);
+    return out.is_contiguous() ? out : contiguous_on_device(out);
+}
+
 // ``t`` filled with one scalar value; used where an operator requires an
 // operand the front end left out (an all-ones gamma for weightless RMSNorm).
 Tensor full_on(const std::vector<int64_t>& shape, DType dtype, int index, const Scalar& value) {
@@ -204,7 +219,9 @@ std::tuple<Tensor, Tensor> fused_rms_norm_backward_kernel(
     const bool want_w = mask.size() > 1 && mask[1];
     const bool native = native_float_on_device(input) &&
                         input.numel() > 0 && native_float_on_device(grad_out) &&
-                        grad_out.dtype() == input.dtype() && native_float_on_device(rstd) &&
+                        native_float_on_device(rstd) &&
+                        (!weight.has_value() || !weight->defined() ||
+                         native_float_on_device(*weight)) &&
                         trailing_shape_matches(input, shape) &&
                         rms_norm_grad_api().valid();
     if (!native) {
@@ -218,7 +235,7 @@ std::tuple<Tensor, Tensor> fused_rms_norm_backward_kernel(
     const Tensor x = input.is_contiguous() ? input : contiguous_on_device(input);
     const Tensor xf = flatten_trailing(x, count);
     const int64_t width = xf.sizes()[static_cast<size_t>(xf.dim() - 1)];
-    const Tensor dy = grad_out.is_contiguous() ? grad_out : contiguous_on_device(grad_out);
+    const Tensor dy = ensure_contiguous_dtype(grad_out, dtype);
     const Tensor dyf = flatten_trailing(dy, count);
 
     Tensor gamma;
@@ -254,10 +271,9 @@ std::tuple<Tensor, Tensor> fused_rms_norm_backward_kernel(
     }
     Tensor grad_input = want_x ? dxf.view(input.sizes().vec()) : Tensor();
     Tensor grad_weight;
-    if (want_w) {
-        grad_weight = weight.has_value() && weight->defined()
-                          ? dwf.view(normalized)
-                          : Tensor();
+    if (want_w && weight.has_value() && weight->defined()) {
+        Tensor gw = dwf.view(normalized);
+        grad_weight = gw.dtype() == weight->dtype() ? gw : cast_on_device(gw, weight->dtype());
     }
     return {grad_input, grad_weight};
 }
@@ -295,10 +311,8 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_impl(const Tensor& input,
     Tensor mean = empty_on(stats_shape, DType::Float32, index);
     Tensor rstd = empty_on(stats_shape, DType::Float32, index);
     if (x.numel() != 0) {
-        std::optional<Tensor> w = weight;
-        std::optional<Tensor> b = bias;
-        if (w.has_value() && w->defined() && !w->is_contiguous()) w = contiguous_on_device(*w);
-        if (b.has_value() && b->defined() && !b->is_contiguous()) b = contiguous_on_device(*b);
+        std::optional<Tensor> w = align_norm_param(weight, dtype);
+        std::optional<Tensor> b = align_norm_param(bias, dtype);
         AclArgs args;
         const AclTensorRef xr = args.tensor(x);
         const AclIntArrayRef sr = args.ints(shape);
@@ -320,10 +334,10 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_kernel(const Tensor& input,
                   input.numel() > 0 && trailing_shape_matches(input, normalized_shape) &&
                   layer_norm_api().valid();
     if (native && weight.has_value() && weight->defined()) {
-        native = native_float_on_device(*weight) && weight->dtype() == input.dtype();
+        native = native_float_on_device(*weight) && weight->sizes().vec() == normalized_shape;
     }
     if (native && bias.has_value() && bias->defined()) {
-        native = native_float_on_device(*bias) && bias->dtype() == input.dtype();
+        native = native_float_on_device(*bias) && bias->sizes().vec() == normalized_shape;
     }
     if (!native) {
         return cpu_fallback::Kernel<"native_layer_norm", sig::native_layer_norm>::call(
@@ -342,10 +356,10 @@ Tensor layer_norm_plain_kernel(const Tensor& input,
                   input.numel() > 0 && trailing_shape_matches(input, normalized_shape) &&
                   layer_norm_api().valid();
     if (native && weight.has_value() && weight->defined()) {
-        native = native_float_on_device(*weight) && weight->dtype() == input.dtype();
+        native = native_float_on_device(*weight) && weight->sizes().vec() == normalized_shape;
     }
     if (native && bias.has_value() && bias->defined()) {
-        native = native_float_on_device(*bias) && bias->dtype() == input.dtype();
+        native = native_float_on_device(*bias) && bias->sizes().vec() == normalized_shape;
     }
     if (!native) {
         return cpu_fallback::Kernel<"layer_norm", sig::layer_norm>::call(
@@ -363,8 +377,12 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_kernel(
     const bool want_b = mask.size() > 2 && mask[2];
     const bool native = native_float_on_device(input) &&
                         input.numel() > 0 && native_float_on_device(grad_out) &&
-                        grad_out.dtype() == input.dtype() && native_float_on_device(mean) &&
+                        native_float_on_device(mean) &&
                         native_float_on_device(rstd) &&
+                        (!weight.has_value() || !weight->defined() ||
+                         native_float_on_device(*weight)) &&
+                        (!bias.has_value() || !bias->defined() ||
+                         native_float_on_device(*bias)) &&
                         trailing_shape_matches(input, normalized_shape) &&
                         layer_norm_backward_api().valid();
     if (!native) {
@@ -375,18 +393,16 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_kernel(
     const int index = index_of(input.device());
     const DType dtype = input.dtype();
     const Tensor x = input.is_contiguous() ? input : contiguous_on_device(input);
-    const Tensor dy = grad_out.is_contiguous() ? grad_out : contiguous_on_device(grad_out);
+    const Tensor dy = ensure_contiguous_dtype(grad_out, dtype);
 
     Tensor dx = empty_on(input.sizes().vec(), dtype, index);
     Tensor dw = empty_on(normalized_shape, dtype, index);
     Tensor db = empty_on(normalized_shape, dtype, index);
-    std::optional<Tensor> w = weight;
-    std::optional<Tensor> b = bias;
-    if (w.has_value() && w->defined() && !w->is_contiguous()) w = contiguous_on_device(*w);
-    if (b.has_value() && b->defined() && !b->is_contiguous()) b = contiguous_on_device(*b);
+    std::optional<Tensor> w = align_norm_param(weight, dtype);
+    std::optional<Tensor> b = align_norm_param(bias, dtype);
     if (dx.numel() != 0) {
-        const Tensor mc = mean.is_contiguous() ? mean : contiguous_on_device(mean);
-        const Tensor rc = rstd.is_contiguous() ? rstd : contiguous_on_device(rstd);
+        const Tensor mc = ensure_contiguous_dtype(mean, DType::Float32);
+        const Tensor rc = ensure_contiguous_dtype(rstd, DType::Float32);
         AclArgs args;
         const AclTensorRef dyr = args.tensor(dy);
         const AclTensorRef xr = args.tensor(x);
@@ -401,7 +417,21 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_kernel(
         const AclTensorRef dbr = args.tensor(db);
         layer_norm_backward_api().run(index, dyr, xr, sr, mr, rr, wr, br, or_, dxr, dwr, dbr);
     }
-    return {want_x ? dx : Tensor(), want_w ? dw : Tensor(), want_b ? db : Tensor()};
+    Tensor gx = want_x ? (dx.dtype() == grad_out.dtype() ? dx : cast_on_device(dx, grad_out.dtype()))
+                       : Tensor();
+    Tensor gw;
+    if (want_w) {
+        gw = (weight.has_value() && weight->defined() && dw.dtype() != weight->dtype())
+                 ? cast_on_device(dw, weight->dtype())
+                 : dw;
+    }
+    Tensor gb;
+    if (want_b) {
+        gb = (bias.has_value() && bias->defined() && db.dtype() != bias->dtype())
+                 ? cast_on_device(db, bias->dtype())
+                 : db;
+    }
+    return {gx, gw, gb};
 }
 
 // The public gradient entry point carries no statistics, so the forward pass
@@ -411,16 +441,15 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_public_backward_kernel(
     const Tensor& grad_output, const Tensor& input,
     const std::vector<int64_t>& normalized_shape, const std::optional<Tensor>& weight,
     const std::optional<Tensor>& bias, double eps) {
-    bool native = native_float_on_device(input) && input.is_contiguous() &&
+    bool native = native_float_on_device(input) &&
                   input.numel() > 0 && native_float_on_device(grad_output) &&
-                  grad_output.dtype() == input.dtype() &&
                   trailing_shape_matches(input, normalized_shape) &&
                   layer_norm_api().valid() && layer_norm_backward_api().valid();
     if (native && weight.has_value() && weight->defined()) {
-        native = native_float_on_device(*weight) && weight->dtype() == input.dtype();
+        native = native_float_on_device(*weight) && weight->sizes().vec() == normalized_shape;
     }
     if (native && bias.has_value() && bias->defined()) {
-        native = native_float_on_device(*bias) && bias->dtype() == input.dtype();
+        native = native_float_on_device(*bias) && bias->sizes().vec() == normalized_shape;
     }
     if (!native) {
         return cpu_fallback::Kernel<"layer_norm_backward", sig::layer_norm_backward>::call(
@@ -446,11 +475,13 @@ const OpApi& group_norm_backward_api() {
 }
 
 // The channel axis splits into ``group`` equal runs, each normalized over
-// its own spatial extent; one statistic pair per (batch, group).
+// its own spatial extent; one statistic pair per (batch, group).  Accepts
+// non-contiguous inputs and mixed-precision AMP parameters (e.g. bf16/fp16
+// input with fp32 weight/bias) by aligning operands on device.
 bool group_norm_operands(const Tensor& input, const std::optional<Tensor>& weight,
                          const std::optional<Tensor>& bias, int64_t N, int64_t C, int64_t HxW,
                          int64_t group) {
-    if (!native_float_on_device(input) || !input.is_contiguous() || input.dim() < 2) return false;
+    if (!native_float_on_device(input) || input.dim() < 2) return false;
     if (N <= 0 || C <= 0 || HxW <= 0 || group <= 0 || C % group != 0) return false;
     if (input.sizes()[0] != N || input.sizes()[1] != C) return false;
     std::vector<int64_t> spatial;
@@ -458,8 +489,7 @@ bool group_norm_operands(const Tensor& input, const std::optional<Tensor>& weigh
     if (product(spatial) != HxW) return false;
     for (const std::optional<Tensor>& option : {weight, bias}) {
         if (!option.has_value() || !option->defined()) continue;
-        if (!native_float_on_device(*option) || option->dtype() != input.dtype() ||
-            !option->is_contiguous() || product(option->sizes().vec()) != C) {
+        if (!native_float_on_device(*option) || product(option->sizes().vec()) != C) {
             return false;
         }
     }
@@ -473,14 +503,19 @@ std::tuple<Tensor, Tensor, Tensor> group_norm_impl(const Tensor& input,
                                                    double eps) {
     const int index = index_of(input.device());
     const DType dtype = input.dtype();
-    Tensor y = empty_on(input.sizes().vec(), dtype, index);
+    const Tensor x = input.is_contiguous() ? input : contiguous_on_device(input);
+    std::optional<Tensor> w = align_norm_param(weight, dtype);
+    std::optional<Tensor> b = align_norm_param(bias, dtype);
+    if (w.has_value() && w->dim() != 1) w = w->view({C});
+    if (b.has_value() && b->dim() != 1) b = b->view({C});
+    Tensor y = empty_on(x.sizes().vec(), dtype, index);
     Tensor mean = empty_on({N, group}, dtype, index);
     Tensor rstd = empty_on({N, group}, dtype, index);
     if (y.numel() != 0) {
         AclArgs args;
-        const AclTensorRef xr = args.tensor(input);
-        const AclMaybeTensorRef wr = args.maybe_tensor(weight);
-        const AclMaybeTensorRef br = args.maybe_tensor(bias);
+        const AclTensorRef xr = args.tensor(x);
+        const AclMaybeTensorRef wr = args.maybe_tensor(w);
+        const AclMaybeTensorRef br = args.maybe_tensor(b);
         const AclTensorRef yr = args.tensor(y);
         const AclTensorRef mr = args.tensor(mean);
         const AclTensorRef rr = args.tensor(rstd);
@@ -510,10 +545,10 @@ std::tuple<Tensor, Tensor, Tensor> native_group_norm_backward_kernel(
     const bool want_x = mask.size() > 0 && mask[0];
     const bool want_w = mask.size() > 1 && mask[1];
     const bool want_b = mask.size() > 2 && mask[2];
-    const bool host_stats = mean.dtype() != input.dtype() || rstd.dtype() != input.dtype();
     const bool native = group_norm_operands(input, weight, std::nullopt, N, C, HxW, group) &&
-                        native_float_on_device(grad_out) && grad_out.dtype() == input.dtype() &&
-                        mean.defined() && rstd.defined() && !host_stats &&
+                        native_float_on_device(grad_out) &&
+                        mean.defined() && native_float_on_device(mean) &&
+                        rstd.defined() && native_float_on_device(rstd) &&
                         group_norm_backward_api().valid();
     if (!native) {
         return cpu_fallback::Kernel<"native_group_norm_backward",
@@ -522,7 +557,13 @@ std::tuple<Tensor, Tensor, Tensor> native_group_norm_backward_kernel(
     }
     const int index = index_of(input.device());
     const DType dtype = input.dtype();
-    Tensor dx = want_x ? empty_on(input.sizes().vec(), dtype, index) : Tensor();
+    const Tensor x = input.is_contiguous() ? input : contiguous_on_device(input);
+    const Tensor dy = ensure_contiguous_dtype(grad_out, dtype);
+    const Tensor m = ensure_contiguous_dtype(mean, dtype);
+    const Tensor r = ensure_contiguous_dtype(rstd, dtype);
+    std::optional<Tensor> w = align_norm_param(weight, dtype);
+    if (w.has_value() && w->dim() != 1) w = w->view({C});
+    Tensor dx = want_x ? empty_on(x.sizes().vec(), dtype, index) : Tensor();
     Tensor dw = want_w ? empty_on({C}, dtype, index) : Tensor();
     Tensor db = want_b ? empty_on({C}, dtype, index) : Tensor();
     if ((want_x && dx.numel() == 0) || (want_w && dw.numel() == 0) ||
@@ -530,17 +571,87 @@ std::tuple<Tensor, Tensor, Tensor> native_group_norm_backward_kernel(
         return {dx, dw, db};
     }
     AclArgs args;
-    const AclTensorRef dyr = args.tensor(grad_out);
-    const AclTensorRef xr = args.tensor(input);
-    const AclTensorRef mr = args.tensor(mean);
-    const AclTensorRef rr = args.tensor(rstd);
-    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
+    const AclTensorRef dyr = args.tensor(dy);
+    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef mr = args.tensor(m);
+    const AclTensorRef rr = args.tensor(r);
+    const AclMaybeTensorRef wr = args.maybe_tensor(w);
     const AclBoolArrayRef or_ = args.bools(mask);
     const AclMaybeTensorRef dxr = args.maybe_tensor(dx);
     const AclMaybeTensorRef dwr = args.maybe_tensor(dw);
     const AclMaybeTensorRef dbr = args.maybe_tensor(db);
     group_norm_backward_api().run(index, dyr, xr, mr, rr, wr, N, C, HxW, group, or_, dxr, dwr, dbr);
+    if (want_x && dx.dtype() != grad_out.dtype()) {
+        dx = cast_on_device(dx, grad_out.dtype());
+    }
+    const DType param_dt = (weight.has_value() && weight->defined()) ? weight->dtype() : dtype;
+    if (want_w && dw.dtype() != param_dt) {
+        dw = cast_on_device(dw, param_dt);
+    }
+    if (want_b && db.dtype() != param_dt) {
+        db = cast_on_device(db, param_dt);
+    }
     return {dx, dw, db};
+}
+
+// Bounded forward->backward cache for public ``group_norm`` so
+// ``group_norm_backward`` reuses (mean, rstd) instead of rerunning forward
+// aclnnGroupNorm on every backward step.
+struct GroupNormSavedStats {
+    const void* input_impl = nullptr;
+    const void* input_data = nullptr;
+    uint32_t input_version = 0;
+    int64_t num_groups = 0;
+    double eps = 0.0;
+    Tensor mean;
+    Tensor rstd;
+};
+
+struct GroupNormStatsCache {
+    static constexpr size_t kCap = 32;
+    std::mutex mu;
+    GroupNormSavedStats entries[kCap];
+    size_t cursor = 0;
+
+    void save(const Tensor& input, int64_t num_groups, double eps,
+              const Tensor& mean, const Tensor& rstd) {
+        if (!input.requires_grad()) return;
+        std::lock_guard<std::mutex> lock(mu);
+        GroupNormSavedStats& e = entries[cursor % kCap];
+        cursor = (cursor + 1) % kCap;
+        e.input_impl = input.unsafeGetTensorImpl().get();
+        e.input_data = bytes_of(input);
+        e.input_version = input._version();
+        e.num_groups = num_groups;
+        e.eps = eps;
+        e.mean = mean;
+        e.rstd = rstd;
+    }
+
+    bool pop(const Tensor& input, int64_t num_groups, double eps,
+             Tensor& mean_out, Tensor& rstd_out) {
+        const void* impl = input.unsafeGetTensorImpl().get();
+        const void* data = bytes_of(input);
+        const uint32_t ver = input._version();
+        std::lock_guard<std::mutex> lock(mu);
+        for (size_t i = 0; i < kCap; ++i) {
+            GroupNormSavedStats& e = entries[i];
+            if (e.input_impl == impl && e.input_data == data && e.input_version == ver &&
+                e.num_groups == num_groups && e.eps == eps && e.mean.defined() &&
+                e.rstd.defined()) {
+                mean_out = std::move(e.mean);
+                rstd_out = std::move(e.rstd);
+                e.input_impl = nullptr;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+GroupNormStatsCache& group_norm_stats_cache() {
+    static GroupNormStatsCache* cache = new GroupNormStatsCache();
+    return *cache;
 }
 
 // The public group-normalization entry point: one partition of the channel
@@ -563,17 +674,18 @@ Tensor group_norm_kernel(const Tensor& input, int64_t num_groups, const std::opt
         return cpu_fallback::Kernel<"group_norm", sig::group_norm>::call(input, num_groups, weight,
                                                                          bias, eps);
     }
-    return std::get<0>(group_norm_impl(input, weight, bias, N, C, HxW, num_groups, eps));
+    auto res = group_norm_impl(input, weight, bias, N, C, HxW, num_groups, eps);
+    group_norm_stats_cache().save(input, num_groups, eps, std::get<1>(res), std::get<2>(res));
+    return std::get<0>(res);
 }
 
-// The public gradient entry point, expanded into the statistics pass the
-// fused backward reads and then the backward itself.
+// The public gradient entry point: reuses cached forward (mean, rstd) when
+// available, else recomputes them once on device.
 std::tuple<Tensor, Tensor, Tensor> group_norm_backward_kernel(
     const Tensor& grad_output, const Tensor& input, int64_t num_groups,
     const std::optional<Tensor>& weight, const std::optional<Tensor>& bias, double eps) {
     const bool native = native_float_on_device(input) && input.dim() >= 2 &&
-                        native_float_on_device(grad_output) &&
-                        grad_output.dtype() == input.dtype() && group_norm_api().valid() &&
+                        native_float_on_device(grad_output) && group_norm_api().valid() &&
                         group_norm_backward_api().valid();
     if (!native) {
         return cpu_fallback::Kernel<"group_norm_backward", sig::group_norm_backward>::call(
@@ -588,12 +700,21 @@ std::tuple<Tensor, Tensor, Tensor> group_norm_backward_kernel(
         return cpu_fallback::Kernel<"group_norm_backward", sig::group_norm_backward>::call(
             grad_output, input, num_groups, weight, bias, eps);
     }
-    const auto stats = group_norm_impl(input, weight, bias, N, C, HxW, num_groups, eps);
+    Tensor mean, rstd;
+    if (!group_norm_stats_cache().pop(input, num_groups, eps, mean, rstd)) {
+        auto stats = group_norm_impl(input, weight, bias, N, C, HxW, num_groups, eps);
+        mean = std::move(std::get<1>(stats));
+        rstd = std::move(std::get<2>(stats));
+    }
     const std::vector<bool> mask = {true, weight.has_value() && weight->defined(),
                                     bias.has_value() && bias->defined()};
-    return native_group_norm_backward_kernel(grad_output, input, std::get<1>(stats),
-                                             std::get<2>(stats), weight, N, C, HxW, num_groups,
-                                             mask);
+    auto grads = native_group_norm_backward_kernel(grad_output, input, mean, rstd, weight, N, C,
+                                                   HxW, num_groups, mask);
+    if (bias.has_value() && bias->defined() && std::get<2>(grads).defined() &&
+        std::get<2>(grads).dtype() != bias->dtype()) {
+        std::get<2>(grads) = cast_on_device(std::get<2>(grads), bias->dtype());
+    }
+    return grads;
 }
 
 // -- instance normalization ---------------------------------------------------
@@ -643,7 +764,7 @@ std::tuple<Tensor, Tensor, Tensor> instance_norm_backward_kernel(
     int64_t C = 0;
     int64_t HxW = 0;
     if (native_float_on_device(input) && input.dim() >= 3 &&
-        native_float_on_device(grad_output) && grad_output.dtype() == input.dtype()) {
+        native_float_on_device(grad_output)) {
         N = input.sizes()[0];
         C = input.sizes()[1];
         std::vector<int64_t> spatial;
@@ -654,7 +775,7 @@ std::tuple<Tensor, Tensor, Tensor> instance_norm_backward_kernel(
     }
     const bool native = use_input_stats && !has_running && N > 0 && C > 0 && HxW > 0 &&
                         N * C > 1 &&
-                        group_norm_operands(input, weight, std::nullopt, N, C, HxW, C) &&
+                        group_norm_operands(input, weight, bias, N, C, HxW, C) &&
                         group_norm_api().valid() && group_norm_backward_api().valid();
     if (!native) {
         return cpu_fallback::Kernel<"instance_norm_backward",
@@ -664,8 +785,13 @@ std::tuple<Tensor, Tensor, Tensor> instance_norm_backward_kernel(
     const auto stats = group_norm_impl(input, weight, std::nullopt, N, C, HxW, C, eps);
     const std::vector<bool> mask = {true, weight.has_value() && weight->defined(),
                                     bias.has_value() && bias->defined()};
-    return native_group_norm_backward_kernel(grad_output, input, std::get<1>(stats),
-                                             std::get<2>(stats), weight, N, C, HxW, C, mask);
+    auto grads = native_group_norm_backward_kernel(grad_output, input, std::get<1>(stats),
+                                                   std::get<2>(stats), weight, N, C, HxW, C, mask);
+    if (bias.has_value() && bias->defined() && std::get<2>(grads).defined() &&
+        std::get<2>(grads).dtype() != bias->dtype()) {
+        std::get<2>(grads) = cast_on_device(std::get<2>(grads), bias->dtype());
+    }
+    return grads;
 }
 
 // -- batch normalization -----------------------------------------------------
@@ -680,20 +806,28 @@ DType batch_norm_stats_dtype(DType input) {
     return input == DType::Float16 || input == DType::BFloat16 ? DType::Float32 : input;
 }
 
-// Channel-first float operands with per-channel parameters of the same type;
-// evaluation needs the running statistics, training updates them.
+// Channel-first float operands with per-channel parameters (same dtype as
+// input OR Float32 for AMP mixed-precision); evaluation needs the running
+// statistics, training updates them in-place.
+bool batch_norm_param_dtype_ok(DType param_dt, DType input_dt) {
+    if (param_dt == input_dt) return true;
+    return (input_dt == DType::Float16 || input_dt == DType::BFloat16) &&
+           param_dt == DType::Float32;
+}
+
 bool batch_norm_operands(const Tensor& input, const std::optional<Tensor>& weight,
                          const std::optional<Tensor>& bias,
                          const std::optional<Tensor>& running_mean,
                          const std::optional<Tensor>& running_var, bool training) {
-    if (!native_float_on_device(input) || !input.is_contiguous()) return false;
+    if (!native_float_on_device(input)) return false;
     if (input.dim() != 4 && input.dim() != 5) return false;
     if (input.numel() == 0) return false;
     const int64_t channels = input.sizes()[1];
     for (const std::optional<Tensor>& option : {weight, bias}) {
         if (!option.has_value() || !option->defined()) continue;
-        if (!native_float_on_device(*option) || option->dtype() != input.dtype() ||
-            !option->is_contiguous() || option->dim() != 1 || option->sizes()[0] != channels) {
+        if (!native_float_on_device(*option) ||
+            !batch_norm_param_dtype_ok(option->dtype(), input.dtype()) ||
+            option->dim() != 1 || option->sizes()[0] != channels) {
             return false;
         }
     }
@@ -703,7 +837,8 @@ bool batch_norm_operands(const Tensor& input, const std::optional<Tensor>& weigh
     if (!training && !has_mean) return false;
     for (const std::optional<Tensor>& option : {running_mean, running_var}) {
         if (!option.has_value() || !option->defined()) continue;
-        if (!native_float_on_device(*option) || option->dtype() != input.dtype() ||
+        if (!native_float_on_device(*option) ||
+            !batch_norm_param_dtype_ok(option->dtype(), input.dtype()) ||
             !option->is_contiguous() || option->dim() != 1 || option->sizes()[0] != channels) {
             return false;
         }
@@ -722,19 +857,26 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_launch(const Tensor& input,
                                                      double eps) {
     const int index = index_of(input.device());
     const int64_t channels = input.sizes()[1];
-    const DType stats = training ? batch_norm_stats_dtype(input.dtype()) : input.dtype();
-    Tensor out = empty_on(input.sizes().vec(), input.dtype(), index);
+    const Tensor x = input.is_contiguous() ? input : contiguous_on_device(input);
+    const DType stats = batch_norm_stats_dtype(x.dtype());
+    std::optional<Tensor> w = weight;
+    std::optional<Tensor> b = bias;
+    if (w.has_value() && w->defined() && !w->is_contiguous()) w = contiguous_on_device(*w);
+    if (b.has_value() && b->defined() && !b->is_contiguous()) b = contiguous_on_device(*b);
+    Tensor out = empty_on(x.sizes().vec(), x.dtype(), index);
     Tensor save_mean = empty_on({channels}, stats, index);
     Tensor save_invstd = empty_on({channels}, stats, index);
     AclArgs args;
+    const aclFormat fmt = x.dim() == 4 ? ACL_FORMAT_NCHW
+                          : (x.dim() == 5 ? ACL_FORMAT_NCDHW : ACL_FORMAT_ND);
     // The fused normalization kernel serves the channel-first layout; the
     // statistics are plain rank-1 vectors and keep the default layout.
-    const AclTensorRef xr = args.tensor_format(input, ACL_FORMAT_NCHW);
-    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
-    const AclMaybeTensorRef br = args.maybe_tensor(bias);
+    const AclTensorRef xr = args.tensor_format(x, fmt);
+    const AclMaybeTensorRef wr = args.maybe_tensor(w);
+    const AclMaybeTensorRef br = args.maybe_tensor(b);
     const AclMaybeTensorRef mr = args.maybe_tensor(running_mean);
     const AclMaybeTensorRef vr = args.maybe_tensor(running_var);
-    const AclTensorRef orr = args.tensor_format(out, ACL_FORMAT_NCHW);
+    const AclTensorRef orr = args.tensor_format(out, fmt);
     const AclTensorRef smr = args.tensor(save_mean);
     const AclTensorRef sir = args.tensor(save_invstd);
     batch_norm_api().run(index, xr, wr, br, mr, vr, training, momentum, eps, orr, smr, sir);
@@ -751,20 +893,24 @@ Tensor batch_norm_eval_kernel(const Tensor& input, const std::optional<Tensor>& 
                               double eps) {
     const int index = index_of(input.device());
     const int64_t channels = input.sizes()[1];
+    const DType dt = input.dtype();
+    const Tensor x = input.is_contiguous() ? input : contiguous_on_device(input);
+    const Tensor rm = ensure_contiguous_dtype(running_mean, dt);
+    const Tensor rv = ensure_contiguous_dtype(running_var, dt);
     static const OpApi adds("aclnnAdds");
     static const OpApi rsqrt("aclnnRsqrt");
     static const OpApi sub("aclnnSub");
     static const OpApi mul("aclnnInplaceMul");
     static const OpApi add("aclnnInplaceAdd");
-    std::vector<int64_t> stat_shape(input.dim(), 1);
+    std::vector<int64_t> stat_shape(x.dim(), 1);
     stat_shape[1] = channels;
-    Tensor shifted = empty_on({channels}, running_var.dtype(), index);
-    Tensor invstd = empty_on({channels}, running_var.dtype(), index);
+    Tensor shifted = empty_on({channels}, dt, index);
+    Tensor invstd = empty_on({channels}, dt, index);
     {
         AclArgs args;
-        const AclTensorRef vr = args.tensor(running_var);
-        const AclScalarRef epsr = args.scalar(eps, running_var.dtype());
-        const AclScalarRef oner = args.scalar(1.0, running_var.dtype());
+        const AclTensorRef vr = args.tensor(rv);
+        const AclScalarRef epsr = args.scalar(eps, dt);
+        const AclScalarRef oner = args.scalar(1.0, dt);
         const AclTensorRef outr = args.tensor(shifted);
         adds.run(index, vr, epsr, oner, outr);
     }
@@ -774,14 +920,14 @@ Tensor batch_norm_eval_kernel(const Tensor& input, const std::optional<Tensor>& 
         const AclTensorRef ir = args.tensor(invstd);
         rsqrt.run(index, sr, ir);
     }
-    Tensor out = empty_on(input.sizes().vec(), input.dtype(), index);
-    const Tensor mean = running_mean.reshape(stat_shape);
+    Tensor out = empty_on(x.sizes().vec(), dt, index);
+    const Tensor mean = rm.reshape(stat_shape);
     const Tensor gain = invstd.reshape(stat_shape);
     {
         AclArgs args;
-        const AclTensorRef xr = args.tensor(input);
+        const AclTensorRef xr = args.tensor(x);
         const AclTensorRef mr = args.tensor(mean);
-        const AclScalarRef oner = args.scalar(1.0, input.dtype());
+        const AclScalarRef oner = args.scalar(1.0, dt);
         const AclTensorRef outr = args.tensor(out);
         sub.run(index, xr, mr, oner, outr);
     }
@@ -792,18 +938,18 @@ Tensor batch_norm_eval_kernel(const Tensor& input, const std::optional<Tensor>& 
         mul.run(index, xr, gr);
     }
     if (weight.has_value() && weight->defined()) {
-        const Tensor w = weight->reshape(stat_shape);
+        const Tensor w = ensure_contiguous_dtype(*weight, dt).reshape(stat_shape);
         AclArgs args;
         const AclTensorRef xr = args.tensor(out);
         const AclTensorRef wr = args.tensor(w);
         mul.run(index, xr, wr);
     }
     if (bias.has_value() && bias->defined()) {
-        const Tensor bt = bias->reshape(stat_shape);
+        const Tensor bt = ensure_contiguous_dtype(*bias, dt).reshape(stat_shape);
         AclArgs args;
         const AclTensorRef xr = args.tensor(out);
         const AclTensorRef br = args.tensor(bt);
-        const AclScalarRef oner = args.scalar(1.0, input.dtype());
+        const AclScalarRef oner = args.scalar(1.0, dt);
         add.run(index, xr, br, oner);
     }
     return out;
@@ -1032,21 +1178,22 @@ std::tuple<Tensor, Tensor, Tensor> native_batch_norm_backward_kernel(
     const std::optional<Tensor>& running_mean, const std::optional<Tensor>& running_var,
     const std::optional<Tensor>& save_mean, const std::optional<Tensor>& save_invstd,
     bool train, double eps, const std::vector<bool>& output_mask) {
-    bool native = native_float_on_device(input) && input.is_contiguous() &&
-                  native_float_on_device(grad_out) && grad_out.dtype() == input.dtype() &&
-                  grad_out.is_contiguous() && input.dim() >= 2 && input.dim() <= kMaxAclDims &&
+    bool native = native_float_on_device(input) &&
+                  native_float_on_device(grad_out) &&
+                  input.dim() >= 2 && input.dim() <= kMaxAclDims &&
                   input.numel() > 0 && output_mask.size() == 3;
     int64_t channels = 0;
     const DType stats = batch_norm_stats_dtype(input.dtype());
     if (native) {
         channels = input.sizes()[1];
         const Device device = input.device();
-        native = (!weight.has_value() || !weight->defined() ||
-                  channel_vector(weight, channels, input.dtype(), device)) &&
-                 (!running_mean.has_value() || !running_mean->defined() ||
-                  channel_vector(running_mean, channels, input.dtype(), device)) &&
-                 (!running_var.has_value() || !running_var->defined() ||
-                  channel_vector(running_var, channels, input.dtype(), device));
+        auto bn_vec_ok = [&](const std::optional<Tensor>& opt) {
+            return !opt.has_value() || !opt->defined() ||
+                   (native_float_on_device(*opt) && opt->device() == device &&
+                    batch_norm_param_dtype_ok(opt->dtype(), input.dtype()) &&
+                    opt->dim() == 1 && opt->sizes()[0] == channels);
+        };
+        native = bn_vec_ok(weight) && bn_vec_ok(running_mean) && bn_vec_ok(running_var);
         // Training reads the statistics the forward saved; evaluation works
         // from the running values instead.
         if (native && train) {
@@ -1062,23 +1209,39 @@ std::tuple<Tensor, Tensor, Tensor> native_batch_norm_backward_kernel(
             eps, output_mask);
     }
     const int index = index_of(input.device());
-    Tensor grad_input = empty_on(input.sizes().vec(), input.dtype(), index);
-    Tensor grad_weight = empty_on({channels}, input.dtype(), index);
-    Tensor grad_bias = empty_on({channels}, input.dtype(), index);
+    const Tensor x = input.is_contiguous() ? input : contiguous_on_device(input);
+    const Tensor dy = ensure_contiguous_dtype(grad_out, x.dtype());
+    const DType param_dt = (weight.has_value() && weight->defined())
+                               ? weight->dtype()
+                               : stats;
+    std::optional<Tensor> w = weight;
+    std::optional<Tensor> rm = running_mean;
+    std::optional<Tensor> rv = running_var;
+    if (w.has_value() && w->defined() && !w->is_contiguous()) w = contiguous_on_device(*w);
+    if (rm.has_value() && rm->defined() && !rm->is_contiguous()) rm = contiguous_on_device(*rm);
+    if (rv.has_value() && rv->defined() && !rv->is_contiguous()) rv = contiguous_on_device(*rv);
+    Tensor grad_input = empty_on(x.sizes().vec(), x.dtype(), index);
+    Tensor grad_weight = empty_on({channels}, param_dt, index);
+    Tensor grad_bias = empty_on({channels}, param_dt, index);
     AclArgs args;
-    const AclTensorRef gr = args.tensor(grad_out);
-    const AclTensorRef ir = args.tensor(input);
-    const AclMaybeTensorRef wr = args.maybe_tensor(weight);
-    const AclMaybeTensorRef rmr = args.maybe_tensor(running_mean);
-    const AclMaybeTensorRef rvr = args.maybe_tensor(running_var);
+    const aclFormat fmt = x.dim() == 4 ? ACL_FORMAT_NCHW
+                          : (x.dim() == 5 ? ACL_FORMAT_NCDHW : ACL_FORMAT_ND);
+    const AclTensorRef gr = args.tensor_format(dy, fmt);
+    const AclTensorRef ir = args.tensor_format(x, fmt);
+    const AclMaybeTensorRef wr = args.maybe_tensor(w);
+    const AclMaybeTensorRef rmr = args.maybe_tensor(rm);
+    const AclMaybeTensorRef rvr = args.maybe_tensor(rv);
     const AclMaybeTensorRef smr = args.maybe_tensor(save_mean);
     const AclMaybeTensorRef sir = args.maybe_tensor(save_invstd);
     const AclBoolArrayRef maskr = args.bools(output_mask);
-    const AclTensorRef dxr = args.tensor(grad_input);
+    const AclTensorRef dxr = args.tensor_format(grad_input, fmt);
     const AclTensorRef dwr = args.tensor(grad_weight);
     const AclTensorRef dbr = args.tensor(grad_bias);
     batch_norm_backward_api().run(index, gr, ir, wr, rmr, rvr, smr, sir, train, eps, maskr, dxr,
                                   dwr, dbr);
+    if (output_mask[0] && grad_input.dtype() != grad_out.dtype()) {
+        grad_input = cast_on_device(grad_input, grad_out.dtype());
+    }
     return {output_mask[0] ? grad_input : Tensor(), output_mask[1] ? grad_weight : Tensor(),
             output_mask[2] ? grad_bias : Tensor()};
 }
@@ -1096,8 +1259,8 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_kernel(
     const bool has_weight = weight.has_value() && weight->defined();
     const bool native =
         batch_norm_operands(input, weight, std::nullopt, running_mean, running_var, training) &&
-        native_float_on_device(grad_output) && grad_output.dtype() == input.dtype() &&
-        grad_output.is_contiguous() && grad_output.sizes() == input.sizes();
+        native_float_on_device(grad_output) &&
+        grad_output.sizes() == input.sizes();
     if (!native) {
         return cpu_fallback::Kernel<"batch_norm_backward", sig::batch_norm_backward>::call(
             grad_output, input, weight, running_mean, running_var, training, eps);

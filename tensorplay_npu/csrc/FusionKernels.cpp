@@ -959,6 +959,583 @@ std::tuple<Tensor, Tensor> fused_swiglu_backward_kernel(const Tensor& grad, cons
         grad, gate, up);
 }
 
+// -- Continuous-field physics attention, kNN search & fused cross entropy ----
+
+std::tuple<Tensor, Tensor> physics_slice_aggregate_npu(
+    const Tensor& features, const Tensor& slice_logits,
+    const std::optional<Tensor>& point_mask, double inv_temp) {
+    TP_CHECK(features.dim() == 4 && slice_logits.dim() == 4,
+             "_physics_slice_aggregate: expected 4-D features [B,H,N,D] and slice_logits [B,H,N,M]");
+    const int64_t B = features.size(0);
+    const int64_t H = features.size(1);
+    const int64_t N = features.size(2);
+    const int64_t D = features.size(3);
+    const int64_t M = slice_logits.size(3);
+    TP_CHECK(slice_logits.size(0) == B && slice_logits.size(1) == H && slice_logits.size(2) == N,
+             "_physics_slice_aggregate: leading dimensions [B,H,N] must match");
+    const bool has_mask = point_mask.has_value() && point_mask->defined();
+    if (has_mask) {
+        TP_CHECK(point_mask->dim() == 2 && point_mask->size(0) == B && point_mask->size(1) == N,
+                 "_physics_slice_aggregate: point_mask must have shape [B, N]");
+    }
+    const DType out_dt = (features.dtype() == DType::Float64) ? DType::Float64 : DType::Float32;
+    const Tensor f = features.dtype() == out_dt ? features : cast_on_device(features, out_dt);
+    const Tensor l =
+        slice_logits.dtype() == out_dt ? slice_logits : cast_on_device(slice_logits, out_dt);
+    Tensor scaled = inv_temp == 1.0 ? l : l.mul(Scalar(inv_temp));
+    Tensor w = scaled.softmax(-1);
+    if (has_mask) {
+        Tensor pm = point_mask->dtype() == out_dt ? *point_mask
+                                                  : cast_on_device(*point_mask, out_dt);
+        w = w.mul(pm.reshape({B, 1, N, 1}));
+    }
+    Tensor den = w.sum(2, false).unsqueeze(-1);
+    Tensor wt = w.reshape({B * H, N, M}).transpose(1, 2).contiguous();
+    Tensor ff = f.reshape({B * H, N, D}).contiguous();
+    Tensor num = wt.bmm(ff).view({B, H, M, D});
+    return {num, den};
+}
+
+std::tuple<Tensor, Tensor> physics_slice_aggregate_backward_npu(
+    const Tensor& grad_num, const Tensor& grad_den, const Tensor& features,
+    const Tensor& slice_logits, const std::optional<Tensor>& point_mask, double inv_temp) {
+    const int64_t B = features.size(0);
+    const int64_t H = features.size(1);
+    const int64_t N = features.size(2);
+    const int64_t D = features.size(3);
+    const int64_t M = slice_logits.size(3);
+    const bool has_mask = point_mask.has_value() && point_mask->defined();
+    const DType dt = (features.dtype() == DType::Float64 || slice_logits.dtype() == DType::Float64)
+                         ? DType::Float64
+                         : DType::Float32;
+    const Tensor gn = grad_num.dtype() == dt ? grad_num : cast_on_device(grad_num, dt);
+    const Tensor gd = grad_den.dtype() == dt ? grad_den : cast_on_device(grad_den, dt);
+    const Tensor f = features.dtype() == dt ? features : cast_on_device(features, dt);
+    const Tensor l = slice_logits.dtype() == dt ? slice_logits : cast_on_device(slice_logits, dt);
+
+    Tensor scaled = inv_temp == 1.0 ? l : l.mul(Scalar(inv_temp));
+    Tensor probs = scaled.softmax(-1);
+    Tensor w = probs;
+    std::optional<Tensor> pm_4d;
+    if (has_mask) {
+        Tensor pm = point_mask->dtype() == dt ? *point_mask : cast_on_device(*point_mask, dt);
+        pm_4d = pm.reshape({B, 1, N, 1});
+        w = probs.mul(*pm_4d);
+    }
+
+    Tensor w_3d = w.reshape({B * H, N, M}).contiguous();
+    Tensor gn_3d = gn.reshape({B * H, M, D}).contiguous();
+    Tensor f_3d = f.reshape({B * H, N, D}).contiguous();
+    Tensor g_feat = w_3d.bmm(gn_3d).view({B, H, N, D});
+    Tensor dot = f_3d.bmm(gn_3d.transpose(1, 2).contiguous()).view({B, H, N, M});
+    Tensor gp = dot.add(gd.reshape({B, H, 1, M}));
+    if (pm_4d.has_value()) {
+        gp = gp.mul(*pm_4d);
+    }
+    Tensor dot_gp = probs.mul(gp).sum(-1, true);
+    Tensor g_logits = probs.mul(gp.sub(dot_gp)).mul(Scalar(inv_temp));
+
+    if (g_feat.dtype() != features.dtype()) {
+        g_feat = cast_on_device(g_feat, features.dtype());
+    }
+    if (g_logits.dtype() != slice_logits.dtype()) {
+        g_logits = cast_on_device(g_logits, slice_logits.dtype());
+    }
+    return {g_feat, g_logits};
+}
+
+std::tuple<Tensor, Tensor> knn_search_npu(const Tensor& query, const Tensor& support, int64_t k,
+                                          bool return_squared) {
+    TP_CHECK(query.dim() == 3 && support.dim() == 3,
+             "_knn_search: expected 3-D query [B,N,D] and support [B,M,D]");
+    const int64_t B = query.size(0);
+    const int64_t N = query.size(1);
+    const int64_t D = query.size(2);
+    const int64_t M = support.size(1);
+    TP_CHECK(support.size(0) == B && support.size(2) == D,
+             "_knn_search: batch and coordinate dimensions must match");
+    TP_CHECK(k >= 1 && k <= M, "_knn_search: k must be in [1, M]");
+
+    const DType dt = (query.dtype() == DType::Float64) ? DType::Float64 : DType::Float32;
+    const Tensor q = query.dtype() == dt ? query : cast_on_device(query, dt);
+    const Tensor s = support.dtype() == dt ? support : cast_on_device(support, dt);
+
+    Tensor dist2;
+    if (B * N * M * D <= 262144) {
+        Tensor diff = q.unsqueeze(2).sub(s.unsqueeze(1));
+        dist2 = diff.mul(diff).sum(-1, false);
+    } else {
+        Tensor q2 = q.mul(q).sum(-1, true);
+        Tensor s2 = s.mul(s).sum(-1, false).unsqueeze(1);
+        Tensor qc = q.is_contiguous() ? q : contiguous_on_device(q);
+        Tensor st = s.transpose(1, 2).contiguous();
+        dist2 = q2.add(s2).sub(qc.bmm(st).mul(Scalar(2.0))).clamp(Scalar(0.0), std::nullopt);
+    }
+
+    auto [vals, indices] = Tensor::topk(dist2, k, -1, /*largest=*/false, /*sorted=*/true);
+    if (!return_squared) {
+        vals = vals.clamp(Scalar(0.0), std::nullopt).sqrt();
+    }
+    if (vals.dtype() != query.dtype()) {
+        vals = cast_on_device(vals, query.dtype());
+    }
+    if (indices.dtype() != DType::Int64) {
+        indices = cast_on_device(indices, DType::Int64);
+    }
+    return {vals, indices};
+}
+
+std::tuple<Tensor, Tensor, Tensor> fused_ce_fwd_npu(const Tensor& logits, const Tensor& target,
+                                                    int64_t ignore_index) {
+    TP_CHECK(logits.dim() == 2 && target.dim() == 1 && logits.size(0) == target.size(0),
+             "_fused_ce_fwd: expected 2-D logits [R,V] and 1-D target [R]");
+    const int64_t V = logits.size(1);
+    const Tensor l =
+        logits.dtype() == DType::Float32 ? logits : cast_on_device(logits, DType::Float32);
+    const Tensor t =
+        target.dtype() == DType::Int64 ? target : cast_on_device(target, DType::Int64);
+    Tensor keep = t.ne(Scalar(ignore_index));
+    Tensor safe_t = t.clamp(Scalar(int64_t(0)), Scalar(V - 1));
+    Tensor peak = std::get<0>(l.max(-1, false));
+    Tensor total = l.sub(peak.unsqueeze(-1)).exp().sum(-1, false);
+    Tensor t_val = l.gather(1, safe_t.unsqueeze(-1)).squeeze(-1);
+    Tensor raw_loss = total.log().add(peak).sub(t_val);
+    Tensor tok_loss = Tensor::where(keep, raw_loss, Scalar(0.0));
+    Tensor maxes = Tensor::where(keep, peak, Scalar(0.0));
+    Tensor sums = Tensor::where(keep, total, Scalar(1.0));
+    return {tok_loss, maxes, sums};
+}
+
+Tensor fused_ce_bwd_inplace_npu(const Tensor& logits, const Tensor& target, const Tensor& maxes,
+                                const Tensor& sums, const Tensor& grad_out, int64_t ignore_index) {
+    TP_CHECK(logits.is_contiguous(), "_fused_ce_bwd_inplace: logits must be contiguous");
+    const int64_t R = logits.size(0);
+    const int64_t V = logits.size(1);
+    const Tensor l =
+        logits.dtype() == DType::Float32 ? logits : cast_on_device(logits, DType::Float32);
+    const Tensor t =
+        target.dtype() == DType::Int64 ? target : cast_on_device(target, DType::Int64);
+    const Tensor g =
+        grad_out.dtype() == DType::Float32 ? grad_out : cast_on_device(grad_out, DType::Float32);
+    Tensor keep_f = cast_on_device(t.ne(Scalar(ignore_index)), DType::Float32);
+    Tensor scale = (g.dim() == 0 ? keep_f.mul(g) : g.reshape({R}).mul(keep_f)).unsqueeze(-1);
+    Tensor m =
+        (maxes.dtype() == DType::Float32 ? maxes : cast_on_device(maxes, DType::Float32))
+            .reshape({R, 1});
+    Tensor s =
+        (sums.dtype() == DType::Float32 ? sums : cast_on_device(sums, DType::Float32))
+            .reshape({R, 1});
+    Tensor grad = l.sub(m).exp().div(s).mul(scale);
+    Tensor safe_t = t.clamp(Scalar(int64_t(0)), Scalar(V - 1)).unsqueeze(-1);
+    grad.scatter_add_(1, safe_t, scale.neg());
+    Tensor out_cast = grad.dtype() == logits.dtype() ? grad : cast_on_device(grad, logits.dtype());
+    const_cast<Tensor&>(logits).copy_(out_cast);
+    return logits;
+}
+
+// -- Fused Multi-Tensor Optimizers (CANN 9.2 aclnnFusedAdamw / aclnnFusedAdam)
+
+const OpApi& fused_adamw_api() {
+    static const OpApi api("aclnnFusedAdamw");
+    return api;
+}
+
+const OpApi& fused_adam_api() {
+    static const OpApi api("aclnnFusedAdam");
+    return api;
+}
+
+const OpApi& apply_adamw_v2_api() {
+    static const OpApi api("aclnnApplyAdamWV2");
+    return api;
+}
+
+// Convert a scalar tensor (on CPU or NPU) to a 1-element Float32 tensor on ``dev``,
+// subtracting 1.0 when ``sub_one`` is true (because CANN aclnnFusedAdamw and
+// aclnnApplyAdamWV2 internally compute step + 1, while TensorPlay's adam.py
+// increments state_steps before invoking _fused_adamw_).
+Tensor make_device_step_f32(const Tensor& step, int dev_idx, bool sub_one) {
+    if (!sub_one && step.device().is_privateuse1() && step.dtype() == DType::Float32 &&
+        step.is_contiguous() && step.numel() == 1) {
+        return step.dim() == 1 ? step : step.reshape({1});
+    }
+    double val = 1.0;
+    if (step.device().is_cpu()) {
+        if (step.dtype() == DType::Float32) {
+            val = static_cast<double>(*static_cast<const float*>(step.data_ptr()));
+        } else if (step.dtype() == DType::Int64) {
+            val = static_cast<double>(*static_cast<const int64_t*>(step.data_ptr()));
+        } else if (step.dtype() == DType::Float64) {
+            val = *static_cast<const double*>(step.data_ptr());
+        } else {
+            val = step.to(DType::Float32).item().to<double>();
+        }
+        if (sub_one) val = std::max(0.0, val - 1.0);
+    } else {
+        Tensor s = step.dtype() == DType::Float32 ? step : cast_on_device(step, DType::Float32);
+        if (sub_one) s = s.sub(Scalar(1.0));
+        return s.is_contiguous() ? s.reshape({1}) : contiguous_on_device(s).reshape({1});
+    }
+    static std::mutex mu;
+    static Tensor* cached_step = new Tensor();
+    static int cached_dev = -1;
+    static double cached_val = -1.0;
+    std::lock_guard<std::mutex> lock(mu);
+    if (cached_step->defined() && cached_dev == dev_idx && cached_val == val) {
+        return *cached_step;
+    }
+    Tensor out = empty_on({1}, DType::Float32, dev_idx);
+    static const OpApi fill("aclnnInplaceFillScalar");
+    AclArgs args;
+    fill.run(dev_idx, args.tensor(out), args.scalar(Scalar(val), DType::Float32));
+    *cached_step = out;
+    cached_dev = dev_idx;
+    cached_val = val;
+    return *cached_step;
+}
+
+bool prepare_device_steps(const std::vector<Tensor>& state_steps, int dev_idx, bool sub_one,
+                          std::vector<Tensor>& out_steps) {
+    out_steps.clear();
+    out_steps.reserve(state_steps.size());
+    // Fast path: all CPU scalar float32 steps share the same step count (common case).
+    bool all_cpu_f32_same = !state_steps.empty() && state_steps[0].device().is_cpu() &&
+                            state_steps[0].dtype() == DType::Float32 &&
+                            state_steps[0].numel() == 1;
+    float first_val = 0.0f;
+    if (all_cpu_f32_same) {
+        first_val = *static_cast<const float*>(state_steps[0].data_ptr());
+        for (size_t i = 1; i < state_steps.size(); ++i) {
+            if (!state_steps[i].device().is_cpu() || state_steps[i].dtype() != DType::Float32 ||
+                state_steps[i].numel() != 1 ||
+                *static_cast<const float*>(state_steps[i].data_ptr()) != first_val) {
+                all_cpu_f32_same = false;
+                break;
+            }
+        }
+    }
+    if (all_cpu_f32_same) {
+        Tensor shared = make_device_step_f32(state_steps[0], dev_idx, sub_one);
+        out_steps.assign(state_steps.size(), shared);
+        return true;
+    }
+    // Fast path for NPU state_steps: batch ``step - 1`` in one multi-tensor
+    // foreach launch instead of N separate scalar-sub launches.
+    if (sub_one && !state_steps.empty()) {
+        bool all_npu_f32 = true;
+        for (const Tensor& st : state_steps) {
+            if (!st.device().is_privateuse1() || index_of(st.device()) != dev_idx ||
+                st.dtype() != DType::Float32 || !st.is_contiguous() || st.numel() != 1) {
+                all_npu_f32 = false;
+                break;
+            }
+        }
+        if (all_npu_f32) {
+            std::vector<Tensor> views;
+            views.reserve(state_steps.size());
+            for (const Tensor& st : state_steps) {
+                views.push_back(st.dim() == 1 ? st : st.reshape({1}));
+            }
+            out_steps = Tensor::_foreach_sub(views, Scalar(1.0));
+            return true;
+        }
+    }
+    for (const Tensor& st : state_steps) {
+        out_steps.push_back(make_device_step_f32(st, dev_idx, sub_one));
+    }
+    return true;
+}
+
+void fused_adamw_npu_impl(std::vector<Tensor> self, std::vector<Tensor> grads,
+                          std::vector<Tensor> exp_avgs, std::vector<Tensor> exp_avg_sqs,
+                          std::vector<Tensor> max_exp_avg_sqs,
+                          const std::vector<Tensor>& state_steps, double lr, double beta1,
+                          double beta2, double weight_decay, double eps, bool amsgrad,
+                          bool maximize, const std::optional<Tensor>& grad_scale,
+                          const std::optional<Tensor>& found_inf, bool /*exact*/) {
+    if (self.empty()) return;
+    const size_t n = self.size();
+    TP_CHECK(grads.size() == n && exp_avgs.size() == n && exp_avg_sqs.size() == n &&
+                 state_steps.size() == n && (!amsgrad || max_exp_avg_sqs.size() == n),
+             "_fused_adamw_: tensor list sizes must match");
+
+    const int dev_idx = index_of(self[0].device());
+    const DType dt = self[0].dtype();
+    const bool list_ok = is_native_float(dt) && self[0].device().is_privateuse1();
+    bool homogeneous = list_ok;
+    if (homogeneous) {
+        for (size_t i = 0; i < n; ++i) {
+            if (!self[i].device().is_privateuse1() || index_of(self[i].device()) != dev_idx ||
+                self[i].dtype() != dt || grads[i].dtype() != dt || exp_avgs[i].dtype() != dt ||
+                exp_avg_sqs[i].dtype() != dt || self[i].dim() > kMaxAclDims ||
+                (amsgrad && max_exp_avg_sqs[i].dtype() != dt)) {
+                homogeneous = false;
+                break;
+            }
+        }
+    }
+
+    if (homogeneous && fused_adamw_api().valid()) {
+        // Filter out empty tensors and route numel == 1 scalar/singleton params
+        // out of the multi-tensor aclnnFusedAdamw batch: CANN 9.2 aclnnFusedAdamw
+        // refuses to cache its executor (stored=0, ~4.7 ms/step miss) whenever
+        // ANY tensor in the list has numel == 1 (e.g. Linear(D, 1).bias).
+        // Keeping numel >= 2 tensors in aclnnFusedAdamw (as zero-copy 2-D
+        // [1, numel] views) achieves 100% executor cache hits (~0.03 ms), while
+        // the rare numel == 1 params run via aclnnApplyAdamWV2 (or an isolated
+        // tiny aclnnFusedAdamw batch when grad_scale/found_inf is present).
+        std::vector<Tensor> p_list, g_list, m_list, v_list, mv_list, st_raw;
+        std::vector<size_t> scalar_idxs;
+        p_list.reserve(n);
+        g_list.reserve(n);
+        m_list.reserve(n);
+        v_list.reserve(n);
+        mv_list.reserve(n);
+        st_raw.reserve(n);
+        auto norm_nd = [](const Tensor& t) -> Tensor {
+            if (t.is_contiguous()) return t.view({1, t.numel()});
+            if (t.dim() >= 2) return t;
+            return t.reshape({1, t.numel()});
+        };
+        for (size_t i = 0; i < n; ++i) {
+            const int64_t ne = self[i].numel();
+            if (ne == 0) continue;
+            if (ne == 1) {
+                scalar_idxs.push_back(i);
+                continue;
+            }
+            p_list.push_back(norm_nd(self[i]));
+            g_list.push_back(norm_nd(grads[i]));
+            m_list.push_back(norm_nd(exp_avgs[i]));
+            v_list.push_back(norm_nd(exp_avg_sqs[i]));
+            mv_list.push_back(norm_nd(amsgrad ? max_exp_avg_sqs[i] : exp_avg_sqs[i]));
+            st_raw.push_back(state_steps[i]);
+        }
+        if (p_list.empty() && scalar_idxs.empty()) return;
+
+        std::optional<Tensor> gs_opt;
+        if (grad_scale.has_value() && grad_scale->defined()) {
+            Tensor gs = grad_scale->device().is_privateuse1()
+                            ? *grad_scale
+                            : grad_scale->to(Device(DeviceType::PrivateUse1, dev_idx));
+            gs_opt = gs.dtype() == DType::Float32 ? gs : cast_on_device(gs, DType::Float32);
+        }
+        std::optional<Tensor> fi_opt;
+        if (found_inf.has_value() && found_inf->defined()) {
+            Tensor fi = found_inf->device().is_privateuse1()
+                            ? *found_inf
+                            : found_inf->to(Device(DeviceType::PrivateUse1, dev_idx));
+            fi_opt = fi.dtype() == DType::Float32 ? fi : cast_on_device(fi, DType::Float32);
+        }
+
+        // CANN's executor cache AddTensorAddrToCachedList caps at 1024 tensor
+        // addresses per launch (6 lists * 128 = 768 <= 1024, leaving room for
+        // optional gradScale/foundInf), so chunking at 128 keeps 100% executor
+        // cache hits (~0.07 ms/chunk vs ~9.8 ms uncached!).
+        constexpr size_t kChunk = 128;
+        bool launched = true;
+        if (!p_list.empty()) {
+            std::vector<Tensor> st_dev;
+            prepare_device_steps(st_raw, dev_idx, /*sub_one=*/true, st_dev);
+            try {
+                for (size_t off = 0; off < p_list.size(); off += kChunk) {
+                    const size_t cnt = std::min(kChunk, p_list.size() - off);
+                    std::vector<Tensor> pb(p_list.begin() + static_cast<ptrdiff_t>(off),
+                                           p_list.begin() + static_cast<ptrdiff_t>(off + cnt));
+                    std::vector<Tensor> gb(g_list.begin() + static_cast<ptrdiff_t>(off),
+                                           g_list.begin() + static_cast<ptrdiff_t>(off + cnt));
+                    std::vector<Tensor> mb(m_list.begin() + static_cast<ptrdiff_t>(off),
+                                           m_list.begin() + static_cast<ptrdiff_t>(off + cnt));
+                    std::vector<Tensor> vb(v_list.begin() + static_cast<ptrdiff_t>(off),
+                                           v_list.begin() + static_cast<ptrdiff_t>(off + cnt));
+                    std::vector<Tensor> mvb(mv_list.begin() + static_cast<ptrdiff_t>(off),
+                                            mv_list.begin() + static_cast<ptrdiff_t>(off + cnt));
+                    std::vector<Tensor> stb(st_dev.begin() + static_cast<ptrdiff_t>(off),
+                                            st_dev.begin() + static_cast<ptrdiff_t>(off + cnt));
+                    AclArgs args;
+                    fused_adamw_api().run(dev_idx,
+                                          args.tensor_list(pb),
+                                          args.tensor_list(gb),
+                                          args.tensor_list(mb),
+                                          args.tensor_list(vb),
+                                          args.tensor_list(mvb),
+                                          args.tensor_list(stb),
+                                          args.maybe_tensor(gs_opt),
+                                          args.maybe_tensor(fi_opt),
+                                          lr, beta1, beta2, weight_decay, eps, amsgrad, maximize);
+                }
+            } catch (const std::exception& e) {
+                if (const char* dbg = std::getenv("TP_NPU_DEBUG_ADAMW"); dbg && dbg[0] == '1') {
+                    std::fprintf(stderr, "[tp-npu] aclnnFusedAdamw failed: %s\n", e.what());
+                }
+                launched = false;
+            }
+        }
+        if (launched && !scalar_idxs.empty()) {
+            std::vector<Tensor> sc_raw;
+            sc_raw.reserve(scalar_idxs.size());
+            for (size_t idx : scalar_idxs) sc_raw.push_back(state_steps[idx]);
+            std::vector<Tensor> sc_dev;
+            prepare_device_steps(sc_raw, dev_idx, /*sub_one=*/true, sc_dev);
+            if (!gs_opt.has_value() && !fi_opt.has_value() && apply_adamw_v2_api().valid()) {
+                auto norm_1d = [](const Tensor& t) -> Tensor {
+                    if (t.dim() >= 1) return t;
+                    return t.view({1});
+                };
+                for (size_t j = 0; j < scalar_idxs.size(); ++j) {
+                    const size_t idx = scalar_idxs[j];
+                    std::optional<Tensor> mv =
+                        amsgrad ? std::optional<Tensor>(norm_1d(max_exp_avg_sqs[idx]))
+                                : std::nullopt;
+                    AclArgs args;
+                    apply_adamw_v2_api().run(dev_idx,
+                                             args.tensor(norm_1d(self[idx])),
+                                             args.tensor(norm_1d(exp_avgs[idx])),
+                                             args.tensor(norm_1d(exp_avg_sqs[idx])),
+                                             args.maybe_tensor(mv),
+                                             args.tensor(norm_1d(grads[idx])),
+                                             args.tensor(sc_dev[j]),
+                                             static_cast<float>(lr),
+                                             static_cast<float>(beta1),
+                                             static_cast<float>(beta2),
+                                             static_cast<float>(weight_decay),
+                                             static_cast<float>(eps),
+                                             amsgrad,
+                                             maximize);
+                }
+            } else {
+                std::vector<Tensor> sp, sg, sm, sv, smv;
+                sp.reserve(scalar_idxs.size());
+                sg.reserve(scalar_idxs.size());
+                sm.reserve(scalar_idxs.size());
+                sv.reserve(scalar_idxs.size());
+                smv.reserve(scalar_idxs.size());
+                for (size_t idx : scalar_idxs) {
+                    sp.push_back(norm_nd(self[idx]));
+                    sg.push_back(norm_nd(grads[idx]));
+                    sm.push_back(norm_nd(exp_avgs[idx]));
+                    sv.push_back(norm_nd(exp_avg_sqs[idx]));
+                    smv.push_back(norm_nd(amsgrad ? max_exp_avg_sqs[idx] : exp_avg_sqs[idx]));
+                }
+                AclArgs args;
+                fused_adamw_api().run(dev_idx,
+                                      args.tensor_list(sp),
+                                      args.tensor_list(sg),
+                                      args.tensor_list(sm),
+                                      args.tensor_list(sv),
+                                      args.tensor_list(smv),
+                                      args.tensor_list(sc_dev),
+                                      args.maybe_tensor(gs_opt),
+                                      args.maybe_tensor(fi_opt),
+                                      lr, beta1, beta2, weight_decay, eps, amsgrad, maximize);
+            }
+        }
+        if (launched) return;
+    }
+
+    // Fallback: per-tensor CANN 9.2 aclnnApplyAdamWV2 when grad_scale/found_inf absent.
+    if (homogeneous && apply_adamw_v2_api().valid() &&
+        !(grad_scale.has_value() && grad_scale->defined()) &&
+        !(found_inf.has_value() && found_inf->defined())) {
+        std::vector<Tensor> st_dev;
+        prepare_device_steps(state_steps, dev_idx, /*sub_one=*/true, st_dev);
+        for (size_t i = 0; i < n; ++i) {
+            if (self[i].numel() == 0) continue;
+            std::optional<Tensor> mv =
+                amsgrad ? std::optional<Tensor>(max_exp_avg_sqs[i]) : std::nullopt;
+            AclArgs args;
+            apply_adamw_v2_api().run(dev_idx,
+                                     args.tensor(self[i]),
+                                     args.tensor(exp_avgs[i]),
+                                     args.tensor(exp_avg_sqs[i]),
+                                     args.maybe_tensor(mv),
+                                     args.tensor(grads[i]),
+                                     args.tensor(st_dev[i]),
+                                     static_cast<float>(lr),
+                                     static_cast<float>(beta1),
+                                     static_cast<float>(beta2),
+                                     static_cast<float>(weight_decay),
+                                     static_cast<float>(eps),
+                                     amsgrad,
+                                     maximize);
+        }
+        return;
+    }
+
+    cpu_fallback::Kernel<"_fused_adamw_", sig::_fused_adamw_>::call(
+        self, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, state_steps, lr, beta1, beta2,
+        weight_decay, eps, amsgrad, maximize, grad_scale, found_inf, false);
+}
+
+void fused_adamw_tensor_lr_npu_impl(std::vector<Tensor> self, std::vector<Tensor> grads,
+                                    std::vector<Tensor> exp_avgs, std::vector<Tensor> exp_avg_sqs,
+                                    std::vector<Tensor> max_exp_avg_sqs,
+                                    const std::vector<Tensor>& state_steps, const Tensor& lr,
+                                    double beta1, double beta2, double weight_decay, double eps,
+                                    bool amsgrad, bool maximize,
+                                    const std::optional<Tensor>& grad_scale,
+                                    const std::optional<Tensor>& found_inf, bool exact) {
+    const double lr_val = lr.device().is_cpu() ? lr.to(DType::Float64).item().to<double>()
+                                               : lr.to(Device(DeviceType::CPU)).to(DType::Float64).item().to<double>();
+    fused_adamw_npu_impl(std::move(self), std::move(grads), std::move(exp_avgs),
+                         std::move(exp_avg_sqs), std::move(max_exp_avg_sqs), state_steps, lr_val,
+                         beta1, beta2, weight_decay, eps, amsgrad, maximize, grad_scale, found_inf,
+                         exact);
+}
+
+void fused_adam_npu_impl(std::vector<Tensor> self, std::vector<Tensor> grads,
+                         std::vector<Tensor> exp_avgs, std::vector<Tensor> exp_avg_sqs,
+                         std::vector<Tensor> max_exp_avg_sqs,
+                         const std::vector<Tensor>& state_steps, double lr, double beta1,
+                         double beta2, double weight_decay, double eps, bool amsgrad,
+                         bool maximize, const std::optional<Tensor>& grad_scale,
+                         const std::optional<Tensor>& found_inf, bool exact) {
+    // When weight_decay == 0, Adam and AdamW are mathematically identical, so
+    // CANN 9.2 aclnnFusedAdamw executes Adam in a single multi-tensor NPU kernel!
+    if (weight_decay == 0.0) {
+        fused_adamw_npu_impl(std::move(self), std::move(grads), std::move(exp_avgs),
+                             std::move(exp_avg_sqs), std::move(max_exp_avg_sqs), state_steps, lr,
+                             beta1, beta2, 0.0, eps, amsgrad, maximize, grad_scale, found_inf,
+                             exact);
+        return;
+    }
+    // Coupled L2 weight decay: g_eff = g + wd * p (or -wd * p if maximize), then aclnnFusedAdamw(wd=0).
+    if (!self.empty() && self[0].device().is_privateuse1() &&
+        !(grad_scale.has_value() && grad_scale->defined()) &&
+        !(found_inf.has_value() && found_inf->defined())) {
+        std::vector<Tensor> eff_grads;
+        eff_grads.reserve(grads.size());
+        const Scalar wd_s(maximize ? -weight_decay : weight_decay);
+        for (size_t i = 0; i < grads.size(); ++i) {
+            eff_grads.push_back(grads[i].add(self[i], wd_s));
+        }
+        fused_adamw_npu_impl(std::move(self), std::move(eff_grads), std::move(exp_avgs),
+                             std::move(exp_avg_sqs), std::move(max_exp_avg_sqs), state_steps, lr,
+                             beta1, beta2, 0.0, eps, amsgrad, maximize, grad_scale, found_inf,
+                             exact);
+        return;
+    }
+    cpu_fallback::Kernel<"_fused_adam_", sig::_fused_adam_>::call(
+        self, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, state_steps, lr, beta1, beta2,
+        weight_decay, eps, amsgrad, maximize, grad_scale, found_inf, exact);
+}
+
+void fused_adam_tensor_lr_npu_impl(std::vector<Tensor> self, std::vector<Tensor> grads,
+                                   std::vector<Tensor> exp_avgs, std::vector<Tensor> exp_avg_sqs,
+                                   std::vector<Tensor> max_exp_avg_sqs,
+                                   const std::vector<Tensor>& state_steps, const Tensor& lr,
+                                   double beta1, double beta2, double weight_decay, double eps,
+                                   bool amsgrad, bool maximize,
+                                   const std::optional<Tensor>& grad_scale,
+                                   const std::optional<Tensor>& found_inf, bool exact) {
+    const double lr_val = lr.device().is_cpu() ? lr.to(DType::Float64).item().to<double>()
+                                               : lr.to(Device(DeviceType::CPU)).to(DType::Float64).item().to<double>();
+    fused_adam_npu_impl(std::move(self), std::move(grads), std::move(exp_avgs),
+                        std::move(exp_avg_sqs), std::move(max_exp_avg_sqs), state_steps, lr_val,
+                        beta1, beta2, weight_decay, eps, amsgrad, maximize, grad_scale, found_inf,
+                        exact);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUFusionKernels) {
@@ -973,6 +1550,17 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUFusionKernels) {
            static_cast<sig::fused_swiglu_backward*>(&fused_swiglu_backward_kernel));
     m.impl("silu_and_mul_backward",
            static_cast<sig::silu_and_mul_backward*>(&silu_and_mul_backward_kernel));
+    m.impl("_physics_slice_aggregate", &physics_slice_aggregate_npu);
+    m.impl("_physics_slice_aggregate_backward", &physics_slice_aggregate_backward_npu);
+    m.impl("_knn_search", &knn_search_npu);
+    m.impl("_fused_ce_fwd", &fused_ce_fwd_npu);
+    m.impl("_fused_ce_bwd_inplace", &fused_ce_bwd_inplace_npu);
+    m.impl("_fused_adamw_", static_cast<sig::_fused_adamw_*>(&fused_adamw_npu_impl));
+    m.impl("_fused_adamw_.tensor_lr",
+           static_cast<sig::_fused_adamw___tensor_lr*>(&fused_adamw_tensor_lr_npu_impl));
+    m.impl("_fused_adam_", static_cast<sig::_fused_adam_*>(&fused_adam_npu_impl));
+    m.impl("_fused_adam_.tensor_lr",
+           static_cast<sig::_fused_adam___tensor_lr*>(&fused_adam_tensor_lr_npu_impl));
 }
 
 } // namespace npu
