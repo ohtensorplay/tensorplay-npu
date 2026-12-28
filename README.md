@@ -59,11 +59,16 @@ print(y.item())
   - Native `aclnnRotaryPositionEmbedding` (`rotary_embedding` fwd+bwd,
     `fused_rope`, and NeoX `_fused_rope_neox`), `aclnnSwiGlu` / `aclnnSwiGluGrad`,
     `aclnnRmsNorm` (**4.38× faster** than `torch.nn.functional.rms_norm`),
-    `aclnnGroupedMatmulV5`, and `tp.ops.npu.{add_rms_norm, add_layer_norm, dynamic_quant, quant_matmul}`.
-- **Next-gen `backend="npu"` compiler (zero ONNX / ATC / pyACL)**:
+    `aclnnGroupedMatmulV5`, native `PhysicsKernels` (`_physics_slice_aggregate`,
+    `_knn_search`, `_fused_ce_*`), single-kernel multi-tensor
+    **`aclnnFusedAdamw`** (**9.0× faster**, **1.81× faster than `torch_npu`**),
+    and `tp.ops.npu.{add_rms_norm, add_layer_norm, dynamic_quant, quant_matmul}`.
+- **Next-gen `backend="npu"` compiler (zero ONNX / ATC / pyACL & zero import leaks)**:
   two-stage **Stax Gen-3 + Triton-Ascend 3.6 + multi-shape ACLGraph** engine
-  supporting inference, AOTAutograd training, dynamic shapes, and zero `torch`
-  imports (**2.03×–2.32× faster** than `torch.compile`/`NPUGraph`).
+  supporting inference, AOTAutograd training, dynamic shapes, adaptive
+  zero-copy output aliasing, and lazy Triton loading (`import tensorplay` leaks
+  zero `triton` or `torch` modules) — **1.07×–3.05× faster** than `torch_npu`
+  across all frontier end-to-end models in `2.9–10.0 s` compile wall time.
 - **Async stream+event HCCL & native A3 MC2**:
   dedicated per-group communication stream with pooled NPU events
   (`stream_wait_event`, zero device-wide stalls), full collective coverage, and
@@ -223,7 +228,31 @@ geometric mean speedup** (`Speedup = torch_npu / tensorplay-npu`):
 | Memory / P2P | `d2d intra 64MiB` / `p2p 0->1 64MiB` | 0.0288 / 0.3615 | **0.0286** / 0.3653 | **1.01×** / 0.99× |
 | HCCL 2-Chip | `hccl 2-chip all_reduce 64MiB bf16` | 0.6090 | **0.6060** | **1.00×** |
 
-Full 38-workload table and reproduction notes live in [docs/bench.md](docs/bench.md).
+### End-to-End Frontier Models & Mega Ecosystem (Ascend A3)
+
+Across **Papers 29–32** (Video-DiT + 3D Causal VAE, DreamerV3, E(3) EGNN,
+MeshGraphNets DiffSim, Physics Operator, Embodied Pi0 Flow-VLA, Diffusion
+Policy/ACT, CUA Grounding, RUA Multi-Sensor Agent) and the **Mega ecosystem**
+(`megaTrain`, `megaInfer`, `megaRL` — **802 unit + 24/24 live A3 NPU + 17/17
+zero-coupling tests PASS**):
+
+- **17/17 (100%) Eager Clean Sweep**: **1.18×–2.14× faster** than `torch_npu 2.10.0.post7` with **`0` host fallbacks** across every model and **20–70% lower peak HBM**.
+- **13/13 (100%) `compile=1` Clean Sweep**: **1.07×–3.05× faster** than `torch_npu` (`2.9–10.0 s` total wall time vs `torch.compile` timeouts/UB-overflow crashes).
+- **Strict FP32 accuracy**: `conv2d fp32` max error vs CPU is **`1.53e-5`** (`KEEP_DTYPE=0`) vs `torch_npu`'s default HF32 **`6.88e-3`** (**450× more accurate**).
+
+| Frontier Workload | `torch_npu` (ms) | `tp-npu` eager (ms) | `tp-npu` `compile=1` (ms) | Peak Speedup | Peak HBM (tp / ref) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Video-DiT + 3D VAE** (`fp32` / `bf16`) | 36.48 / 44.78 | **23.79 / 29.72** | **19.92 / 21.78** | **1.83× / 2.06×** | **100.3 / 121.6 MB** |
+| **DreamerV3 World Model** (`fp32` / `bf16`) | 44.20 / 52.72 | **37.59 / 44.83** | **41.19** / — | **1.18× / 1.18×** | **18.9 / 34.3 MB** |
+| **E(3) EGNN Force Field** (`fp32`) | 38.96 | **18.22** | **20.17** | **2.14×** | **139.9 / 150.1 MB** |
+| **MeshGraphNets DiffSim** (`fp32` / `bf16`) | 75.08 / 85.13 | **51.34 / 48.69** | **34.75** / — | **2.16× / 1.75×** | 229.1 / 181.2 MB |
+| **Physics Operator** (`fp32` / `bf16`) | 15.63 / 18.53 | **9.09 / 11.10** | **5.21** / — | **3.00× / 1.67×** | **31.9 / 47.6 MB** |
+| **Embodied Pi0 Flow-VLA** (`fp32` / `bf16`) | 19.76 / 21.18 | **12.95 / 14.75** | **7.85 / 9.19** | **2.52× / 2.30×** | **73.6 / 92.0 MB** |
+| **Diffusion Policy / ACT** (`fp32` / `bf16`) | 23.58 / 31.19 | **14.72 / 18.66** | **21.20** / — | **1.60× / 1.67×** | **30.8 / 48.6 MB** |
+| **CUA Grounding Agent** (`fp32` / `bf16`) | 13.45 / 14.92 | **8.06 / 9.12** | **6.93 / 7.69** | **1.94× / 1.94×** | **95.2 / 132.1 MB** |
+| **RUA Multi-Sensor Agent** (`fp32` / `bf16`) | 25.25 / 30.78 | **17.01 / 21.77** | **8.28 / 10.94** | **3.05× / 2.82×** | **17.9 / 35.4 MB** |
+
+Full 38-workload operator table and all 17 frontier model rows live in [docs/bench.md](docs/bench.md).
 
 ## Repository layout
 

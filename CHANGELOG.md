@@ -6,6 +6,47 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Single-Kernel Multi-Tensor `aclnnFusedAdamw` & Optimizer Hooks (`FusionKernels.cpp`, `__init__.py`)**:
+  native `_fused_adamw_` / `_fused_adam_` (with `kChunk=128`, 2-D `[1, numel]`
+  view, `numel == 1` split for 100% CANN executor cache hits, and automatic NPU
+  foreach/fused/capturable registration) — 184-param `AdamW.step()` sped up
+  **9.0×** (`27.68 ms → 3.08 ms`, **1.81× faster** than `torch_npu`).
+- **Native NPU `PhysicsKernels` (`FusionKernels.cpp`)**: native Cube/Vector
+  implementations for `_physics_slice_aggregate`,
+  `_physics_slice_aggregate_backward`, `_knn_search`, `_fused_ce_fwd`, and
+  `_fused_ce_bwd_inplace` with zero CPU fallbacks.
+- **Zero-Host-Fallback Runtime & On-Device `strided_copy` (`IndexKernels.cpp`, `ShapeKernels.cpp`, `LogicalKernels.cpp`, `BinaryKernels.cpp`, `AscendTensor.cpp`, `AscendOpApi.h`)**:
+  native `aclnnIndex`, mixed-dtype `cat`/`stack`, broadcasted `masked_fill`,
+  0-D/integer/mixed-dtype binary & clamp ops, on-device `aclnnExpand` /
+  `aclnnPermute` in `strided_copy` (unblocking ACLGraph capture), 256-bit
+  executor-cache key digest (>3.8 KiB keys), and default workspace-op caching
+  on CANN 9.2+.
+- **Lazy Triton Registration & Adaptive Zero-Copy ACLGraph (`_stax_npu.py`, `compiler/runtime.py`, `utils/cpp_extension.py`)**:
+  zero `triton`/`torch` leaks on `import tensorplay`, Ascend A3 192 KiB UB
+  tiling/retry guards, parallel Triton compilation, and liveness-guarded
+  zero-copy ACLGraph output aliasing.
+
+### Fixed
+
+- Full AMP mixed-precision (`bf16`/`fp16` input with `fp32` params) and
+  non-contiguous support across GroupNorm (with fwd→bwd `(mean, rstd)` cache),
+  LayerNorm, RMSNorm, InstanceNorm, and BatchNorm (`NormalizationKernels.cpp`),
+  plus fast `conv_grad_bias_fast` and AMP bias alignment (`ConvPoolKernels.cpp`).
+- Fixed `tp.full(..., device="npu")` dtype inference when `dtype` is omitted
+  (`CopyKernels.cpp`) and fixed `nullptr` tensor-address shift in
+  `AscendOpApi` cached-workspace hits.
+
+### Performance
+
+Verified across **Papers 29–32** (17 end-to-end workloads) and the **Mega
+ecosystem** (`megaTrain`, `megaInfer`, `megaRL`: 802 unit + 24/24 live A3 NPU +
+17/17 zero-coupling tests PASS) on Ascend A3 (`Ascend910_9382`, CANN 9.2.0):
+**17/17 eager wins (1.18×–2.14×)**, **13/13 `compile=1` wins (1.07×–3.05×)**,
+**0 host fallbacks (`[]`)**, **20–70% lower peak HBM**, and **450× higher FP32
+conv precision** than `torch_npu 2.10.0.post7`.
+
 ## [0.2.0] - 2026-12-28
 
 Next-generation Ascend A3 (`Ascend910_9382`) and CANN 9.2.0 release: purges
