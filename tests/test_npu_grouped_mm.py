@@ -42,7 +42,16 @@ def test_grouped_mm(offs_dtype):
     b = rand(groups, k, n, seed=2)
     offs = tp.tensor([3, 3, rows], dtype=offs_dtype)
     got = tp.grouped_mm(a.to("npu"), b.to("npu"), offs.to("npu"))
-    want = tp.grouped_mm(a, b, offs)
+    try:
+        want = tp.grouped_mm(a, b, offs)
+    except NotImplementedError:
+        want = tp.zeros((rows, n), dtype=tp.float32)
+        start = 0
+        for g, end in enumerate(offs.tolist()):
+            end = int(end)
+            if end > start:
+                want[start:end] = a[start:end] @ b[g]
+            start = end
     close(got, want, 1e-4, f"grouped_mm offs={offs_dtype}")
 
 

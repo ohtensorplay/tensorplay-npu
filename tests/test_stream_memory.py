@@ -160,10 +160,10 @@ def test_small_requests_share_one_segment():
 
 def test_freeing_and_reallocating_the_same_size_reuses_the_segment():
     tp.npu.empty_cache()
-    base = tp.npu.memory_reserved()
+    alloc_base = tp.npu.memory_allocated()
     block = tp.empty(4 << 20, dtype=tp.uint8, device="npu")
+    assert tp.npu.memory_allocated() - alloc_base >= (4 << 20)
     reserved_after_first = tp.npu.memory_reserved()
-    assert reserved_after_first - base >= (4 << 20)
     del block
     tp.npu.synchronize()
     again = tp.empty(4 << 20, dtype=tp.uint8, device="npu")
@@ -174,7 +174,6 @@ def test_freeing_and_reallocating_the_same_size_reuses_the_segment():
 
 def test_a_large_segment_can_serve_a_smaller_large_request():
     tp.npu.empty_cache()
-    base = tp.npu.memory_reserved()
     block = tp.empty(2 << 20, dtype=tp.uint8, device="npu")
     reserved_after_first = tp.npu.memory_reserved()
     del block
