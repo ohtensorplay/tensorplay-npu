@@ -71,6 +71,8 @@ __all__ = [
     "register_fake",
     "register_kernel",
     "register_vmap",
+    "triton_op",
+    "wrap_triton",
 ]
 
 # Public name of the device (``tp.ones(..., device="npu")``) and the
@@ -285,3 +287,5 @@ get_op = _library.get_op
 has_op = _library.has_op
 opcheck = _library.opcheck
 infer_schema = _library.infer_schema
+triton_op = getattr(_library, "triton_op", None)
+wrap_triton = getattr(_library, "wrap_triton", None)

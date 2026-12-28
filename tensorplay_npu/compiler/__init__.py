@@ -1,13 +1,31 @@
-"""Ascend graph backend for TensorPlay.
+"""Next-gen Ascend NPU compiler backend (Stax Gen-3 + Triton-Ascend 3.6 + ACLGraph).
 
-Registering through the ``tensorplay_compiler_backends`` entry-point group
-makes the backend discoverable by name: with the CANN toolkit installed,
-``tensorplay.compile(model, backend="npu")`` exports the captured region to
-ONNX, compiles it into an offline model with the ATC converter, and runs it
-on the NPU through AscendCL.
+Registered under the ``tensorplay_compiler_backends`` entry-point group as
+``"npu"`` so ``tensorplay.compile(model, backend="npu")`` lowers NPU regions
+through Stax Triton-Ascend fusion and native CANN 9.2+ ACLGraph capture/replay.
 """
 
 from .backend import backend
-from .settings import CompilationSettings
+from .runtime import (
+    ACLGraphError,
+    ACLGraphInputDrift,
+    ACLGraphManager,
+    ACLGraphRunner,
+    aclgraph_skip_reason,
+    clear_aclgraph_cache,
+)
+from .settings import MODES, CompilationSettings, Settings, list_mode_options
 
-__all__ = ["backend", "CompilationSettings"]
+__all__ = [
+    "ACLGraphError",
+    "ACLGraphInputDrift",
+    "ACLGraphManager",
+    "ACLGraphRunner",
+    "CompilationSettings",
+    "MODES",
+    "Settings",
+    "aclgraph_skip_reason",
+    "backend",
+    "clear_aclgraph_cache",
+    "list_mode_options",
+]

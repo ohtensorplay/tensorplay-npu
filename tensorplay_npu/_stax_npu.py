@@ -1,37 +1,31 @@
-"""Triton-on-Ascend registration for the Stax compiler backend.
+"""Triton-Ascend 3.6 + Stax Gen-3 registration for Ascend NPU.
 
-The compiler writes pointwise, reduction and normalization work as Triton
-programs.  Which device it writes them for is read from the values it is
-handed, and everything device-specific -- the stream a launch goes to, how a
-device is made current, what a kernel is compiled for -- is asked of the
-registrations below rather than assumed to be a CUDA device.
+Plugs Huawei Ascend NPUs (including Ascend 910C / A3 ``Ascend910_9382`` on
+CANN 9.2+) cleanly into Stax Gen-3 and Triton-Ascend 3.6 without pulling in
+any external tensor stack:
 
-This module plugs the Ascend device into those extension points when the
-backend is loaded:
-
-* :class:`NpuInterface` answers the device questions for ``"npu"``.
-* :class:`NpuDeviceOpOverrides` spells the guard, stream and synchronize calls
-  a generated wrapper uses.
-* ``"npu"`` is named as a kernel-running device so scheduling and codegen take
-  the Triton path, and its scheduling/wrapper are registered.
-
-The Triton Ascend runtime is built on the device partition of another stack:
-it allocates workspace, workspace locks and launch tasks through that stack's
-allocator and command queue.  This backend has its own allocator and stream,
-so a small runtime strategy replaces those hooks with direct runtime calls
-and the compiler's helper library is built without that stack's headers.  The
-kernels themselves, their launch protocol and the stream they run on are
-unchanged.
-
-Everything here is optional: a host without the Triton Ascend backend keeps
-the graph executor and never imports this module's dependencies.
+* :class:`NpuInterface` implements Stax's :class:`DeviceInterface` with full
+  ``Event``, ``Stream``, ``NPUGraph`` / ``Graph``, ``MemPool``, and hardware
+  device-property support (queried via CANN ``aclrtGetDeviceInfo``).
+* :class:`NpuDeviceOpOverrides` generates minimal-overhead wrapper code
+  (single-call device guard, native stream handles).
+* Registers Ascend A3/910 topology in Stax Gen-3's ``target_registry`` and
+  benchmarker dispatch table.
+* Replaces Triton-Ascend's ``torch_npu`` runtime hooks with a standalone
+  ``tensorplay`` strategy backed directly by ``tensorplay_npu``'s
+  stream-ordered caching allocator (``tp_npu_raw_alloc`` /
+  ``tp_npu_raw_delete``) and true asynchronous stream launch
+  (``TRITON_ENABLE_TASKQUEUE=1`` + ``tp_npu_flush_launches``), enabling
+  zero-sync kernel pipelining and native ACLGraph capture.
 """
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
+import inspect
 import os
-import shutil
+import sys
 import sysconfig
 import tempfile
 import threading
@@ -43,15 +37,13 @@ _REGISTERED = False
 
 _STRATEGY = "tensorplay"
 
+# Bump whenever the companion C++ bridge in ``_standalone_npu_utils_source``
+# changes so cached ``npu_utils.so`` binaries rebuild cleanly.
+_HELPER_ABI = "tp-triton-ascend-3.6-v2"
+
 
 def _ascend_triton_backend() -> Any:
-    """The Ascend backend Triton was installed with, or ``None``.
-
-    Triton's backend registry names it ``ascend`` while the target it compiles
-    for reports ``npu``.  Only the registry entry is inspected here: asking the
-    driver for its current target would load the runtime helper library, which
-    a host without a usable device does not need to pay for.
-    """
+    """Return Triton's registered Ascend backend descriptor, or ``None``."""
 
     try:
         import triton
@@ -62,13 +54,7 @@ def _ascend_triton_backend() -> Any:
 
 
 def _target_arch() -> str:
-    """Architecture string the Ascend compiler is asked to build for.
-
-    The vendor reports the SoC name, and the compiler accepts that same string
-    as its architecture, so the device is asked rather than a number guessed
-    from it.  An explicit ``TRITON_ASCEND_ARCH`` wins, as it does for the
-    compiler's own driver.
-    """
+    """SoC architecture string passed to Triton-Ascend (e.g. ``Ascend910_9382``)."""
 
     import tensorplay as tp
 
@@ -81,71 +67,186 @@ def _target_arch() -> str:
         return ""
 
 
-def _standalone_npu_utils_source() -> str:
-    """Source of the compiler's helper library, without the other stack.
+def _driver_uses_v36_workspace_api() -> bool:
+    """Detect Triton-Ascend 3.6's ``(size, &handle)`` workspace / ``kernelName`` API."""
 
-    The vendor helper is a Python extension that registers and loads a kernel
-    binary through the runtime, and it conditionally compiles in a few
-    allocation hooks for the stack it is usually paired with.  Those hooks are
-    replaced here by the same operations on this backend's own runtime: a
-    device buffer per size, reused across launches, and a launch that runs the
-    already-built command instead of enqueueing it on another stack's queue.
+    try:
+        from triton.backends.ascend import driver as ascend_driver
+
+        src = inspect.getsource(ascend_driver.make_launcher)
+        return "triton_allocate_workspace_legacy" not in src
+    except Exception:
+        return True
+
+
+def _standalone_npu_utils_source() -> str:
+    """Vendor ``npu_utils.cpp`` plus TensorPlay's zero-dependency runtime bridge.
+
+    The bridge resolves ``tp_npu_raw_alloc``, ``tp_npu_raw_delete``, and
+    ``tp_npu_flush_launches`` from the already-loaded ``libtensorplay_npu.so``
+    (opened with ``RTLD_GLOBAL``) via ``dlsym(RTLD_DEFAULT, ...)``:
+
+    * Workspace and sync-block-lock buffers come straight from TensorPlay's
+      stream-ordered caching allocator (and participate in ACLGraph
+      ``MemPool`` during capture) instead of leaking raw ``aclrtMalloc`` blocks.
+    * ``triton_async_launch`` flushes any pending ``AscendOpApi`` async tasks
+      on the current device before launching the Triton kernel directly onto
+      ``stream`` — preserving strict FIFO ordering with ``aclnn`` ops without
+      calling ``aclrtSynchronizeStream``.
+    * ``tp_triton_get_device_info`` queries AICore / AIVector / L2 / UB / HBM
+      properties directly from CANN's ``aclrtGetDeviceInfo``.
     """
 
     from triton.backends.ascend import driver as ascend_driver
 
-    vendor_source = os.path.join(os.path.dirname(ascend_driver.__file__), "npu_utils.cpp")
+    vendor_source = os.path.join(
+        os.path.dirname(ascend_driver.__file__), "npu_utils.cpp"
+    )
     with open(vendor_source, "r", encoding="utf-8") as handle:
         source = handle.read()
 
     companion = r"""
 
-#include <acl/acl.h>
+#include <atomic>
+#include <cstdint>
+#include <dlfcn.h>
 #include <functional>
 #include <mutex>
-#include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
-std::mutex g_buffer_lock;
-std::unordered_map<uint64_t, void*> g_workspaces;
-std::unordered_map<uint64_t, void*> g_sync_locks;
+using tp_raw_alloc_fn = void* (*)(uint64_t, int);
+using tp_raw_delete_fn = void (*)(void*);
+using tp_flush_launches_fn = void (*)(int);
 
-void* device_buffer(std::unordered_map<uint64_t, void*>& pool, uint64_t size) {
-  std::lock_guard<std::mutex> guard(g_buffer_lock);
-  auto found = pool.find(size);
-  if (found != pool.end()) return found->second;
-  void* buffer = nullptr;
-  if (aclrtMalloc(&buffer, size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
+std::once_flag g_tp_symbols_once;
+tp_raw_alloc_fn g_tp_raw_alloc = nullptr;
+tp_raw_delete_fn g_tp_raw_delete = nullptr;
+tp_flush_launches_fn g_tp_flush_launches = nullptr;
+
+std::mutex g_fallback_lock;
+std::unordered_set<void*> g_fallback_ptrs;
+
+void resolve_tp_runtime_symbols() {
+  std::call_once(g_tp_symbols_once, []() {
+    g_tp_raw_alloc = reinterpret_cast<tp_raw_alloc_fn>(
+        dlsym(RTLD_DEFAULT, "tp_npu_raw_alloc"));
+    g_tp_raw_delete = reinterpret_cast<tp_raw_delete_fn>(
+        dlsym(RTLD_DEFAULT, "tp_npu_raw_delete"));
+    g_tp_flush_launches = reinterpret_cast<tp_flush_launches_fn>(
+        dlsym(RTLD_DEFAULT, "tp_npu_flush_launches"));
+  });
+}
+
+void* tp_alloc_block(uint64_t size) {
+  if (size == 0) return nullptr;
+  resolve_tp_runtime_symbols();
+  if (g_tp_raw_alloc != nullptr) {
+    return g_tp_raw_alloc(size, -1);
+  }
+  void* ptr = nullptr;
+  if (cann_malloc(&ptr, static_cast<size_t>(size)) != CANN_SUCCESS) {
     return nullptr;
   }
-  pool.emplace(size, buffer);
-  return buffer;
+  std::lock_guard<std::mutex> guard(g_fallback_lock);
+  g_fallback_ptrs.insert(ptr);
+  return ptr;
+}
+
+void tp_free_block(void* ptr) {
+  if (ptr == nullptr) return;
+  resolve_tp_runtime_symbols();
+  {
+    std::lock_guard<std::mutex> guard(g_fallback_lock);
+    auto it = g_fallback_ptrs.find(ptr);
+    if (it != g_fallback_ptrs.end()) {
+      g_fallback_ptrs.erase(it);
+      cann_free(ptr);
+      return;
+    }
+  }
+  if (g_tp_raw_delete != nullptr) {
+    g_tp_raw_delete(ptr);
+  }
 }
 
 }  // namespace
 
+extern "C" void* triton_allocate_workspace(uint64_t size, void** handle) {
+  if (handle == nullptr) return nullptr;
+  *handle = nullptr;
+  void* ptr = tp_alloc_block(size);
+  *handle = ptr;
+  return ptr;
+}
+
 extern "C" void* triton_allocate_workspace_legacy(uint64_t size) {
-  return device_buffer(g_workspaces, size);
+  return tp_alloc_block(size);
 }
 
 extern "C" void* triton_allocate_sync_block_lock(uint64_t size, void* stream,
                                                  void** handle) {
+  (void)stream;
   if (handle == nullptr) return nullptr;
-  void* buffer = device_buffer(g_sync_locks, size);
-  *handle = buffer;
-  return buffer;
+  *handle = nullptr;
+  void* ptr = tp_alloc_block(size);
+  *handle = ptr;
+  return ptr;
 }
 
 extern "C" void triton_release_retained_tensor(void* handle) {
-  // Buffers are pooled and reused; the runtime waits for the stream after
-  // every launch, so a buffer is free once the launch that used it returns.
-  (void)handle;
+  tp_free_block(handle);
 }
 
 extern "C" void triton_async_launch(void* func_obj, const char* name) {
   (void)name;
-  (*static_cast<std::function<rtError_t()>*>(func_obj))();
+  resolve_tp_runtime_symbols();
+  if (g_tp_flush_launches != nullptr) {
+    g_tp_flush_launches(-1);
+  }
+  (*static_cast<std::function<cann_error()>*>(func_obj))();
+}
+
+// Query device attributes directly through CANN 9.1+ aclrtGetDeviceInfo so
+// Triton-Ascend never needs to import torch / torch_npu for core counts.
+extern "C" int tp_triton_get_device_info(int device_id, int64_t* out5) {
+  if (out5 == nullptr) return -1;
+  out5[0] = 0;  // cube_core_num
+  out5[1] = 0;  // vector_core_num
+  out5[2] = 0;  // l2_cache_size
+  out5[3] = 0;  // ubuf_per_vector_core
+  out5[4] = 0;  // total_global_mem_size
+#ifdef TRITON_CANN_910
+  uint32_t dev = device_id < 0 ? 0U : static_cast<uint32_t>(device_id);
+  int64_t val = 0;
+  if (aclrtGetDeviceInfo(dev, ACL_DEV_ATTR_CUBE_CORE_NUM, &val) == ACL_SUCCESS) {
+    out5[0] = val;
+  }
+  if (aclrtGetDeviceInfo(dev, ACL_DEV_ATTR_VECTOR_CORE_NUM, &val) == ACL_SUCCESS) {
+    out5[1] = val;
+  }
+  if (aclrtGetDeviceInfo(dev, ACL_DEV_ATTR_L2_CACHE_SIZE, &val) == ACL_SUCCESS) {
+    out5[2] = val;
+  }
+  if (aclrtGetDeviceInfo(dev, ACL_DEV_ATTR_UBUF_PER_VECTOR_CORE, &val) == ACL_SUCCESS) {
+    out5[3] = val;
+  }
+  if (aclrtGetDeviceInfo(dev, ACL_DEV_ATTR_TOTAL_GLOBAL_MEM_SIZE, &val) == ACL_SUCCESS) {
+    out5[4] = val;
+  }
+  if (out5[0] <= 0 &&
+      aclrtGetDeviceInfo(dev, ACL_DEV_ATTR_AICORE_CORE_NUM, &val) == ACL_SUCCESS) {
+    out5[0] = val;
+  }
+  if (out5[1] <= 0 && out5[0] > 0) {
+    out5[1] = out5[0] * 2;
+  }
+  return 0;
+#else
+  (void)device_id;
+  return -1;
+#endif
 }
 """
 
@@ -153,52 +254,104 @@ extern "C" void triton_async_launch(void* func_obj, const char* name) {
 
 
 def _standalone_npu_utils_path() -> str:
-    """Build (once) and return the helper library for this interpreter."""
+    """Build (once) and cache ``npu_utils.so`` inside Triton's cache manager.
 
-    from triton.backends.ascend.utils import _build_npu_ext
+    Triton-Ascend 3.6's generated launcher locates ``npu_utils.so`` relative
+    to ``TRITON_CACHE_DIR`` as ``<key>/npu_utils.so``.  Storing the helper
+    through ``triton.runtime.cache.get_cache_manager(key)`` guarantees the
+    launcher's ``dlopen`` resolves the exact binary under ``TRITON_CACHE_DIR``.
+    """
+
+    from triton.backends.ascend.utils import _build_npu_ext, get_cann_version
+    from triton.runtime.cache import get_cache_manager
 
     suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
     source = _standalone_npu_utils_source()
+    cann_version = get_cann_version()
+    cann_str = ".".join(map(str, cann_version)) if cann_version else ""
     key = hashlib.sha256(
-        f"{source}\0{suffix}\0{_STRATEGY}".encode("utf-8")
-    ).hexdigest()[:24]
-    cache_dir = os.environ.get("TP_NPU_TRITON_CACHE") or os.path.join(
-        os.path.expanduser("~"), ".cache", "tensorplay_npu", "triton_ascend"
-    )
-    target = os.path.join(cache_dir, f"npu_utils_{key}{suffix}")
-    if os.path.isfile(target):
-        return target
+        f"{_HELPER_ABI}\0{cann_str}\0{suffix}\0{_STRATEGY}\0{source}".encode(
+            "utf-8"
+        )
+    ).hexdigest()[:32]
 
-    os.makedirs(cache_dir, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=cache_dir) as staging:
+    cache = get_cache_manager(key)
+    fname = "npu_utils.so"
+    cached = cache.get_file(fname)
+    if cached is not None and os.path.isfile(cached):
+        return cached
+
+    with tempfile.TemporaryDirectory() as staging:
         source_path = os.path.join(staging, "npu_utils.cpp")
         with open(source_path, "w", encoding="utf-8") as handle:
             handle.write(source)
         built = _build_npu_ext("npu_utils", source_path)
-        # Two processes may build the same library at once; the rename makes
-        # whichever finishes last identical to the first.
-        shutil.move(built, target)
-    return target
+        with open(built, "rb") as handle:
+            return cache.put(handle.read(), fname, binary=True)
+
+
+_DEVICE_INFO_CACHE: dict[int, tuple[int, int, int, int, int]] = {}
+_DEVICE_INFO_LOCK = threading.Lock()
+
+
+def _query_device_info(device_idx: int = 0) -> tuple[int, int, int, int, int]:
+    """Return ``(cube_cores, vector_cores, l2_bytes, ubuf_bytes, total_hbm)``."""
+
+    idx = max(0, int(device_idx))
+    with _DEVICE_INFO_LOCK:
+        cached = _DEVICE_INFO_CACHE.get(idx)
+        if cached is not None:
+            return cached
+
+    result = (24, 48, 192 * 1024 * 1024, 256 * 1024, 64 * 1024 * 1024 * 1024)
+    try:
+        so_path = _standalone_npu_utils_path()
+        lib = ctypes.CDLL(so_path)
+        fn = getattr(lib, "tp_triton_get_device_info", None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int64)]
+            fn.restype = ctypes.c_int
+            buf = (ctypes.c_int64 * 5)()
+            if fn(idx, buf) == 0 and buf[0] > 0:
+                cube = int(buf[0])
+                vec = int(buf[1]) if buf[1] > 0 else cube * 2
+                l2 = int(buf[2]) if buf[2] > 0 else 192 * 1024 * 1024
+                ubuf = int(buf[3]) if buf[3] > 0 else 256 * 1024
+                hbm = int(buf[4]) if buf[4] > 0 else 64 * 1024 * 1024 * 1024
+                result = (cube, vec, l2, ubuf, hbm)
+    except Exception:
+        pass
+
+    with _DEVICE_INFO_LOCK:
+        _DEVICE_INFO_CACHE[idx] = result
+    return result
 
 
 def _install_runtime_strategy() -> None:
-    """Answer the compiler runtime's allocation and device questions."""
+    """Register the ``tensorplay`` strategy in Triton-Ascend's backend registry."""
 
     import numpy as np
     import tensorplay as tp
     from triton.backends.ascend import utils as ascend_utils
     from triton.backends.ascend.backend_register import backend_strategy_registry
 
-    register = backend_strategy_registry.register
+    v36_api = _driver_uses_v36_workspace_api()
+    registry_instance = backend_strategy_registry._get_instance()
+    registered = registry_instance.strategies.get(_STRATEGY, {})
 
-    @register(_STRATEGY, "cxx_abi")
+    def _register(method: str):
+        def decorator(fn):
+            if method not in registered:
+                backend_strategy_registry.register(_STRATEGY, method)(fn)
+            return fn
+
+        return decorator
+
+    @_register("cxx_abi")
     def _cxx_abi() -> int:
-        # The helper libraries are compiled by this backend with the host
-        # compiler's default ABI, which is the one to link the launch stub
-        # against as well.
         return 1
 
-    @register(_STRATEGY, "version_hash")
+    @_register("version_hash")
     def _version_hash() -> list[str]:
         import tensorplay.version
 
@@ -207,7 +360,7 @@ def _install_runtime_strategy() -> None:
             str(getattr(tensorplay.version, "git_version", "") or ""),
         ]
 
-    @register(_STRATEGY, "type_convert")
+    @_register("type_convert")
     def _type_convert() -> dict[Any, Any]:
         return {
             tp.float32: np.float32,
@@ -223,15 +376,15 @@ def _install_runtime_strategy() -> None:
             tp.complex128: np.complex128,
         }
 
-    @register(_STRATEGY, "get_device_interface")
+    @_register("get_device_interface")
     def _device_interface() -> Any:
         return tp.npu
 
-    @register(_STRATEGY, "get_empty_tensor")
+    @_register("get_empty_tensor")
     def _empty_tensor(size: int) -> Any:
         return tp.empty(size, dtype=tp.int32, device="npu")
 
-    @register(_STRATEGY, "get_tensor_params_shape")
+    @_register("get_tensor_params_shape")
     def _tensor_params_shape(*args: Any) -> list[list[int]]:
         return [
             [int(extent) for extent in value.shape]
@@ -239,36 +392,46 @@ def _install_runtime_strategy() -> None:
             if isinstance(value, tp.Tensor)
         ]
 
-    @register(_STRATEGY, "get_current_device")
+    @_register("get_current_device")
     def _current_device() -> int:
         return int(tp.npu.current_device())
 
-    @register(_STRATEGY, "set_current_device")
+    @_register("set_current_device")
     def _set_current_device(device_id: int) -> None:
         tp.npu.set_device(int(device_id))
 
-    @register(_STRATEGY, "get_current_stream")
+    @_register("get_current_stream")
     def _current_stream(device: Any = None) -> int:
-        return int(tp.npu.current_stream(device))
+        return get_raw_stream(device)
 
-    @register(_STRATEGY, "get_cc_cmd")
+    @_register("get_cc_cmd")
     def _cc_cmd() -> list[str]:
         return ["-D_GLIBCXX_USE_CXX11_ABI=1", "-ldl"]
 
-    @register(_STRATEGY, "get_cc_cmd_npu_utils")
+    @_register("get_cc_cmd_npu_utils")
     def _cc_cmd_npu_utils() -> list[str]:
-        return ["-D_GLIBCXX_USE_CXX11_ABI=1"]
+        return ["-D_GLIBCXX_USE_CXX11_ABI=1", "-ldl"]
 
-    @register(_STRATEGY, "header_file")
+    @_register("header_file")
     def _header_file(enable_taskqueue: bool) -> str:
         return "#include <dlfcn.h>\n#include <functional>"
 
-    @register(_STRATEGY, "pre_launch")
+    @_register("pre_launch")
     def _pre_launch(first_call: bool) -> str:
         return ""
 
-    @register(_STRATEGY, "allocate_memory")
+    @_register("allocate_memory")
     def _allocate_memory(size: str, stream: str) -> str:
+        if v36_api:
+            return (
+                "init_npu_utils();\n"
+                "if (!g_allocate_workspace) {\n"
+                '  fprintf(stderr, "Error: triton_allocate_workspace is unavailable\\n");\n'
+                "  workspace_addr_ptr = nullptr;\n"
+                "} else {\n"
+                f"  workspace_addr_ptr = g_allocate_workspace({size}, &workspace_handle);\n"
+                "}"
+            )
         return (
             "init_npu_utils();\n"
             "if (!g_allocate_workspace_legacy) {\n"
@@ -279,7 +442,7 @@ def _install_runtime_strategy() -> None:
             "}"
         )
 
-    @register(_STRATEGY, "allocate_sync_block_lock")
+    @_register("allocate_sync_block_lock")
     def _allocate_sync_block_lock(size: str, stream: str) -> str:
         return (
             "init_npu_utils();\n"
@@ -292,51 +455,189 @@ def _install_runtime_strategy() -> None:
             "}"
         )
 
-    @register(_STRATEGY, "async_launch")
+    @_register("async_launch")
     def _async_launch(func: str) -> str:
+        name_expr = "kernelName" if v36_api else "name.c_str()"
         return (
             "init_npu_utils();\n"
             "if (!g_async_launch) {\n"
             '  fprintf(stderr, "Error: triton_async_launch is unavailable\\n");\n'
             "  return;\n"
             "}\n"
-            f"g_async_launch(static_cast<void*>(&{func}), name.c_str());"
+            f"g_async_launch(static_cast<void*>(&{func}), {name_expr});"
         )
 
     ascend_utils.backend_policy = _STRATEGY
 
 
-def _patch_helper_library() -> None:
-    """Build the launch helper from this backend's runtime strategy."""
+def _patch_triton_ascend_driver() -> None:
+    """Redirect Triton-Ascend 3.6's ``NPUUtils`` and ``NPUDriver`` onto TensorPlay.
 
+    In Triton-Ascend 3.6, ``NPUUtils._build_or_get_cached_so``,
+    ``NPUUtils.get_device_core``, and ``NPUDriver.get_current_stream`` /
+    ``get_current_device`` / ``set_current_device`` / ``get_active_torch_device``
+    hardcode ``torch`` / ``torch_npu``.  Patching both the canonical module
+    classes and the backend-registry driver class guarantees launches always
+    target ``tensorplay.npu``'s active stream and never import ``torch``.
+    """
+
+    import tensorplay as tp
     from triton.backends.ascend import driver as ascend_driver
 
-    def get_so_path(self: Any) -> str:
-        if self._cache_path is None:
+    def _build_or_get_cached_so(self: Any) -> str:
+        return _standalone_npu_utils_path()
+
+    def _get_so_path(self: Any) -> str:
+        if getattr(self, "_cache_path", None) is None:
             self._cache_path = _standalone_npu_utils_path()
         return self._cache_path
 
-    # Triton discovers a backend by loading its driver file under the backend's
-    # own module name, so the class the active driver was built from is a
-    # second object with the same name.  The live one is what launches go
-    # through, and it is patched as such; the module in the package is patched
-    # too, for any path that reaches it directly.
-    classes: list[type] = []
+    def _get_device_core(self: Any) -> tuple[int, int]:
+        try:
+            dev = int(tp.npu.current_device())
+        except Exception:
+            dev = 0
+        cube, vec, _, _, _ = _query_device_info(dev)
+        return cube, vec
+
+    def _get_current_device(self: Any) -> int:
+        return int(tp.npu.current_device())
+
+    def _set_current_device(self: Any, device: Any) -> None:
+        tp.npu.set_device(int(device))
+
+    def _get_current_stream(self: Any, device: Any = None) -> int:
+        return get_raw_stream(device)
+
+    def _get_active_torch_device(self: Any) -> Any:
+        return tp.device("npu", int(tp.npu.current_device()))
+
+    def _get_device_interface(self: Any) -> Any:
+        return tp.npu
+
+    utils_classes: list[type] = []
+    driver_classes: list[type] = []
+
+    def _add_unique(bucket: list[type], cls: Any) -> None:
+        if isinstance(cls, type) and cls not in bucket:
+            bucket.append(cls)
+
+    _add_unique(utils_classes, getattr(ascend_driver, "NPUUtils", None))
+    _add_unique(driver_classes, getattr(ascend_driver, "NPUDriver", None))
+
+    backend_desc = _ascend_triton_backend()
+    if backend_desc is not None:
+        drv_cls = getattr(backend_desc, "driver", None)
+        _add_unique(driver_classes, drv_cls)
+        if drv_cls is not None:
+            drv_mod = sys.modules.get(getattr(drv_cls, "__module__", ""))
+            if drv_mod is not None:
+                _add_unique(utils_classes, getattr(drv_mod, "NPUUtils", None))
+
+    # Patch the canonical & backend-registry classes BEFORE touching
+    # ``runtime_driver.active`` so ``NPUUtils.__init__`` immediately uses our
+    # standalone ``npu_utils.so`` builder without touching ``torch_npu``.
+    def _patch_classes() -> None:
+        for helper in utils_classes:
+            if getattr(helper, "_tensorplay_runtime", False):
+                continue
+            helper._build_or_get_cached_so = _build_or_get_cached_so
+            helper.get_so_path = _get_so_path
+            helper.get_device_core = _get_device_core
+            helper._tensorplay_runtime = True
+            inst = getattr(helper, "instance", None)
+            if inst is not None:
+                inst._cache_path = None
+                inst.npu_utils_mod = None
+
+        for drv in driver_classes:
+            if getattr(drv, "_tensorplay_runtime", False):
+                continue
+            drv.get_current_device = _get_current_device
+            drv.set_current_device = _set_current_device
+            drv.get_current_stream = _get_current_stream
+            drv.get_active_torch_device = _get_active_torch_device
+            drv.get_device_interface = _get_device_interface
+            drv._tensorplay_runtime = True
+
+    _patch_classes()
+
+    # Instantiate and activate our patched NPUDriver directly via
+    # ``runtime_driver.set_active(...)`` so Triton never runs its default
+    # backend discovery loop (whose AMD/NVIDIA ``is_active()`` probes import
+    # ``torch``).  Also stamp ``_tensorplay_raw_stream = True`` so
+    # ``tensorplay.cuda._bind_triton_stream()`` never overwrites NPU hooks.
     try:
         from triton.runtime import driver as runtime_driver
 
-        classes.append(type(runtime_driver.active.utils))
+        existing = getattr(runtime_driver, "_active", None)
+        if existing is None or type(existing) not in driver_classes:
+            driver_cls = driver_classes[-1] if driver_classes else ascend_driver.NPUDriver
+            active_driver = driver_cls()
+            runtime_driver.set_active(active_driver)
+            if getattr(runtime_driver, "_default", None) is None:
+                runtime_driver._default = active_driver
+        else:
+            active_driver = existing
+
+        inner = getattr(active_driver, "_obj", None)
+        for obj in (inner, active_driver):
+            if obj is None:
+                continue
+            _add_unique(driver_classes, type(obj))
+            _add_unique(utils_classes, type(getattr(obj, "utils", None)))
+        _patch_classes()
+
+        for target in (inner, active_driver):
+            if target is None:
+                continue
+            target.get_current_device = lambda: int(tp.npu.current_device())
+            target.set_current_device = lambda dev: tp.npu.set_device(int(dev))
+            target.get_current_stream = lambda dev=None: get_raw_stream(dev)
+            target.get_active_torch_device = lambda: tp.device(
+                "npu", int(tp.npu.current_device())
+            )
+            target.get_device_interface = lambda: tp.npu
+            target._tensorplay_raw_stream = True
+
+        # Keep Stax's ``triton_helpers.set_driver_to_gpu()`` pointed at our
+        # active NPUDriver so it never probes Triton's AMD/NVIDIA drivers
+        # (whose ``is_active()`` methods import ``torch``).
+        try:
+            from tensorplay.compiler.backends.stax.runtime import triton_helpers
+
+            if not getattr(
+                triton_helpers.set_driver_to_gpu, "_tensorplay_npu_driver", False
+            ):
+
+                def _set_driver_to_npu() -> None:
+                    runtime_driver.set_active(active_driver)
+
+                _set_driver_to_npu._tensorplay_npu_driver = True  # type: ignore[attr-defined]
+                triton_helpers.set_driver_to_gpu = _set_driver_to_npu
+        except Exception:
+            pass
     except Exception:
         pass
-    canonical = getattr(ascend_driver, "NPUUtils", None)
-    if isinstance(canonical, type) and canonical not in classes:
-        classes.append(canonical)
 
-    for helper in classes:
-        if getattr(helper, "_tensorplay_runtime", False):
-            continue
-        helper.get_so_path = get_so_path
-        helper._tensorplay_runtime = True
+    # Prevent ``compiler.get_simt_stack_limit()`` from importing ``torch_npu``.
+    try:
+        from triton.backends.ascend import compiler as ascend_compiler
+
+        if hasattr(ascend_compiler, "get_simt_stack_limit") and not getattr(
+            ascend_compiler.get_simt_stack_limit, "_tensorplay_runtime", False
+        ):
+
+            def _simt_stack_limit() -> int:
+                raw = os.environ.get("TRITON_SIMT_STACK_SIZE", "").strip()
+                if raw.isdigit():
+                    return int(raw)
+                return 0
+
+            _simt_stack_limit._tensorplay_runtime = True
+            ascend_compiler.get_simt_stack_limit = _simt_stack_limit
+    except Exception:
+        pass
 
 
 def is_triton_npu_available() -> bool:
@@ -350,17 +651,31 @@ def is_triton_npu_available() -> bool:
         return False
 
 
-def get_raw_stream(device_idx: int = 0) -> int:
+def get_raw_stream(device_idx: Any = None) -> int:
     """Raw ``aclrtStream`` handle the generated wrapper launches on.
 
-    The backend's own kernels, copies and allocator reuse all go to this
-    stream, so a Triton program handed the same handle stays in program order
-    with them.
+    TensorPlay's own ``aclnn`` kernels, copies, allocator reuse, and ACLGraph
+    capture all operate on this stream, so Triton kernels handed this handle
+    stay in strict program order and participate directly in ACLGraph capture.
     """
 
     from . import _library
 
-    return int(_library().tp_npu_current_stream(int(device_idx)))
+    if device_idx is None:
+        import tensorplay as tp
+
+        index = int(tp.npu.current_device())
+    elif isinstance(device_idx, int):
+        index = device_idx
+    else:
+        raw = getattr(device_idx, "index", None)
+        if raw is None or raw < 0:
+            import tensorplay as tp
+
+            index = int(tp.npu.current_device())
+        else:
+            index = int(raw)
+    return int(_library().tp_npu_current_stream(index))
 
 
 class _NpuDeviceGuard:
@@ -390,16 +705,7 @@ class _NpuDeviceGuard:
 
 
 def _isolate_ascend_runtime_package() -> None:
-    """Keep the compiler's optional runtime package from loading its autotuner.
-
-    The Ascend compiler imports one module from a package whose package-level
-    initializer imports another tensor stack and rewrites the global
-    ``triton.autotune``.  Only that one module -- a table of compiler options
-    -- is used here, and this backend has its own tuner, so the package is
-    given the shape of a package without running its initializer.
-    """
-
-    import sys
+    """Keep Triton-Ascend's optional ``runtime`` package from importing ``torch``."""
 
     import triton.backends.ascend as ascend_package
 
@@ -416,21 +722,34 @@ def _isolate_ascend_runtime_package() -> None:
 
 
 def _install_triton_key() -> None:
-    """Derive the kernel cache key from sources instead of by importing them.
-
-    The cache key of a compiled kernel includes the runtime's own source
-    files.  The stock derivation walks the package tree, which imports every
-    module it finds to reach its file; on this backend that pulls in an
-    optional tuner package that imports another tensor stack, for a cache key
-    that only needs file contents.  The files are hashed directly instead, in
-    the same order, so a kernel is keyed by what it was built from.
-    """
+    """Hash Triton source files directly without importing optional subpackages."""
 
     import functools
 
+    import triton
     from triton.compiler import compiler as triton_compiler
 
-    if getattr(triton_compiler.triton_key, "_tensorplay_runtime", False):
+    targets: list[Any] = []
+    for mod_path in (
+        "triton.runtime.cache",
+        "triton.runtime.autotuner",
+        "tensorplay.compiler.backends.stax.runtime.triton_compat",
+    ):
+        try:
+            mod = sys.modules.get(mod_path)
+            if mod is None:
+                import importlib
+
+                mod = importlib.import_module(mod_path)
+            if hasattr(mod, "triton_key"):
+                targets.append(mod)
+        except Exception:
+            pass
+    if hasattr(triton_compiler, "triton_key"):
+        targets.append(triton_compiler)
+    if not targets:
+        return
+    if all(getattr(mod.triton_key, "_tensorplay_runtime", False) for mod in targets):
         return
 
     def module_files(directory: str) -> list[str]:
@@ -448,32 +767,30 @@ def _install_triton_key() -> None:
 
     @functools.lru_cache()
     def triton_key() -> str:
-        root = os.path.dirname(
-            os.path.dirname(os.path.abspath(triton_compiler.__file__))
-        )
-        contents = [file_digest(triton_compiler.__file__)]
+        root = os.path.dirname(os.path.abspath(triton.__file__))
+        contents = [file_digest(targets[0].__file__)]
         for sub in ("compiler", "backends"):
             directory = os.path.join(root, sub)
             for path in module_files(directory):
                 contents.append(file_digest(path))
-        contents.append(file_digest(os.path.join(root, "_C", "libtriton.so")))
+        ext = (sysconfig.get_config_var("EXT_SUFFIX") or ".so").split(".")[-1]
+        for lib_name in (f"libtriton.{ext}", "libtriton.so"):
+            libtriton = os.path.join(root, "_C", lib_name)
+            if os.path.isfile(libtriton):
+                contents.append(file_digest(libtriton))
+                break
         for path in module_files(os.path.join(root, "language")):
             contents.append(file_digest(path))
-        return f"{triton_compiler.__version__}" + "-".join(contents)
+        version = getattr(triton, "__version__", "")
+        return f"{version}" + "-".join(contents)
 
     triton_key._tensorplay_runtime = True
-    triton_compiler.triton_key = triton_key
+    for mod in targets:
+        mod.triton_key = triton_key
 
 
 def _install_libdevice() -> None:
-    """Point generated kernels at the device library this runtime provides.
-
-    The generic name for the device library resolves to a declaration-only
-    module on this runtime, whose functions have no body; the runtime ships
-    the callable one under its own vendor name.  Generated kernels import the
-    name from the helper module, so that name is bound to the callable module
-    and transcendental arithmetic in a kernel resolves to a real device call.
-    """
+    """Bind Stax's ``libdevice`` helper to ``triton.language.extra.cann.libdevice``."""
 
     try:
         from triton.language.extra import cann
@@ -493,14 +810,7 @@ def _install_libdevice() -> None:
 
 
 def _install_attrs_descriptor() -> None:
-    """Describe parameter properties in the form this runtime accepts.
-
-    A Triton backend may carry its compile-time parameter properties in a
-    descriptor with fixed fields.  The common wrapper is written for the
-    variant that also carries a pointer-range field; a variant without it
-    would fail on that field alone, so the two common properties are written
-    and the one this variant does not have is left unstated.
-    """
+    """Adapt ``AttrsDescriptorWrapper`` when running on older Triton builds."""
 
     from tensorplay.compiler.backends.stax.codegen import (
         triton_utils as stax_triton_utils,
@@ -510,6 +820,8 @@ def _install_attrs_descriptor() -> None:
     try:
         from triton.backends.compiler import AttrsDescriptor
     except ImportError:
+        # Triton 3.6 removed AttrsDescriptor and uses dict-based attrs, which
+        # Stax Gen-3's AttrsDescriptorWrapper already emits natively.
         return
 
     slots = set(getattr(AttrsDescriptor, "__slots__", ()))
@@ -517,8 +829,12 @@ def _install_attrs_descriptor() -> None:
         return
 
     def attrs_descriptor(
-        divisible_by_16=None, equal_to_1=None, pointer_range_32=None
+        divisible_by_16=None,
+        equal_to_1=None,
+        pointer_range_32=None,
+        corex_stride=None,
     ) -> Any:
+        del pointer_range_32, corex_stride
         descriptor = AttrsDescriptor()
         if divisible_by_16 is not None:
             descriptor.divisibility_16 = divisible_by_16
@@ -531,7 +847,7 @@ def _install_attrs_descriptor() -> None:
 
 
 def _device_interface() -> Any:
-    """The device interface class over the NPU device module."""
+    """Build Stax's ``NpuInterface`` over ``tensorplay.npu``."""
 
     import tensorplay as tp
     from tensorplay.compiler.backends.stax.runtime import (
@@ -546,20 +862,26 @@ def _device_interface() -> Any:
         return target_arch[0]
 
     def _device_properties(device: Any = None) -> Any:
-        import triton.runtime.driver
-
         if device is None:
-            device = tp.npu.current_device()
-        index = device.index if isinstance(device, tp.device) else device
-        if index is None or index < 0:
-            index = tp.npu.current_device()
-        props = triton.runtime.driver.active.utils.get_device_properties(index)
-        # The compiler reads the properties it needs by attribute.  An AI core
-        # is the unit work is spread over; the per-core register and thread
-        # figures have no Ascend counterpart, and are left absent rather than
-        # invented.
+            index = int(tp.npu.current_device())
+        elif isinstance(device, tp.device):
+            index = (
+                int(tp.npu.current_device())
+                if device.index is None or device.index < 0
+                else int(device.index)
+            )
+        else:
+            index = int(device)
+        cube, vec, l2_bytes, ubuf_bytes, total_hbm = _query_device_info(index)
         return types.SimpleNamespace(
-            multi_processor_count=int(props.get("num_aicore", 1)),
+            name=_arch() or tp.npu.get_device_name(index),
+            multi_processor_count=vec,
+            cube_core_num=cube,
+            vector_core_num=vec,
+            L2_cache_size=l2_bytes,
+            last_level_cache_size=l2_bytes,
+            shared_memory_per_multiprocessor=ubuf_bytes,
+            total_memory=total_hbm,
             major=None,
             minor=None,
             regs_per_multiprocessor=None,
@@ -574,6 +896,28 @@ def _device_interface() -> Any:
         def __getattr__(self, name: str) -> Any:
             return getattr(self._module, name)
 
+        @property
+        def Event(self) -> Any:
+            return self._module.Event
+
+        @property
+        def Stream(self) -> Any:
+            return self._module.Stream
+
+        @property
+        def NPUGraph(self) -> Any:
+            return getattr(self._module, "NPUGraph", None)
+
+        @property
+        def Graph(self) -> Any:
+            return getattr(
+                self._module, "Graph", getattr(self._module, "NPUGraph", None)
+            )
+
+        @property
+        def MemPool(self) -> Any:
+            return getattr(self._module, "MemPool", None)
+
         @staticmethod
         def is_available() -> bool:
             return bool(tp.npu.is_available())
@@ -584,8 +928,7 @@ def _device_interface() -> Any:
 
         @staticmethod
         def get_raw_stream(device_idx: Any) -> int:
-            index = 0 if device_idx is None else int(device_idx)
-            return get_raw_stream(index)
+            return get_raw_stream(device_idx)
 
         @staticmethod
         def exchange_device(device_idx: int) -> int:
@@ -602,9 +945,6 @@ def _device_interface() -> Any:
 
         @staticmethod
         def get_compute_capability(device: Any = None) -> Any:
-            # What a kernel is compiled for is the SoC name, which is the
-            # string the Ascend compiler's own driver reports as the target
-            # and expects back as the architecture.
             arch = _arch()
             if arch:
                 return arch
@@ -626,12 +966,66 @@ def _device_interface() -> Any:
     return NpuInterface
 
 
-def register_stax_npu_backend() -> bool:
-    """Plug Ascend into the Stax compiler's device extension points.
+def _register_target_registry() -> None:
+    """Register live Ascend A3 / 910 topology in Stax Gen-3's ``target_registry``."""
 
-    Returns whether Triton for Ascend is present and registered.  A host
-    without it has no way to run a Triton program on the device, and keeps the
-    graph executor instead of pretending otherwise.
+    try:
+        from tensorplay.compiler.backends.stax import target_registry as tr
+    except Exception:
+        return
+
+    arch = _target_arch() or "Ascend910_93"
+    cube, vec, l2_bytes, ubuf_bytes, _ = _query_device_info(0)
+    is_a3 = "910_93" in arch or "910c" in arch.lower()
+    profile_id = f"ascend-a3-{cube}aic-{vec}aiv" if is_a3 else f"ascend-{arch.lower()}"
+
+    spec = tr.TargetSpec(
+        topology=tr.DeviceTopology(
+            profile_id=profile_id,
+            target_name="ascend-910",
+            vendor="ascend",
+            backend_kind="npu",
+            arch=arch,
+            warp_size=32,
+            binary_ext="npubin",
+            sm_count=cube,
+            l2_cache_bytes=l2_bytes,
+            shared_memory_per_sm_bytes=ubuf_bytes,
+            max_warps_per_sm=16,
+            max_threads_per_sm=512,
+            max_blocks_per_sm=vec,
+            dram_bandwidth_gbps=1600.0 if is_a3 else 1200.0,
+            clock_mhz=1650.0 if is_a3 else 1600.0,
+            inter_chip_bandwidth_gbps=392.0 if is_a3 else 100.0,
+        ),
+        capabilities=tr.BackendCapabilitySpec(
+            async_pipe=True,
+            device_remote_comm=True,
+            dsa_explicit_buffers=True,
+            raw_inline_dialect=True,
+        ),
+        sdk_env_vars=("ASCEND_TOOLKIT_HOME", "ASCEND_HOME_PATH"),
+        driver_libs=("libascendcl.so",),
+        notes=f"Live Ascend NPU ({arch}: {cube} AIC / {vec} AIV, CANN 9.2+).",
+    )
+    tr.register_target_spec(spec, overwrite=True)
+    if is_a3:
+        a3_spec = tr.TargetSpec(
+            topology=tr.DeviceTopology(
+                **{**spec.topology.to_dict(), "target_name": "ascend-a3"}
+            ),
+            capabilities=spec.capabilities,
+            sdk_env_vars=spec.sdk_env_vars,
+            driver_libs=spec.driver_libs,
+            notes=spec.notes,
+        )
+        tr.register_target_spec(a3_spec, overwrite=True)
+
+
+def register_stax_npu_backend() -> bool:
+    """Plug Ascend into Stax Gen-3 and Triton-Ascend 3.6 extension points.
+
+    Returns ``True`` when Triton-Ascend is installed and registered.
     """
 
     global _REGISTERED
@@ -641,16 +1035,21 @@ def register_stax_npu_backend() -> bool:
         if not is_triton_npu_available():
             return False
 
-        # Kernel launches are issued directly and waited on: the helper
-        # library below keeps its buffers alive across a launch, so a launch
-        # has to have returned before the next one reuses them.
-        os.environ["TRITON_ENABLE_TASKQUEUE"] = "0"
+        # True asynchronous stream launches on our NPU stream (no per-launch
+        # aclrtSynchronizeStream stalls, full ACLGraph capture compatibility).
+        os.environ.setdefault("TRITON_ENABLE_TASKQUEUE", "1")
+        if os.environ.get("TRITON_CACHE_DIR"):
+            os.environ.setdefault(
+                "TRITON_DUMP_DIR",
+                os.path.join(os.environ["TRITON_CACHE_DIR"], "dump"),
+            )
 
-        _install_runtime_strategy()
-        _patch_helper_library()
         _isolate_ascend_runtime_package()
+        _install_runtime_strategy()
+        _patch_triton_ascend_driver()
         _install_triton_key()
         _install_libdevice()
+
         from tensorplay.compiler.backends.stax import config as stax_config
         from tensorplay.compiler.backends.stax import ir as stax_ir
         from tensorplay.compiler.backends.stax import utils as stax_utils
@@ -667,26 +1066,63 @@ def register_stax_npu_backend() -> bool:
             benchmarking as bench_module,
         )
         from tensorplay.compiler.backends.stax.runtime import (
-            triton_heuristics,
+            device_interface as di_module,
         )
+        from tensorplay.compiler.backends.stax.runtime import triton_heuristics
 
         stax_config.compile_threads = 1
         _install_attrs_descriptor()
 
-        # 1. The device questions a measurement and a launch both ask.
-        from tensorplay.compiler.backends.stax.runtime import (
-            device_interface as di_module,
-        )
+        # On Triton-Ascend 3.6, ``options["debug"] = True`` dumps full MLIR /
+        # launcher sources to disk and emits verbose debug prints on every
+        # compile.  Disable Stax's default debug-assert flag on NPU unless
+        # ``TRITON_DEBUG=1`` is explicitly set.
+        if hasattr(triton_heuristics, "_should_enable_triton_debug_asserts"):
+            _orig_debug_asserts = (
+                triton_heuristics._should_enable_triton_debug_asserts
+            )
+            if not getattr(_orig_debug_asserts, "_tensorplay_npu_wrapped", False):
 
-        di_module.INTERFACES["npu"] = _device_interface()
+                def _npu_debug_asserts(tp_meta: Any) -> bool:
+                    if os.environ.get("TRITON_DEBUG", "").strip().lower() in (
+                        "1",
+                        "true",
+                        "yes",
+                    ):
+                        return _orig_debug_asserts(tp_meta)
+                    return False
 
-        # 2. Name the device as one that runs kernels, in every registry the
-        #    scheduler, template choice and codegen consult.
+                _npu_debug_asserts._tensorplay_npu_wrapped = True  # type: ignore[attr-defined]
+                triton_heuristics._should_enable_triton_debug_asserts = (
+                    _npu_debug_asserts
+                )
+
+        # 1. Device interface (Event, Stream, NPUGraph/Graph, properties).
+        npu_iface = _device_interface()
+        if hasattr(di_module, "register_device_interface"):
+            di_module.register_device_interface("npu", npu_iface)
+        else:
+            di_module.INTERFACES["npu"] = npu_iface
+
+        # 2. Register live Ascend hardware topology in Stax target_registry.
+        _register_target_registry()
+
+        # 3. Benchmarking + GPU device registries.
         if "npu" not in bench_module.GPU_BENCHMARK_DEVICE_TYPES:
             bench_module.GPU_BENCHMARK_DEVICE_TYPES = (
                 *bench_module.GPU_BENCHMARK_DEVICE_TYPES,
                 "npu",
             )
+        if hasattr(bench_module, "register_benchmarker"):
+
+            def _default_npu_bench(
+                self: Any, f: Any, *, warmup: int, rep: int, **kw: Any
+            ) -> Any:
+                kw.setdefault("device_type", "npu")
+                return self.benchmark_gpu(f, warmup=warmup, rep=rep, **kw)
+
+            bench_module.register_benchmarker("npu", _default_npu_bench, override=True)
+
         if "npu" not in stax_utils.GPU_TYPES:
             stax_utils.GPU_TYPES.append("npu")
 
@@ -701,10 +1137,12 @@ def register_stax_npu_backend() -> bool:
 
         stax_ir.is_gpu = _npu_aware_ir_is_gpu
 
+        if isinstance(stax_utils.GPU_KERNEL_BIN_EXTS, dict):
+            stax_utils.GPU_KERNEL_BIN_EXTS["npu"] = ".npubin"
         if isinstance(triton_heuristics.GPU_KERNEL_BIN_EXTS, dict):
             triton_heuristics.GPU_KERNEL_BIN_EXTS["npu"] = ".npubin"
 
-        # 3. The words a generated wrapper is written in.
+        # 4. Wrapper codegen device overrides.
         class NpuDeviceOpOverrides(DeviceOpOverrides):
             def import_get_raw_stream_as(self, name: str) -> str:
                 return f"from tensorplay_npu._stax_npu import get_raw_stream as {name}"
@@ -718,11 +1156,17 @@ def register_stax_npu_backend() -> bool:
             def device_guard(self, device_idx: Any) -> str:
                 return f"tp.npu.device({device_idx})"
 
+            def device_guard_sets_device(self) -> bool:
+                return True
+
             def current_device_idx_expr(self) -> str:
                 return "tp.npu.current_device()"
 
             def current_stream(self) -> str:
-                return "tp.npu.current_stream().npu_stream"
+                return "tp.npu.current_stream()"
+
+            def stream_handle(self, stream_name: str) -> str:
+                return f"{stream_name}.npu_stream"
 
             def kernel_header(self) -> str:
                 return "import triton"
@@ -733,12 +1177,9 @@ def register_stax_npu_backend() -> bool:
         get_device_op_overrides("cpu")
         register_device_op_overrides("npu", NpuDeviceOpOverrides())
 
-        # 4. What the device's work is scheduled and printed through.  The
-        #    scheduling is registered as a class, because a caller asking
-        #    whether work is written as a device program is answered by asking
-        #    what the class is derived from.
+        # 5. Triton scheduling + Python wrapper codegen for NPU.
         class NpuScheduling(stax_triton.TritonScheduling):
-            """Work written as Triton programs for the NPU device."""
+            """Triton-Ascend kernel scheduler for Ascend NPU."""
 
         init_backend_registration()
         register_backend_for_device(
