@@ -7,6 +7,7 @@ from .cpp_extension import (
     NpuExtension,
     load,
     load_inline,
+    resolve_npu_arch,
     resolve_symbol,
 )
 
@@ -17,5 +18,6 @@ __all__ = [
     "cpp_extension",
     "load",
     "load_inline",
+    "resolve_npu_arch",
     "resolve_symbol",
 ]

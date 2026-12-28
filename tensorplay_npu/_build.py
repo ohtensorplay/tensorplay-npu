@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import glob
-import hashlib
+import inspect
 import os
 import shutil
 import threading
@@ -41,18 +41,62 @@ _CSRC = os.path.join(_C_SRC, "csrc")
 
 _LIBRARIES = ("ascendcl", "nnopbase", "opapi", "p10", "dl")
 
+_PCH_HEADERS = (
+    "<algorithm>",
+    "<cmath>",
+    "<cstdint>",
+    "<cstring>",
+    "<limits>",
+    "<memory>",
+    "<mutex>",
+    "<optional>",
+    "<string>",
+    "<tuple>",
+    "<utility>",
+    "<vector>",
+    "<acl/acl.h>",
+    "<aclnn/aclnn_base.h>",
+    "Tensor.h",
+    "Dispatcher.h",
+    "tensorplay/ops/KernelSignatures.h",
+    "AscendRuntime.h",
+    "AscendTensor.h",
+    "AscendOpApi.h",
+)
+
+
+def _has_acl_header(root: str) -> bool:
+    return bool(root) and os.path.isfile(os.path.join(root, "include", "acl", "acl.h"))
+
 
 def ascend_home() -> str:
-    """Root of the CANN toolkit the backend builds against."""
-    return (
-        os.environ.get("ASCEND_TOOLKIT_HOME")
-        or os.environ.get("ASCEND_HOME_PATH")
-        or "/usr/local/Ascend/cann-8.5.0"
-    )
+    """Root of the CANN toolkit the backend builds against.
+
+    Checks ``ASCEND_TOOLKIT_HOME`` and ``ASCEND_HOME_PATH`` first, then probes
+    standard CANN install locations (preferring ``ascend-toolkit/latest``,
+    ``/usr/local/Ascend/cann``, and newest ``/usr/local/Ascend/cann-*``).
+    """
+    for var in ("ASCEND_TOOLKIT_HOME", "ASCEND_HOME_PATH"):
+        val = os.environ.get(var)
+        if val:
+            return val
+
+    candidates: list[str] = [
+        "/usr/local/Ascend/ascend-toolkit/latest",
+        "/usr/local/Ascend/cann",
+    ]
+    candidates.extend(sorted(glob.glob("/usr/local/Ascend/cann-*"), reverse=True))
+    for candidate in candidates:
+        if _has_acl_header(candidate):
+            return candidate
+    for candidate in candidates:
+        if os.path.isdir(candidate):
+            return candidate
+    return "/usr/local/Ascend/ascend-toolkit/latest"
 
 
 def available() -> bool:
-    return os.path.isfile(os.path.join(ascend_home(), "include", "acl", "acl.h"))
+    return _has_acl_header(ascend_home())
 
 
 def require_toolkit() -> None:
@@ -67,8 +111,7 @@ def require_toolkit() -> None:
 def bisheng() -> str:
     """Locate the AscendC device compiler.
 
-    ``BISHENG`` wins, then the toolkit's own layouts, then ``PATH``.  Failing
-    here is better than failing halfway through a build.
+    ``BISHENG`` wins, then the toolkit's own layouts, then ``PATH``.
     """
     explicit = os.environ.get("BISHENG")
     if explicit:
@@ -92,30 +135,47 @@ def bisheng() -> str:
     )
 
 
-_SOC_ARCHES = {
-    "910": "dav-2201",
-    "950": "dav-3510",
-}
+# Ordered from most specific to general so A3 / 910C (Ascend910_9382, 910_93)
+# maps cleanly alongside 910B, 950, and 310P/310B.
+_SOC_ARCHES = (
+    ("910_93", "dav-2201"),
+    ("910c", "dav-2201"),
+    ("910", "dav-2201"),
+    ("950", "dav-3510"),
+    ("310p", "dav-2001"),
+    ("310b", "dav-2001"),
+)
 
 
 def _arch_from_soc(value: str) -> str:
-    normalized = value.lower()
-    for marker, arch in _SOC_ARCHES.items():
+    normalized = value.strip().lower()
+    for marker, target in _SOC_ARCHES:
         if marker in normalized:
-            return arch
+            return target
     raise ValueError(
         f"cannot map SoC {value!r} to a dav architecture; "
         "set TP_NPU_ARCH explicitly (for example dav-2201)"
     )
 
 
+def _detect_live_soc() -> str:
+    try:
+        from . import _library, is_loaded
+
+        if is_loaded():
+            raw = _library().tp_npu_device_name()
+            if raw:
+                return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    except Exception:
+        pass
+    return ""
+
+
 def arch() -> str:
     """``--npu-arch`` value for the current target.
 
-    ``TP_NPU_ARCH`` / ``TORCH_NPU_ARCH`` (``dav-2201``) wins; otherwise the
-    SoC named by ``ASCEND_SOC_VERSION`` is mapped (910 -> ``dav-2201``,
-    950 -> ``dav-3510``).  There is no fat binary on Ascend, so an unknown
-    target is an error, not a default.
+    Resolution order: ``TP_NPU_ARCH`` / ``TORCH_NPU_ARCH``, ``ASCEND_SOC_VERSION``,
+    then the live device's reported SoC name (e.g. ``Ascend910_9382`` -> ``dav-2201``).
     """
     for variable in ("TP_NPU_ARCH", "TORCH_NPU_ARCH"):
         value = os.environ.get(variable)
@@ -124,12 +184,12 @@ def arch() -> str:
             if not value.startswith("dav-"):
                 raise ValueError(f"{variable} must look like 'dav-2201', got {value!r}")
             return value
-    soc = os.environ.get("ASCEND_SOC_VERSION")
+    soc = os.environ.get("ASCEND_SOC_VERSION") or _detect_live_soc()
     if soc:
         return _arch_from_soc(soc)
     raise RuntimeError(
         "cannot determine the NPU architecture: set TP_NPU_ARCH=dav-2201 "
-        "(or ASCEND_SOC_VERSION=Ascend910B4) before building .asc sources"
+        "(or ASCEND_SOC_VERSION=Ascend910_9382) before building .asc sources"
     )
 
 
@@ -191,11 +251,7 @@ def link_flags(
 
 
 def custom_op_dirs() -> list[str]:
-    """Directories where an installed CANN custom-op package keeps ``aclnn``.
-
-    The custom-op project installs under ``opp/vendors/<vendor>/op_api/lib``;
-    both the toolkit root and ``ASCEND_CUSTOM_OPP_PATH`` contribute.
-    """
+    """Directories where an installed CANN custom-op package keeps ``aclnn``."""
     roots = [ascend_home()]
     for entry in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(":"):
         if entry:
@@ -235,34 +291,7 @@ def _jobs() -> int:
     value = os.environ.get("MAX_JOBS")
     if value and value.isdigit() and int(value) > 0:
         return int(value)
-    return max(1, min(os.cpu_count() or 1, 16))
-
-
-def _key(sources: Sequence[str], flags: str, headers: Sequence[str]) -> str:
-    digest = hashlib.sha256()
-    digest.update(flags.encode())
-    for path in headers:
-        digest.update(path.encode())
-        with open(path, "rb") as handle:
-            digest.update(handle.read())
-    for path in sources:
-        digest.update(path.encode())
-        with open(path, "rb") as handle:
-            digest.update(handle.read())
-    return digest.hexdigest()[:16]
-
-
-def _object_key(path: str, flags: str, headers: Sequence[str]) -> str:
-    digest = hashlib.sha256()
-    digest.update(flags.encode())
-    for header in headers:
-        digest.update(header.encode())
-        with open(header, "rb") as handle:
-            digest.update(handle.read())
-    digest.update(path.encode())
-    with open(path, "rb") as handle:
-        digest.update(handle.read())
-    return digest.hexdigest()[:16]
+    return max(1, min(os.cpu_count() or 1, 128))
 
 
 def build(name: str = "tensorplay_npu", verbose: bool = False) -> ctypes.CDLL:
@@ -278,13 +307,22 @@ def build(name: str = "tensorplay_npu", verbose: bool = False) -> ctypes.CDLL:
     if not sources:
         raise RuntimeError("no native sources found")
 
-    return cpp_extension.load(
-        name,
-        sources,
-        extra_cflags=["-O3", "-DNDEBUG", "-Wno-deprecated-declarations"],
-        extra_include_paths=[_CSRC],
-        verbose=verbose,
-        # The backend is a plain shared library reached through ctypes, not an
-        # importable Python module, so it needs no ``PyInit_`` entry point.
-        is_python_module=False,
+    fast_build = os.environ.get("TP_NPU_FAST_BUILD", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
     )
+    opt_flag = os.environ.get("TP_NPU_OPT_LEVEL") or ("-O1" if fast_build else "-O3")
+    cflags = [opt_flag, "-DNDEBUG", "-Wno-deprecated-declarations"]
+
+    kwargs: dict = {
+        "extra_cflags": cflags,
+        "extra_include_paths": [_CSRC],
+        "verbose": verbose,
+        "is_python_module": False,
+    }
+    if "pch_headers" in inspect.signature(cpp_extension.load).parameters:
+        kwargs["pch_headers"] = _PCH_HEADERS
+
+    return cpp_extension.load(name, sources, **kwargs)

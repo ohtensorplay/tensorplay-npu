@@ -7,15 +7,18 @@ is how a *new* operator gets built:
   ``.asc`` sources go through ``bisheng -x asc --npu-arch=dav-XXXX``, ``.cpp``
   through the host compiler, and the final link runs under ``bisheng`` so
   device images are registered in the shared object.
-* :func:`load` / :func:`load_inline` -- JIT builds with per-object caching.
-  Objects rebuild only when the source, a header named by its depfile, the
-  flags or the compiler changed.
+* :func:`load` / :func:`load_inline` -- JIT builds with per-object caching,
+  automatic ``ccache`` / fast-linker (``mold`` / ``lld`` / ``gold``) support,
+  and optional precompiled headers (``pch_headers``).  Objects rebuild only
+  when the source, a header named by its depfile, the PCH, the flags or the
+  compiler changed.
 * :func:`resolve_symbol` -- resolve a symbol from a loaded extension,
   including ``aclnn<Op>`` entry points from custom operator packages.
 
-Ascend has no fat binary: ``--npu-arch`` names exactly one SoC generation
-(``dav-2201`` for 910, ``dav-3510`` for 950).  An unknown target is an error
-rather than a silently wrong binary.
+Ascend has no fat binary: ``--npu-arch`` names one SoC generation
+(``dav-2201`` for 910B/910C/A3 ``Ascend910_93*``, ``dav-3510`` for 950).
+When ``TP_NPU_ARCH`` and ``ASCEND_SOC_VERSION`` are unset, the target is
+auto-detected from the live Ascend device via ``aclrtGetSocName``.
 """
 
 from __future__ import annotations
@@ -24,6 +27,8 @@ import ctypes
 import hashlib
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -48,6 +53,7 @@ __all__ = [
     "library_paths",
     "load",
     "load_inline",
+    "resolve_npu_arch",
     "resolve_symbol",
 ]
 
@@ -56,15 +62,167 @@ _HOST_SUFFIXES = (".cpp", ".cc", ".cxx")
 _LOADED: dict[str, object] = {}
 _LOCK = threading.RLock()
 
+_LIVE_SOC_ARCH_MAP = (
+    ("910_93", "dav-2201"),
+    ("910c", "dav-2201"),
+    ("910b", "dav-2201"),
+    ("910", "dav-2201"),
+    ("950", "dav-3510"),
+    ("310p", "dav-2001"),
+    ("310b", "dav-2201"),
+)
+
 
 # ---------------------------------------------------------------------------
-# Toolchain
+# Architecture auto-detection & toolchain
 # ---------------------------------------------------------------------------
+
+
+def _env_disabled(name: str) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    return raw in ("0", "false", "no", "off")
+
+
+def _env_enabled(name: str) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _soc_to_dav_arch(soc: str) -> str:
+    normalized = soc.strip().lower()
+    for marker, dav_arch in _LIVE_SOC_ARCH_MAP:
+        if marker in normalized:
+            return dav_arch
+    raise ValueError(
+        f"cannot map Ascend SoC {soc!r} to a dav architecture; "
+        "set TP_NPU_ARCH explicitly (for example dav-2201)"
+    )
+
+
+def _detect_live_soc_name() -> str | None:
+    """Query the live Ascend SoC name without requiring manual env vars."""
+
+    try:
+        from .. import is_loaded
+
+        if is_loaded():
+            import tensorplay as tp
+
+            if tp.npu.is_available():
+                name = tp.npu.get_device_name()
+                if name:
+                    return str(name).strip()
+    except Exception:
+        pass
+
+    candidates: list[str] = []
+    home = _build.ascend_home()
+    for sub in ("lib64/libascendcl.so", "lib/libascendcl.so"):
+        path = os.path.join(home, sub)
+        if os.path.isfile(path):
+            candidates.append(path)
+    candidates.append("libascendcl.so")
+
+    for lib_path in candidates:
+        try:
+            lib = ctypes.CDLL(lib_path)
+            fn = getattr(lib, "aclrtGetSocName", None)
+            if fn is None:
+                continue
+            fn.restype = ctypes.c_char_p
+            raw = fn()
+            if raw:
+                return raw.decode("utf-8", errors="replace").strip()
+        except Exception:
+            continue
+    return None
+
+
+def resolve_npu_arch(npu_arch: str | None = None) -> str:
+    """Resolve ``--npu-arch`` from explicit arg, env vars, or live A3/910 device."""
+
+    if npu_arch is not None:
+        value = str(npu_arch).strip()
+        if not value.startswith("dav-"):
+            return _soc_to_dav_arch(value)
+        return value
+
+    try:
+        return _build.arch()
+    except RuntimeError:
+        live_soc = _detect_live_soc_name()
+        if live_soc:
+            return _soc_to_dav_arch(live_soc)
+        raise
+
+
+def _host_compiler_cmd() -> tuple[str, ...]:
+    """Return host compiler invocation, honouring ``CXX`` and optional ``ccache``."""
+
+    raw = _build._host_compiler()
+    parts = tuple(shlex.split(raw))
+    if not parts:
+        raise RuntimeError("no C++ compiler found (set CXX or install g++/clang++)")
+    use_ccache = not _env_disabled("TP_NPU_USE_CCACHE") and not _env_enabled(
+        "TP_NPU_NO_CCACHE"
+    )
+    if (
+        use_ccache
+        and len(parts) == 1
+        and os.path.basename(parts[0]) != "ccache"
+    ):
+        ccache = shutil.which("ccache")
+        if ccache:
+            return (ccache, parts[0])
+    return parts
+
+
+def _raw_host_compiler(cmd: Sequence[str]) -> str:
+    """Strip any leading ``ccache`` launcher to obtain the raw C++ compiler."""
+
+    if len(cmd) >= 2 and os.path.basename(cmd[0]) == "ccache":
+        return cmd[1]
+    return cmd[-1]
+
+
+def _should_use_pch(toolchain: _Toolchain) -> bool:
+    """Enable PCH by default for Clang (lazy AST PCH) and off for GCC (monolithic .gch).
+
+    Explicit ``TP_NPU_USE_PCH=1/0`` always overrides the compiler-based default.
+    """
+
+    raw = os.environ.get("TP_NPU_USE_PCH", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    compiler_name = os.path.basename(_raw_host_compiler(toolchain.host)).lower()
+    return "clang" in compiler_name
+
+
+def _fast_host_linker_flags() -> list[str]:
+    """Pick a fast ELF linker (``mold`` > ``lld`` > ``gold``) for host links."""
+
+    if _env_disabled("TP_NPU_FAST_LINKER") or _env_enabled("TP_NPU_NO_FAST_LINKER"):
+        return []
+    mold = shutil.which("mold")
+    if mold:
+        return [f"-B{os.path.dirname(mold)}", "-fuse-ld=mold"]
+    lld = shutil.which("ld.lld")
+    if lld is None and os.path.isfile("/usr/local/llvm-install/bin/ld.lld"):
+        lld = "/usr/local/llvm-install/bin/ld.lld"
+    if lld:
+        # LLD 20 rejects --threads=0; cap cleanly at 32 threads.
+        return [f"-B{os.path.dirname(lld)}", "-fuse-ld=lld", "-Wl,--threads=32"]
+    gold = shutil.which("ld.gold")
+    if gold:
+        return ["-fuse-ld=gold", "-Wl,--threads"]
+    return []
 
 
 @dataclass(frozen=True)
 class _Toolchain:
-    host: str
+    host: tuple[str, ...]
     device: str
     arch: str
     host_flags: tuple[str, ...]
@@ -72,12 +230,20 @@ class _Toolchain:
     library_dirs: tuple[str, ...]
     libraries: tuple[str, ...]
 
-    def link_flags(self, extra_libraries: Sequence[str] = ()) -> list[str]:
+    def link_flags(
+        self,
+        extra_libraries: Sequence[str] = (),
+        *,
+        has_device: bool = False,
+    ) -> list[str]:
         libraries = list(self.libraries)
         for library in extra_libraries:
             if library not in libraries:
                 libraries.append(library)
-        flags = [f"-L{path}" for path in self.library_dirs]
+        flags: list[str] = []
+        if not has_device:
+            flags.extend(_fast_host_linker_flags())
+        flags.extend(f"-L{path}" for path in self.library_dirs)
         flags.append("-Wl,--disable-new-dtags")
         flags.extend(f"-Wl,-rpath,{path}" for path in self.library_dirs)
         flags.append("-Wl,-rpath,$ORIGIN")
@@ -86,7 +252,9 @@ class _Toolchain:
 
 
 def _toolchain(
-    extra_include_paths: Sequence[str] = (), need_device: bool = False
+    extra_include_paths: Sequence[str] = (),
+    need_device: bool = False,
+    npu_arch: str | None = None,
 ) -> _Toolchain:
     _build.require_toolkit()
     includes = [f"-I{path}" for path in _build.include_dirs(extra_include_paths)]
@@ -94,15 +262,16 @@ def _toolchain(
     arch = ""
     if need_device:
         device = _build.bisheng()
-        arch = _build.arch()
+        arch = resolve_npu_arch(npu_arch)
     return _Toolchain(
-        host=_build._host_compiler(),
+        host=_host_compiler_cmd(),
         device=device,
         arch=arch,
         host_flags=(
             "-std=c++20",
             "-O2",
             "-fPIC",
+            "-pipe",
             "-pthread",
             "-DTP_NPU=1",
             *includes,
@@ -114,7 +283,7 @@ def _toolchain(
 
 
 # ---------------------------------------------------------------------------
-# Compile units
+# Compile units & precompiled headers (PCH)
 # ---------------------------------------------------------------------------
 
 
@@ -123,10 +292,11 @@ class _Unit:
     source: str
     object: str
     language: str
-    compiler: str
+    compiler: tuple[str, ...]
     flags: list[str] = field(default_factory=list)
     key: str = ""
     relocatable: bool = False
+    extra_deps: tuple[str, ...] = ()
 
 
 def _source_language(path: str) -> str:
@@ -192,9 +362,9 @@ def _parse_depfile(text: str) -> list[str]:
     return dependencies
 
 
-def _unit_key(source: str, flags: Sequence[str], compiler: str) -> str:
+def _unit_key(source: str, flags: Sequence[str], compiler: Sequence[str]) -> str:
     digest = hashlib.sha256()
-    digest.update(compiler.encode())
+    digest.update(" ".join(compiler).encode())
     digest.update(" ".join(flags).encode())
     with open(source, "rb") as handle:
         digest.update(handle.read())
@@ -227,7 +397,9 @@ def _object_is_current(unit: _Unit) -> bool:
     return True
 
 
-def _depfile_dependencies(depfile: str, source: str) -> dict[str, tuple[int, int]]:
+def _depfile_dependencies(
+    depfile: str, source: str, extra_deps: Sequence[str] = ()
+) -> dict[str, tuple[int, int]]:
     paths = [source]
     if os.path.exists(depfile):
         with open(depfile, encoding="utf-8") as handle:
@@ -237,6 +409,9 @@ def _depfile_dependencies(depfile: str, source: str) -> dict[str, tuple[int, int
                 if path not in paths and os.path.exists(path):
                     paths.append(path)
         os.unlink(depfile)
+    for extra in extra_deps:
+        if extra and extra not in paths and os.path.exists(extra):
+            paths.append(extra)
     deps: dict[str, tuple[int, int]] = {}
     for path in paths:
         try:
@@ -250,13 +425,14 @@ def _depfile_dependencies(depfile: str, source: str) -> dict[str, tuple[int, int
 def _compile_unit(unit: _Unit, name: str, verbose: bool) -> None:
     directory = os.path.dirname(unit.object)
     os.makedirs(directory, exist_ok=True)
-    fd, partial = tempfile.mkstemp(prefix=".obj_", suffix=".o", dir=directory)
+    suffix = ".gch" if unit.language == "pch" else ".o"
+    fd, partial = tempfile.mkstemp(prefix=".obj_", suffix=suffix, dir=directory)
     os.close(fd)
     depfile = partial + ".d"
     try:
         if unit.language == "asc":
             command = [
-                unit.compiler,
+                *unit.compiler,
                 "-x",
                 "asc",
                 f"--npu-arch={unit.flags[0]}",
@@ -271,9 +447,25 @@ def _compile_unit(unit: _Unit, name: str, verbose: bool) -> None:
                 "-o",
                 partial,
             ]
+        elif unit.language == "pch":
+            command = [
+                *unit.compiler,
+                "-x",
+                "c++-header",
+                *unit.flags,
+                "-MMD",
+                "-MF",
+                depfile,
+                "-MT",
+                unit.object,
+                "-c",
+                unit.source,
+                "-o",
+                partial,
+            ]
         else:
             command = [
-                unit.compiler,
+                *unit.compiler,
                 *unit.flags,
                 "-MMD",
                 "-MF",
@@ -294,12 +486,70 @@ def _compile_unit(unit: _Unit, name: str, verbose: bool) -> None:
         "source": unit.source,
         "key": unit.key,
         "relocatable": unit.relocatable,
-        "deps": _depfile_dependencies(depfile, unit.source),
+        "deps": _depfile_dependencies(depfile, unit.source, unit.extra_deps),
     }
     meta_tmp = _meta_path(unit.object) + ".tmp"
     with open(meta_tmp, "w", encoding="utf-8") as handle:
         json.dump(meta, handle, sort_keys=True)
     os.replace(meta_tmp, _meta_path(unit.object))
+
+
+def _maybe_fast_flags(flags: Sequence[str]) -> list[str]:
+    if not _env_enabled("TP_NPU_FAST_BUILD"):
+        return list(flags)
+    return ["-O1" if f in ("-O2", "-O3") else f for f in flags]
+
+
+def _format_pch_include(header: str) -> str:
+    text = header.strip()
+    if (text.startswith("<") and text.endswith(">")) or (
+        text.startswith('"') and text.endswith('"')
+    ):
+        return f"#include {text}"
+    return f'#include "{text}"'
+
+
+def _prepare_pch(
+    pch_headers: Sequence[str],
+    build_directory: str,
+    toolchain: _Toolchain,
+    cxx_flags: Sequence[str],
+    name: str,
+    verbose: bool,
+) -> tuple[str, str]:
+    """Generate and build a shared precompiled header for host C++ units."""
+
+    raw_compiler = _raw_host_compiler(toolchain.host)
+    flags = [*toolchain.host_flags, *cxx_flags]
+    lines = ["#ifndef TP_NPU_PCH_H", "#define TP_NPU_PCH_H"]
+    lines.extend(_format_pch_include(h) for h in pch_headers)
+    lines.append("#endif  // TP_NPU_PCH_H\n")
+    content = "\n".join(lines)
+
+    digest = hashlib.sha256()
+    digest.update(raw_compiler.encode())
+    digest.update(" ".join(flags).encode())
+    digest.update(content.encode("utf-8"))
+    pch_key = digest.hexdigest()[:16]
+
+    pch_dir = os.path.join(build_directory, "pch")
+    os.makedirs(pch_dir, exist_ok=True)
+    pch_hpp = os.path.join(pch_dir, f"tp_pch_{pch_key}.hpp")
+    pch_gch = pch_hpp + ".gch"
+    _write_if_changed(pch_hpp, content)
+
+    pch_unit = _Unit(
+        source=pch_hpp,
+        object=pch_gch,
+        language="pch",
+        compiler=(raw_compiler,),
+        flags=flags,
+        key=pch_key,
+        relocatable=False,
+    )
+    if not _object_is_current(pch_unit):
+        _compile_unit(pch_unit, f"{name}[pch]", verbose)
+    return pch_hpp, pch_gch
 
 
 def _prepare_units(
@@ -309,10 +559,19 @@ def _prepare_units(
     cxx_flags: Sequence[str],
     asc_flags: Sequence[str],
     dlink: bool,
+    *,
+    pch_hpp: str | None = None,
+    pch_gch: str | None = None,
 ) -> list[_Unit]:
     units: list[_Unit] = []
     object_dir = os.path.join(build_directory, "obj")
     seen: set[str] = set()
+    pch_flags = (
+        ["-fpch-preprocess", "-include", pch_hpp, "-Winvalid-pch"]
+        if pch_hpp is not None
+        else []
+    )
+    extra_deps = (pch_gch,) if pch_gch is not None else ()
     for source in sources:
         absolute = os.path.abspath(source)
         if not os.path.isfile(absolute):
@@ -323,16 +582,29 @@ def _prepare_units(
         seen.add(real)
         language = _source_language(absolute)
         if language == "asc":
-            compiler = toolchain.device
+            compiler = (toolchain.device,)
             # The first flag is the arch, consumed by _compile_unit.
             flags = [toolchain.arch, *toolchain.device_flags, *asc_flags]
+            unit_extra_deps: tuple[str, ...] = ()
         else:
             compiler = toolchain.host
-            flags = [*toolchain.host_flags, *cxx_flags]
+            flags = [*toolchain.host_flags, *cxx_flags, *pch_flags]
+            unit_extra_deps = extra_deps
         key = _unit_key(absolute, flags, compiler) + ("r" if dlink else "")
         stem = os.path.splitext(os.path.basename(absolute))[0]
         obj = os.path.join(object_dir, f"{stem}_{key}.o")
-        units.append(_Unit(absolute, obj, language, compiler, flags, key, dlink))
+        units.append(
+            _Unit(
+                absolute,
+                obj,
+                language,
+                compiler,
+                flags,
+                key,
+                dlink,
+                extra_deps=unit_extra_deps,
+            )
+        )
     return units
 
 
@@ -340,8 +612,11 @@ def _compile_units(units: Sequence[_Unit], name: str, verbose: bool) -> bool:
     pending = [unit for unit in units if not _object_is_current(unit)]
     if not pending:
         return False
-    with ThreadPoolExecutor(max_workers=min(_build._jobs(), len(pending))) as pool:
-        for future in [pool.submit(_compile_unit, unit, name, verbose) for unit in pending]:
+    jobs = max(1, min(_build._jobs(), len(pending)))
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        for future in [
+            pool.submit(_compile_unit, unit, name, verbose) for unit in pending
+        ]:
             future.result()
     return True
 
@@ -377,7 +652,8 @@ def _link(
     os.close(fd)
     try:
         # Device images only get registered when bisheng drives the link.
-        linker = toolchain.device if has_device else toolchain.host
+        # Strip any ccache wrapper when linking with the host compiler.
+        linker = toolchain.device if has_device else _raw_host_compiler(toolchain.host)
         _run(
             [linker, "-shared", "-pthread", *objects, *link_flags, "-o", partial],
             name,
@@ -389,7 +665,9 @@ def _link(
             os.unlink(partial)
 
 
-def _link_is_current(output: str, objects: Sequence[str], flags: Sequence[str]) -> bool:
+def _link_is_current(
+    output: str, objects: Sequence[str], flags: Sequence[str]
+) -> bool:
     if not os.path.exists(output):
         return False
     try:
@@ -408,7 +686,10 @@ def _link_is_current(output: str, objects: Sequence[str], flags: Sequence[str]) 
 def _mark_link(output: str, objects: Sequence[str], flags: Sequence[str]) -> None:
     with open(output + ".link.json.tmp", "w", encoding="utf-8") as handle:
         json.dump(
-            {"objects": [os.path.basename(obj) for obj in objects], "flags": list(flags)},
+            {
+                "objects": [os.path.basename(obj) for obj in objects],
+                "flags": list(flags),
+            },
             handle,
             sort_keys=True,
         )
@@ -472,15 +753,14 @@ def library_paths() -> list[str]:
 def AscendExtension(name: str, sources: Sequence[str], *args, **kwargs):
     """Create a ``setuptools.Extension`` for host C++ and AscendC sources.
 
-    ``npu_arch`` (``dav-2201``) pins the SoC target; ``dlink`` compiles
-    ``.asc`` sources relocatable (``-dc``) before the shared link.
+    ``npu_arch`` (e.g. ``dav-2201``) pins the SoC target; when omitted it is
+    auto-detected from the live device or ``TP_NPU_ARCH``/``ASCEND_SOC_VERSION``.
+    ``dlink`` compiles ``.asc`` sources relocatable (``-dc``) before linking.
     """
     from setuptools import Extension
 
     npu_arch = kwargs.pop("npu_arch", None)
     dlink = bool(kwargs.pop("dlink", False)) or bool(kwargs.pop("npu_dlink", False))
-    if npu_arch is not None:
-        os.environ["TP_NPU_ARCH"] = str(npu_arch)
 
     include_dirs = list(kwargs.pop("include_dirs", ())) + include_paths()
     library_dirs = list(kwargs.pop("library_dirs", ())) + library_paths()
@@ -569,14 +849,18 @@ class BuildExtension(_build_ext_base):
             extension.extra_compile_args
         )
         macros = _macro_flags(extension)
-        cxx_flags = macros + cxx_flags
+        cxx_flags = _maybe_fast_flags(macros + cxx_flags)
         asc_flags = macros + asc_flags
         arch = getattr(extension, "_npu_arch", None)
-        if arch:
-            os.environ["TP_NPU_ARCH"] = str(arch)
-        has_device = any(_source_language(source) == "asc" for source in extension.sources)
+        has_device = any(
+            _source_language(source) == "asc" for source in extension.sources
+        )
         dlink = bool(getattr(extension, "_npu_dlink", False))
-        toolchain = _toolchain(list(extension.include_dirs or ()), need_device=has_device)
+        toolchain = _toolchain(
+            list(extension.include_dirs or ()),
+            need_device=has_device,
+            npu_arch=arch,
+        )
         units = _prepare_units(
             extension.sources,
             build_directory,
@@ -588,7 +872,9 @@ class BuildExtension(_build_ext_base):
         _compile_units(units, extension.name, bool(self.verbose))
 
         objects = [unit.object for unit in units]
-        link_flags = toolchain.link_flags(list(extension.libraries or ()))
+        link_flags = toolchain.link_flags(
+            list(extension.libraries or ()), has_device=has_device
+        )
         for path in extension.library_dirs or ():
             link_flags.append(f"-L{os.path.abspath(path)}")
         for path in extension.runtime_library_dirs or ():
@@ -623,6 +909,7 @@ def load(
     is_python_module: bool = True,
     dlink: bool = False,
     npu_arch: str | None = None,
+    pch_headers: Sequence[str] | None = None,
 ):
     """JIT-compile and load a host-C++ / AscendC extension."""
     if not name.isidentifier():
@@ -632,22 +919,42 @@ def load(
     sources = [os.path.abspath(source) for source in sources]
     if not sources:
         raise ValueError("sources must be non-empty")
-    if npu_arch is not None:
-        os.environ["TP_NPU_ARCH"] = str(npu_arch)
 
     has_device = any(_source_language(source) == "asc" for source in sources)
-    toolchain = _toolchain(list(extra_include_paths or ()), need_device=has_device)
-    cflags = list(extra_cflags or ())
+    cxx_count = sum(1 for source in sources if _source_language(source) == "cxx")
+    toolchain = _toolchain(
+        list(extra_include_paths or ()),
+        need_device=has_device,
+        npu_arch=npu_arch,
+    )
+    cflags = _maybe_fast_flags(list(extra_cflags or ()))
     asc_flags = list(extra_asc_cflags or ())
     ldflags = list(extra_ldflags or ())
 
     directory = build_directory or os.path.join(_build._cache_root(), f"custom_{name}")
     os.makedirs(directory, exist_ok=True)
-    units = _prepare_units(sources, directory, toolchain, cflags, asc_flags, dlink)
+
+    pch_hpp: str | None = None
+    pch_gch: str | None = None
+    if pch_headers and cxx_count >= 4 and _should_use_pch(toolchain):
+        pch_hpp, pch_gch = _prepare_pch(
+            pch_headers, directory, toolchain, cflags, name, verbose
+        )
+
+    units = _prepare_units(
+        sources,
+        directory,
+        toolchain,
+        cflags,
+        asc_flags,
+        dlink,
+        pch_hpp=pch_hpp,
+        pch_gch=pch_gch,
+    )
     rebuilt = _compile_units(units, name, verbose)
 
     objects = [unit.object for unit in units]
-    link_flags = _dedupe(toolchain.link_flags() + ldflags)
+    link_flags = _dedupe(toolchain.link_flags(has_device=has_device) + ldflags)
     stamp = []
     for obj in objects:
         stat = os.stat(obj)
@@ -686,6 +993,7 @@ def load_inline(
     is_python_module: bool = True,
     dlink: bool = False,
     npu_arch: str | None = None,
+    pch_headers: Sequence[str] | None = None,
 ):
     """Compile inline C++ and AscendC source strings into an extension."""
     cpp_list = [cpp_sources] if isinstance(cpp_sources, str) else list(cpp_sources)
@@ -693,7 +1001,9 @@ def load_inline(
     cpp_list = [source for source in cpp_list if source and source.strip()]
     asc_list = [source for source in asc_list if source and source.strip()]
     if not cpp_list and not asc_list:
-        raise ValueError("at least one of cpp_sources or asc_sources must be non-empty")
+        raise ValueError(
+            "at least one of cpp_sources or asc_sources must be non-empty"
+        )
 
     digest = hashlib.sha256()
     for source in (*cpp_list, *asc_list):
@@ -725,6 +1035,7 @@ def load_inline(
         is_python_module=is_python_module,
         dlink=dlink,
         npu_arch=npu_arch,
+        pch_headers=pch_headers,
     )
 
 
@@ -733,4 +1044,6 @@ def resolve_symbol(name: str):
     try:
         return getattr(ctypes.CDLL(None), name)
     except AttributeError as error:
-        raise RuntimeError(f"symbol {name!r} is not visible in the global scope") from error
+        raise RuntimeError(
+            f"symbol {name!r} is not visible in the global scope"
+        ) from error
