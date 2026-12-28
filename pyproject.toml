@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tensorplay-npu"
-version = "0.1.0"
-description = "Huawei Ascend NPU device backend for TensorPlay"
+version = "0.2.0"
+description = "Next-gen Huawei Ascend NPU device backend for TensorPlay (CANN 9.2+ / Ascend A3)"
 requires-python = ">=3.10"
 dependencies = ["tensorplay"]
 readme = "README.md"
@@ -57,7 +57,7 @@ line-length = 100
 target-version = "py310"
 # Reference checkouts and build trees are not ours to lint: they are either
 # third-party trees or generated sources.
-extend-exclude = ["refs", "build", "opdev"]
+extend-exclude = ["refs", "build"]
 
 [tool.ruff.lint]
 # Import order is enforced along with the correctness rules.  The rewrite

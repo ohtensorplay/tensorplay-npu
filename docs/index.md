@@ -7,35 +7,36 @@
 This manual is also published at <https://www.tensorplay.cn/docs/backends/npu/>,
 beside the core reference.
 
-**Huawei Ascend NPU backend for [TensorPlay](https://github.com/bluemoon-o2/TensorPlay)** —
-a native, out-of-tree device backend that makes TensorPlay run on Ascend NPUs
-through the CANN runtime and the Ascend operator library.
+**Next-generation Huawei Ascend NPU backend for [TensorPlay](https://github.com/bluemoon-o2/TensorPlay)** —
+a native, out-of-tree `PrivateUse1` / StableABI v1.0 accelerator backend built
+for CANN 9.2+ and Ascend A3 (`Ascend910_9382` / 910C) as well as 910B and 950.
 
 ```python
 import tensorplay as tp
-import tensorplay_npu            # compiles the native part on first load
+import tensorplay_npu            # compiles & caches the native extension on first load
 
-x = tp.randn(64, 64, device="npu")
+x = tp.randn(64, 64, device="npu", dtype=tp.bfloat16)
 y = (x @ x).relu().sum()
 print(y.item())
 ```
 
-## How it fits together
+## Next-gen architecture
 
 | Layer | What it does |
 | --- | --- |
-| memory | caching allocators over `aclrtMalloc`, device and pinned host |
-| operators | single-operator `aclnn` calls, one launch per operator where the library allows it |
-| fused kernels | optional Ascend C kernels that do several steps in one device pass |
-| graph | `tensorplay.compile(model, backend="npu")` through ONNX and ATC |
-| profiling | device-time events around each operation |
+| runtime & dispatch | lock-free SPSC `AscendOpApi` launch queue, inline `AclArgs`, direct dual-chip HCCS P2P |
+| memory | caching allocator with VMM expandable segments (`TP_NPU_ALLOC_CONF=expandable_segments:True`), pinned host pool, and graph-private `MemPool` |
+| ACLGraph | native CANN 9.2 `aclmdlRI*` capture/replay via `tp.npu.NPUGraph`, `tp.npu.graph`, and `tp.accelerator.Graph` |
+| frontier LLM kernels | single-kernel `aclnnFlashAttentionScore`/`Grad`, FIA V5 decode, native fused RoPE/NeoX, `aclnnSwiGlu`/`Grad`, `aclnnRmsNorm`/`AddRmsNorm`/`AddLayerNorm`, `aclnnGroupedMatmulV5`, `aclnnDynamicQuantV2`, `aclnnQuantMatmulV5` |
+| compiler (`backend="npu"`) | Stax Gen-3 + Triton-Ascend 3.6 kernel fusion + multi-shape ACLGraph cache (zero ONNX/ATC/pyACL dependencies) |
+| distributed (HCCL & MC2) | async stream+event HCCL collectives + native A3 MC2 (`matmul_reduce_scatter`, `all_gather_matmul`, `matmul_all_reduce`) |
+| profiling | per-operation device-time events and memory tracking |
 
 ## Where to read next
 
-- [Installation](installation.md) — requirements, the toolkit, and the two-minute check
-- [Fused kernels](ascendc.md) — why they are optional, and how to build them
-- [Benchmarks](bench.md) — the paired comparison against `torch_npu`, per round
+- [Installation](installation.md) — CANN 9.2+ requirements, environment variables, and verification
+- [Fused kernels](ascendc.md) — optional Ascend C kernels and how to build them
+- [Benchmarks](bench.md) — separate-process Ascend A3 head-to-head results vs `torch_npu 2.10.0.post7`
 
-The full operator list, the layout rules, the stream and memory model, and the
-compatibility table are in the
-[repository README](https://github.com/ohtensorplay/tensorplay-npu#readme).
+The full operator list, ACLGraph/VMM/P2P/HCCL guide, and compatibility table
+live in the [repository README](https://github.com/ohtensorplay/tensorplay-npu#readme).

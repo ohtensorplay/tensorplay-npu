@@ -9,9 +9,10 @@ dist/
 # Reference copies of external repositories (not tracked)
 refs/
 
-# Local scratch from cloud-box runs
+# Local scratch and device-acceptance artifacts
 .atomcode/
 tmp/
+device-acceptance/
 
 # mkdocs output
 site/

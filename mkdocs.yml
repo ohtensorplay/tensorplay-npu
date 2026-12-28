@@ -7,11 +7,6 @@ edit_uri: edit/main/docs/
 
 docs_dir: docs
 
-# The per-run benchmark notes are kept next to the code and read from the
-# Benchmark page; they are not standalone site pages.
-not_in_nav: |
-  /bench/report-*.md
-
 theme:
   name: material
   language: en
