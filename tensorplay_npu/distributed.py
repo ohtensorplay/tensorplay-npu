@@ -244,6 +244,31 @@ def _bindings():
             cint,                           # device
         ],
     )
+    declare(
+        "tp_npu_gdn_chunk_scan_fwd",
+        [
+            ptr, ptr, ptr,                  # value, kc_qs, attn
+            ptr, ptr,                       # last_exp, kd
+            ptr, ptr, ptr,                  # states_hist, v_new, out
+            ptr, ptr, ptr, ptr,             # st_lo, both, tmp_s_lo, tmp_s_f32
+            i64, i64, i64, i64, i64,        # nc, bh, c_len, dk, dv
+            cint, cint,                     # mat_dtype_code, device
+        ],
+    )
+    declare(
+        "tp_npu_gdn_chunk_scan_bwd",
+        [
+            ptr, ptr, ptr,                  # grad_out, qs_nkc, attn
+            ptr, ptr, ptr, ptr,             # last_exp, kd, states_hist, v_new
+            ptr,                            # d_state
+            ptr, ptr, ptr,                  # grad_attn, grad_v_new, grad_qs_kc
+            ptr, ptr,                       # grad_le, grad_kd
+            ptr, ptr, ptr,                  # st_lo, dst_lo, go_gvn
+            ptr, ptr,                       # tmp_s_lo, tmp_s_f32
+            i64, i64, i64, i64, i64,        # nc, bh, c_len, dk, dv
+            cint, cint,                     # mat_dtype_code, device
+        ],
+    )
     declare("tp_npu_fused_last_error", [], cstr)
     return lib
 

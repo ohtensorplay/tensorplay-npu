@@ -1172,7 +1172,7 @@ TensorList foreach_norm_scalar(const TensorList& self, const Scalar& ord,
         for (const Tensor& t : self) out.push_back(empty_on({}, t.dtype(), index));
         AclArgs args;
         const AclTensorListRef xr = args.tensor_list(self);
-        const AclScalarRef vr = args.scalar(ord, self.front().dtype());
+        const AclScalarRef vr = args.scalar(ord, DType::Float32);
         const AclTensorListRef results = args.tensor_list(out);
         api.run(index, xr, vr, results);
         return out;

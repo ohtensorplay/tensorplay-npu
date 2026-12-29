@@ -254,11 +254,12 @@ std::tuple<Tensor, Tensor> fused_rms_norm_backward_kernel(
 
     std::vector<int64_t> rstd_flat_shape = xf.sizes().vec();
     rstd_flat_shape.back() = 1;
-    const Tensor rstd_flat = rstd.is_contiguous()
-                                 ? rstd.view(rstd_flat_shape)
-                                 : contiguous_on_device(rstd).view(rstd_flat_shape);
+    const Tensor rstd_flat =
+        ensure_contiguous_dtype(rstd, DType::Float32).view(rstd_flat_shape);
     Tensor dxf = empty_on(xf.sizes().vec(), dtype, index);
-    Tensor dwf = empty_on({width}, dtype, index);
+    // CANN aclnnRmsNormGrad always accumulates dgamma in Float32 regardless of
+    // input precision (FP16/BF16/FP32).
+    Tensor dwf = empty_on({width}, DType::Float32, index);
     if (dxf.numel() != 0) {
         AclArgs args;
         const AclTensorRef dyr = args.tensor(dyf);

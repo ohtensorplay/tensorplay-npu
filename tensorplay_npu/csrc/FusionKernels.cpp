@@ -1090,15 +1090,38 @@ std::tuple<Tensor, Tensor, Tensor> fused_ce_fwd_npu(const Tensor& logits, const 
     TP_CHECK(logits.dim() == 2 && target.dim() == 1 && logits.size(0) == target.size(0),
              "_fused_ce_fwd: expected 2-D logits [R,V] and 1-D target [R]");
     const int64_t V = logits.size(1);
-    const Tensor l =
-        logits.dtype() == DType::Float32 ? logits : cast_on_device(logits, DType::Float32);
+    const int dev = index_of(logits.device());
     const Tensor t =
         target.dtype() == DType::Int64 ? target : cast_on_device(target, DType::Int64);
     Tensor keep = t.ne(Scalar(ignore_index));
     Tensor safe_t = t.clamp(Scalar(int64_t(0)), Scalar(V - 1));
-    Tensor peak = std::get<0>(l.max(-1, false));
-    Tensor total = l.sub(peak.unsqueeze(-1)).exp().sum(-1, false);
-    Tensor t_val = l.gather(1, safe_t.unsqueeze(-1)).squeeze(-1);
+    // Compute row max and target logit directly on input dtype (exact for BF16/FP16/FP32).
+    Tensor peak_raw = std::get<0>(logits.max(-1, false));
+    Tensor peak =
+        peak_raw.dtype() == DType::Float32 ? peak_raw : cast_on_device(peak_raw, DType::Float32);
+    Tensor t_raw = logits.gather(1, safe_t.unsqueeze(-1)).squeeze(-1);
+    Tensor t_val =
+        t_raw.dtype() == DType::Float32 ? t_raw : cast_on_device(t_raw, DType::Float32);
+
+    // Reuse a single Float32 buffer in-place for (logits - peak).exp() instead of
+    // allocating 3 full [R, V] Float32 intermediates (3x lower peak HBM on large vocabs).
+    Tensor buf =
+        logits.dtype() == DType::Float32 ? logits.clone() : cast_on_device(logits, DType::Float32);
+    static const OpApi isub_api("aclnnInplaceSub");
+    static const OpApi iexp_api("aclnnInplaceExp");
+    Tensor total;
+    if (isub_api.valid() && iexp_api.valid()) {
+        Tensor peak_col = peak.unsqueeze(-1);
+        AclArgs args;
+        const AclTensorRef br = args.tensor(buf);
+        const AclTensorRef pr = args.tensor(peak_col);
+        const AclScalarRef one = args.scalar(Scalar(1.0), DType::Float32);
+        isub_api.run(dev, br, pr, one);
+        iexp_api.run(dev, br);
+        total = buf.sum(-1, false);
+    } else {
+        total = buf.sub(peak.unsqueeze(-1)).exp().sum(-1, false);
+    }
     Tensor raw_loss = total.log().add(peak).sub(t_val);
     Tensor tok_loss = Tensor::where(keep, raw_loss, Scalar(0.0));
     Tensor maxes = Tensor::where(keep, peak, Scalar(0.0));
@@ -1111,25 +1134,83 @@ Tensor fused_ce_bwd_inplace_npu(const Tensor& logits, const Tensor& target, cons
     TP_CHECK(logits.is_contiguous(), "_fused_ce_bwd_inplace: logits must be contiguous");
     const int64_t R = logits.size(0);
     const int64_t V = logits.size(1);
-    const Tensor l =
-        logits.dtype() == DType::Float32 ? logits : cast_on_device(logits, DType::Float32);
+    const int dev = index_of(logits.device());
     const Tensor t =
         target.dtype() == DType::Int64 ? target : cast_on_device(target, DType::Int64);
     const Tensor g =
         grad_out.dtype() == DType::Float32 ? grad_out : cast_on_device(grad_out, DType::Float32);
     Tensor keep_f = cast_on_device(t.ne(Scalar(ignore_index)), DType::Float32);
     Tensor scale = (g.dim() == 0 ? keep_f.mul(g) : g.reshape({R}).mul(keep_f)).unsqueeze(-1);
+    Tensor safe_t = t.clamp(Scalar(int64_t(0)), Scalar(V - 1)).unsqueeze(-1);
+
+    // Fast native single-kernel softmax backward for BFloat16 and Float32:
+    // avoids allocating a full [R, V] Float32 buffer and cuts HBM traffic ~3.5x.
+    // Float16 stays on the Float32 in-place path to avoid subnormal underflow on
+    // large vocabularies (V >= 128k).
+    static const OpApi softmax_api("aclnnSoftmax");
+    static const OpApi imul_api("aclnnInplaceMul");
+    if ((logits.dtype() == DType::BFloat16 || logits.dtype() == DType::Float32) &&
+        softmax_api.valid() && imul_api.valid()) {
+        Tensor probs = empty_on({R, V}, logits.dtype(), dev);
+        {
+            AclArgs args;
+            const AclTensorRef xr = args.tensor(logits);
+            const AclTensorRef pr = args.tensor(probs);
+            softmax_api.run(dev, xr, int64_t(1), pr);
+        }
+        Tensor scale_dt =
+            logits.dtype() == DType::Float32 ? scale : cast_on_device(scale, logits.dtype());
+        {
+            AclArgs args;
+            const AclTensorRef pr = args.tensor(probs);
+            const AclTensorRef sr = args.tensor(scale_dt);
+            imul_api.run(dev, pr, sr);
+        }
+        probs.scatter_add_(1, safe_t, scale_dt.neg());
+        const_cast<Tensor&>(logits).copy_(probs);
+        return logits;
+    }
+
     Tensor m =
         (maxes.dtype() == DType::Float32 ? maxes : cast_on_device(maxes, DType::Float32))
             .reshape({R, 1});
     Tensor s =
         (sums.dtype() == DType::Float32 ? sums : cast_on_device(sums, DType::Float32))
             .reshape({R, 1});
-    Tensor grad = l.sub(m).exp().div(s).mul(scale);
-    Tensor safe_t = t.clamp(Scalar(int64_t(0)), Scalar(V - 1)).unsqueeze(-1);
+    // Fold div(s) and mul(scale) into a single [R, 1] vector multiplier (scale / s)
+    // and execute sub / exp / mul in-place on a single [R, V] Float32 buffer.
+    Tensor factor = scale.div(s);
+    static const OpApi isub_api("aclnnInplaceSub");
+    static const OpApi iexp_api("aclnnInplaceExp");
+    static const OpApi cast_api("aclnnCast");
+    Tensor grad =
+        logits.dtype() == DType::Float32 ? logits : cast_on_device(logits, DType::Float32);
+    if (isub_api.valid() && iexp_api.valid() && imul_api.valid()) {
+        AclArgs args;
+        const AclTensorRef gr = args.tensor(grad);
+        const AclTensorRef mr = args.tensor(m);
+        const AclTensorRef fr = args.tensor(factor);
+        const AclScalarRef one = args.scalar(Scalar(1.0), DType::Float32);
+        isub_api.run(dev, gr, mr, one);
+        iexp_api.run(dev, gr);
+        imul_api.run(dev, gr, fr);
+    } else {
+        grad = grad.sub(m).exp().mul(factor);
+    }
     grad.scatter_add_(1, safe_t, scale.neg());
-    Tensor out_cast = grad.dtype() == logits.dtype() ? grad : cast_on_device(grad, logits.dtype());
-    const_cast<Tensor&>(logits).copy_(out_cast);
+    if (logits.dtype() != DType::Float32) {
+        aclDataType dst_dt = ACL_DT_UNDEFINED;
+        if (cast_api.valid() && acl_dtype_of(logits.dtype(), &dst_dt)) {
+            AclArgs args;
+            const AclTensorRef sr = args.tensor(grad);
+            const AclTensorRef dr = args.tensor(logits);
+            cast_api.run(dev, sr, dst_dt, dr);
+        } else {
+            const_cast<Tensor&>(logits).copy_(cast_on_device(grad, logits.dtype()));
+        }
+    } else if (grad.data_ptr() != logits.data_ptr()) {
+        const_cast<Tensor&>(logits).copy_(grad);
+    }
     return logits;
 }
 

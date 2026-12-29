@@ -808,6 +808,336 @@ int tp_npu_cross_entropy_loss(
     }
 }
 
+// -- Native Ascend C++ Gated DeltaNet Inter-Chunk Scan (Forward & Backward) --
+// All inputs/outputs are chunk-major contiguous [NC, BH, ...] so every chunk
+// slice is contiguous [BH, ...] with 100% CANN executor cache reuse and zero
+// per-chunk Python loop overhead.  Recurrent states stay in Float32 while
+// matrix multiplications run natively in mat_dtype (BF16/FP16/FP32) with fused
+// 2*C batched matmuls ([kc; qs] @ state in fwd; [go; gvn] @ state^T and
+// [qs^T, -kc^T] @ [go; gvn] in bwd) to maximize Ascend A3 Cube utilization.
+int tp_npu_gdn_chunk_scan_fwd(
+    void* value_ptr, void* kc_qs_ptr, void* attn_ptr,
+    void* last_exp_ptr, void* kd_ptr,
+    void* states_hist_ptr, void* v_new_ptr, void* out_ptr,
+    void* st_lo_ptr, void* both_ptr, void* tmp_s_lo_ptr, void* tmp_s_f32_ptr,
+    int64_t nc, int64_t bh, int64_t c_len, int64_t dk, int64_t dv,
+    int mat_dtype_code, int device) {
+    try {
+        static const OpApi bmm_api("aclnnBatchMatMul");
+        static const OpApi baddbmm_api("aclnnBaddbmm");
+        static const OpApi sub_api("aclnnSub");
+        static const OpApi copy_api("aclnnInplaceCopy");
+        static const OpApi cast_api("aclnnCast");
+        static const OpApi mul_api("aclnnMul");
+        static const OpApi iadd_api("aclnnInplaceAdd");
+        if (!bmm_api.valid() || !baddbmm_api.valid() || !sub_api.valid() ||
+            !copy_api.valid() || !cast_api.valid() || !mul_api.valid() ||
+            !iadd_api.valid()) {
+            set_fused_error("tp_npu_gdn_chunk_scan_fwd: required aclnn ops unavailable");
+            return -1;
+        }
+        aclDataType mat_acl_dt = ACL_DT_UNDEFINED;
+        DType mat_tp_dt = DType::Float32;
+        if (!map_acl_dtype(mat_dtype_code, &mat_acl_dt, &mat_tp_dt)) {
+            set_fused_error("tp_npu_gdn_chunk_scan_fwd: unsupported mat dtype");
+            return -1;
+        }
+        const bool low_prec = (mat_tp_dt != DType::Float32);
+        const size_t elem_sz = low_prec ? 2u : 4u;
+        const int64_t two_c = 2 * c_len;
+        const size_t chunk_cdv_bytes = static_cast<size_t>(bh * c_len * dv) * elem_sz;
+        const size_t chunk_2cdk_bytes = static_cast<size_t>(bh * two_c * dk) * elem_sz;
+        const size_t chunk_dkc_bytes = static_cast<size_t>(bh * dk * c_len) * elem_sz;
+        const size_t chunk_le_bytes = static_cast<size_t>(bh) * 4u;
+        const size_t state_bytes = static_cast<size_t>(bh * dk * dv) * 4u;
+
+        const int64_t sh_cdv[3] = {bh, c_len, dv};
+        const int64_t st_cdv[3] = {c_len * dv, dv, 1};
+        const int64_t sh_2cdk[3] = {bh, two_c, dk};
+        const int64_t st_2cdk[3] = {two_c * dk, dk, 1};
+        const int64_t sh_2cdv[3] = {bh, two_c, dv};
+        const int64_t st_2cdv[3] = {two_c * dv, dv, 1};
+        const int64_t sh_dkc[3] = {bh, dk, c_len};
+        const int64_t st_dkc[3] = {dk * c_len, c_len, 1};
+        const int64_t sh_dd[3] = {bh, dk, dv};
+        const int64_t st_dd[3] = {dk * dv, dv, 1};
+        const int64_t sh_le[3] = {bh, 1, 1};
+        const int64_t st_le[3] = {1, 1, 1};
+
+        constexpr int kF32 = 6;
+        constexpr int8_t kCubeMath = 0;
+
+        RawAclTensor st_lo_t, both_t, both_top_t, both_bot_t, tmp_lo_t, tmp_f32_t;
+        char* both_base = static_cast<char*>(both_ptr);
+        const size_t half_row_bytes = static_cast<size_t>(c_len * dv) * elem_sz;
+        if (!both_t.init(both_base, sh_2cdv, st_2cdv, 3, mat_dtype_code) ||
+            !both_top_t.init(both_base, sh_cdv, st_2cdv, 3, mat_dtype_code) ||
+            !both_bot_t.init(both_base + half_row_bytes, sh_cdv, st_2cdv, 3, mat_dtype_code)) {
+            set_fused_error("tp_npu_gdn_chunk_scan_fwd: invalid both scratch descriptor");
+            return -1;
+        }
+        if (low_prec) {
+            if (!st_lo_t.init(st_lo_ptr, sh_dd, st_dd, 3, mat_dtype_code) ||
+                !tmp_lo_t.init(tmp_s_lo_ptr, sh_dd, st_dd, 3, mat_dtype_code) ||
+                !tmp_f32_t.init(tmp_s_f32_ptr, sh_dd, st_dd, 3, kF32)) {
+                set_fused_error("tp_npu_gdn_chunk_scan_fwd: invalid scratch descriptor");
+                return -1;
+            }
+        }
+
+        AclArgs sargs;
+        const AclScalarRef beta_one_m = sargs.scalar(Scalar(1.0), mat_tp_dt);
+        const AclScalarRef alpha_one_m = sargs.scalar(Scalar(1.0), mat_tp_dt);
+        const AclScalarRef alpha_one_f = sargs.scalar(Scalar(1.0), DType::Float32);
+
+        char* val_base = static_cast<char*>(value_ptr);
+        char* kcqs_base = static_cast<char*>(kc_qs_ptr);
+        char* le_base = static_cast<char*>(last_exp_ptr);
+        char* kd_base = static_cast<char*>(kd_ptr);
+        char* sh_base = static_cast<char*>(states_hist_ptr);
+        char* vn_base = static_cast<char*>(v_new_ptr);
+        char* out_base = static_cast<char*>(out_ptr);
+
+        for (int64_t c = 0; c < nc; ++c) {
+            RawAclTensor val_c, kcqs_c, le_c, kd_c, st_cur, st_nxt, vn_c, out_c;
+            if (!val_c.init(val_base + c * chunk_cdv_bytes, sh_cdv, st_cdv, 3, mat_dtype_code) ||
+                !kcqs_c.init(kcqs_base + c * chunk_2cdk_bytes, sh_2cdk, st_2cdk, 3, mat_dtype_code) ||
+                !le_c.init(le_base + c * chunk_le_bytes, sh_le, st_le, 3, kF32) ||
+                !kd_c.init(kd_base + c * chunk_dkc_bytes, sh_dkc, st_dkc, 3, mat_dtype_code) ||
+                !st_cur.init(sh_base + c * state_bytes, sh_dd, st_dd, 3, kF32) ||
+                !st_nxt.init(sh_base + (c + 1) * state_bytes, sh_dd, st_dd, 3, kF32) ||
+                !vn_c.init(vn_base + c * chunk_cdv_bytes, sh_cdv, st_cdv, 3, mat_dtype_code) ||
+                !out_c.init(out_base + c * chunk_cdv_bytes, sh_cdv, st_cdv, 3, mat_dtype_code)) {
+                set_fused_error("tp_npu_gdn_chunk_scan_fwd: invalid chunk descriptor");
+                return -1;
+            }
+            if (low_prec) {
+                cast_api.run(device, st_cur.ref, mat_acl_dt, st_lo_t.ref);
+            }
+            const AclTensorRef& st_gemm = low_prec ? st_lo_t.ref : st_cur.ref;
+            // Fused 2*C projection: [kc[c]; qs[c]] @ state[c] in one Cube BMM.
+            bmm_api.run(device, kcqs_c.ref, st_gemm, both_t.ref, kCubeMath);
+            // v_new[c] = value[c] - kc[c] @ state[c]
+            sub_api.run(device, val_c.ref, both_top_t.ref, alpha_one_m, vn_c.ref);
+            // out[c] = qs[c] @ state[c]
+            copy_api.run(device, out_c.ref, both_bot_t.ref);
+            // state[c+1] (FP32) = state[c] * last_exp[c] + k_decay_t[c] @ v_new[c]
+            mul_api.run(device, st_cur.ref, le_c.ref, st_nxt.ref);
+            if (low_prec) {
+                bmm_api.run(device, kd_c.ref, vn_c.ref, tmp_lo_t.ref, kCubeMath);
+                cast_api.run(device, tmp_lo_t.ref, ACL_FLOAT, tmp_f32_t.ref);
+                iadd_api.run(device, st_nxt.ref, tmp_f32_t.ref, alpha_one_f);
+            } else {
+                baddbmm_api.run(device, st_nxt.ref, kd_c.ref, vn_c.ref,
+                                alpha_one_f, alpha_one_f, st_nxt.ref, kCubeMath);
+            }
+        }
+
+        // Hoisted intra-chunk contribution across all NC * BH chunks in 1 GEMM:
+        // out += attn_all @ v_new_all
+        const int64_t total_chunks = nc * bh;
+        const int64_t sh_att_all[3] = {total_chunks, c_len, c_len};
+        const int64_t st_att_all[3] = {c_len * c_len, c_len, 1};
+        const int64_t sh_cdv_all[3] = {total_chunks, c_len, dv};
+        const int64_t st_cdv_all[3] = {c_len * dv, dv, 1};
+        RawAclTensor att_all_t, vn_all_t, out_all_t;
+        if (!att_all_t.init(attn_ptr, sh_att_all, st_att_all, 3, mat_dtype_code) ||
+            !vn_all_t.init(v_new_ptr, sh_cdv_all, st_cdv_all, 3, mat_dtype_code) ||
+            !out_all_t.init(out_ptr, sh_cdv_all, st_cdv_all, 3, mat_dtype_code)) {
+            set_fused_error("tp_npu_gdn_chunk_scan_fwd: invalid hoisted descriptor");
+            return -1;
+        }
+        baddbmm_api.run(device, out_all_t.ref, att_all_t.ref, vn_all_t.ref,
+                        beta_one_m, alpha_one_m, out_all_t.ref, kCubeMath);
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+int tp_npu_gdn_chunk_scan_bwd(
+    void* grad_out_ptr, void* qs_nkc_ptr, void* attn_ptr,
+    void* last_exp_ptr, void* kd_ptr, void* states_hist_ptr, void* v_new_ptr,
+    void* d_state_ptr,
+    void* grad_attn_ptr, void* grad_v_new_ptr, void* grad_qs_kc_ptr,
+    void* grad_le_ptr, void* grad_kd_ptr,
+    void* st_lo_ptr, void* dst_lo_ptr, void* go_gvn_ptr,
+    void* tmp_s_lo_ptr, void* tmp_s_f32_ptr,
+    int64_t nc, int64_t bh, int64_t c_len, int64_t dk, int64_t dv,
+    int mat_dtype_code, int device) {
+    try {
+        static const OpApi bmm_api("aclnnBatchMatMul");
+        static const OpApi baddbmm_api("aclnnBaddbmm");
+        static const OpApi copy_api("aclnnInplaceCopy");
+        static const OpApi cast_api("aclnnCast");
+        static const OpApi mul_api("aclnnMul");
+        static const OpApi imul_api("aclnnInplaceMul");
+        static const OpApi iadd_api("aclnnInplaceAdd");
+        static const OpApi sum_api("aclnnReduceSum");
+        if (!bmm_api.valid() || !baddbmm_api.valid() || !copy_api.valid() ||
+            !cast_api.valid() || !mul_api.valid() || !imul_api.valid() ||
+            !iadd_api.valid() || !sum_api.valid()) {
+            set_fused_error("tp_npu_gdn_chunk_scan_bwd: required aclnn ops unavailable");
+            return -1;
+        }
+        aclDataType mat_acl_dt = ACL_DT_UNDEFINED;
+        DType mat_tp_dt = DType::Float32;
+        if (!map_acl_dtype(mat_dtype_code, &mat_acl_dt, &mat_tp_dt)) {
+            set_fused_error("tp_npu_gdn_chunk_scan_bwd: unsupported mat dtype");
+            return -1;
+        }
+        const bool low_prec = (mat_tp_dt != DType::Float32);
+        const size_t elem_sz = low_prec ? 2u : 4u;
+        const int64_t two_c = 2 * c_len;
+        const size_t chunk_cdv_bytes = static_cast<size_t>(bh * c_len * dv) * elem_sz;
+        const size_t chunk_2cdk_bytes = static_cast<size_t>(bh * two_c * dk) * elem_sz;
+        const size_t chunk_dkc_bytes = static_cast<size_t>(bh * dk * c_len) * elem_sz;
+        const size_t chunk_le_bytes = static_cast<size_t>(bh) * 4u;
+        const size_t state_bytes = static_cast<size_t>(bh * dk * dv) * 4u;
+        constexpr int kF32 = 6;
+        constexpr int8_t kCubeMath = 0;
+
+        AclArgs sargs;
+        const AclScalarRef one_m = sargs.scalar(Scalar(1.0), mat_tp_dt);
+        const AclScalarRef one_f = sargs.scalar(Scalar(1.0), DType::Float32);
+        const AclIntArrayRef sum_dims = sargs.ints({1, 2});
+
+        // Hoisted intra-chunk gradients across all NC * BH chunks:
+        //   grad_attn  = grad_out @ v_new^T
+        //   grad_v_new = attn^T @ grad_out
+        const int64_t total_chunks = nc * bh;
+        const int64_t sh_cdv_all[3] = {total_chunks, c_len, dv};
+        const int64_t st_cdv_all[3] = {c_len * dv, dv, 1};
+        const int64_t sh_dvc_all[3] = {total_chunks, dv, c_len};
+        const int64_t st_dvc_all[3] = {c_len * dv, 1, dv};
+        const int64_t sh_cc_all[3] = {total_chunks, c_len, c_len};
+        const int64_t st_cc_all[3] = {c_len * c_len, c_len, 1};
+        const int64_t st_cc_t_all[3] = {c_len * c_len, 1, c_len};
+        {
+            RawAclTensor go_all, vn_t_all, gatt_all, att_t_all, gvn_all;
+            if (!go_all.init(grad_out_ptr, sh_cdv_all, st_cdv_all, 3, mat_dtype_code) ||
+                !vn_t_all.init(v_new_ptr, sh_dvc_all, st_dvc_all, 3, mat_dtype_code) ||
+                !gatt_all.init(grad_attn_ptr, sh_cc_all, st_cc_all, 3, mat_dtype_code) ||
+                !att_t_all.init(attn_ptr, sh_cc_all, st_cc_t_all, 3, mat_dtype_code) ||
+                !gvn_all.init(grad_v_new_ptr, sh_cdv_all, st_cdv_all, 3, mat_dtype_code)) {
+                set_fused_error("tp_npu_gdn_chunk_scan_bwd: invalid hoisted descriptor");
+                return -1;
+            }
+            bmm_api.run(device, go_all.ref, vn_t_all.ref, gatt_all.ref, kCubeMath);
+            bmm_api.run(device, att_t_all.ref, go_all.ref, gvn_all.ref, kCubeMath);
+        }
+
+        const int64_t sh_cdv[3] = {bh, c_len, dv};
+        const int64_t st_cdv[3] = {c_len * dv, dv, 1};
+        const int64_t sh_2cdv[3] = {bh, two_c, dv};
+        const int64_t st_2cdv[3] = {two_c * dv, dv, 1};
+        const int64_t sh_dvc[3] = {bh, dv, c_len};
+        const int64_t st_dvc[3] = {c_len * dv, 1, dv};
+        const int64_t sh_cdk[3] = {bh, c_len, dk};
+        const int64_t sh_2cdk[3] = {bh, two_c, dk};
+        const int64_t st_2cdk[3] = {two_c * dk, dk, 1};
+        const int64_t sh_dk2c[3] = {bh, dk, two_c};
+        const int64_t st_dk2c_from_2cdk[3] = {two_c * dk, 1, dk};
+        const int64_t sh_dkc[3] = {bh, dk, c_len};
+        const int64_t st_dkc[3] = {dk * c_len, c_len, 1};
+        const int64_t st_cdk_from_dkc[3] = {dk * c_len, 1, c_len};
+        const int64_t sh_dd[3] = {bh, dk, dv};
+        const int64_t st_dd[3] = {dk * dv, dv, 1};
+        const int64_t sh_dd_t[3] = {bh, dv, dk};
+        const int64_t st_dd_t[3] = {dk * dv, 1, dv};
+        const int64_t sh_le[3] = {bh, 1, 1};
+        const int64_t st_le[3] = {1, 1, 1};
+        const int64_t sh_gle[1] = {bh};
+        const int64_t st_gle[1] = {1};
+
+        RawAclTensor d_state_t, d_state_lo_t, st_lo_t, st_lo_t_tr;
+        RawAclTensor go_gvn_t, go_gvn_top_t, go_gvn_bot_t, tmp_lo_t, tmp_f32_t;
+        char* gogvn_base = static_cast<char*>(go_gvn_ptr);
+        const size_t half_row_bytes = static_cast<size_t>(c_len * dv) * elem_sz;
+        if (!d_state_t.init(d_state_ptr, sh_dd, st_dd, 3, kF32) ||
+            !tmp_f32_t.init(tmp_s_f32_ptr, sh_dd, st_dd, 3, kF32) ||
+            !go_gvn_t.init(gogvn_base, sh_2cdv, st_2cdv, 3, mat_dtype_code) ||
+            !go_gvn_top_t.init(gogvn_base, sh_cdv, st_2cdv, 3, mat_dtype_code) ||
+            !go_gvn_bot_t.init(gogvn_base + half_row_bytes, sh_cdv, st_2cdv, 3, mat_dtype_code)) {
+            set_fused_error("tp_npu_gdn_chunk_scan_bwd: invalid state descriptor");
+            return -1;
+        }
+        if (low_prec) {
+            if (!st_lo_t.init(st_lo_ptr, sh_dd, st_dd, 3, mat_dtype_code) ||
+                !st_lo_t_tr.init(st_lo_ptr, sh_dd_t, st_dd_t, 3, mat_dtype_code) ||
+                !d_state_lo_t.init(dst_lo_ptr, sh_dd, st_dd, 3, mat_dtype_code) ||
+                !tmp_lo_t.init(tmp_s_lo_ptr, sh_dd, st_dd, 3, mat_dtype_code)) {
+                set_fused_error("tp_npu_gdn_chunk_scan_bwd: invalid scratch descriptor");
+                return -1;
+            }
+        }
+
+        char* go_base = static_cast<char*>(grad_out_ptr);
+        char* qsnkc_base = static_cast<char*>(qs_nkc_ptr);
+        char* le_base = static_cast<char*>(last_exp_ptr);
+        char* kd_base = static_cast<char*>(kd_ptr);
+        char* sh_base = static_cast<char*>(states_hist_ptr);
+        char* vn_base = static_cast<char*>(v_new_ptr);
+        char* gvn_base = static_cast<char*>(grad_v_new_ptr);
+        char* gqskc_base = static_cast<char*>(grad_qs_kc_ptr);
+        char* gle_base = static_cast<char*>(grad_le_ptr);
+        char* gkd_base = static_cast<char*>(grad_kd_ptr);
+
+        for (int64_t c = nc - 1; c >= 0; --c) {
+            RawAclTensor go_c, vn_t_c, gvn_c, qsnkc_t_c, kd_t_c, le_c;
+            RawAclTensor st_cur, st_cur_tr, gqskc_c, gle_c, gkd_c;
+            if (!go_c.init(go_base + c * chunk_cdv_bytes, sh_cdv, st_cdv, 3, mat_dtype_code) ||
+                !vn_t_c.init(vn_base + c * chunk_cdv_bytes, sh_dvc, st_dvc, 3, mat_dtype_code) ||
+                !gvn_c.init(gvn_base + c * chunk_cdv_bytes, sh_cdv, st_cdv, 3, mat_dtype_code) ||
+                !qsnkc_t_c.init(qsnkc_base + c * chunk_2cdk_bytes, sh_dk2c, st_dk2c_from_2cdk, 3, mat_dtype_code) ||
+                !kd_t_c.init(kd_base + c * chunk_dkc_bytes, sh_cdk, st_cdk_from_dkc, 3, mat_dtype_code) ||
+                !le_c.init(le_base + c * chunk_le_bytes, sh_le, st_le, 3, kF32) ||
+                !st_cur.init(sh_base + c * state_bytes, sh_dd, st_dd, 3, kF32) ||
+                !st_cur_tr.init(sh_base + c * state_bytes, sh_dd_t, st_dd_t, 3, kF32) ||
+                !gqskc_c.init(gqskc_base + c * chunk_2cdk_bytes, sh_2cdk, st_2cdk, 3, mat_dtype_code) ||
+                !gle_c.init(gle_base + c * chunk_le_bytes, sh_gle, st_gle, 1, kF32) ||
+                !gkd_c.init(gkd_base + c * chunk_dkc_bytes, sh_dkc, st_dkc, 3, mat_dtype_code)) {
+                set_fused_error("tp_npu_gdn_chunk_scan_bwd: invalid chunk descriptor");
+                return -1;
+            }
+            if (low_prec) {
+                cast_api.run(device, st_cur.ref, mat_acl_dt, st_lo_t.ref);
+                cast_api.run(device, d_state_t.ref, mat_acl_dt, d_state_lo_t.ref);
+            }
+            const AclTensorRef& st_tr = low_prec ? st_lo_t_tr.ref : st_cur_tr.ref;
+            const AclTensorRef& dst_gemm = low_prec ? d_state_lo_t.ref : d_state_t.ref;
+
+            // 1. grad_v_new[c] += k_decay_t[c]^T @ d_state
+            baddbmm_api.run(device, gvn_c.ref, kd_t_c.ref, dst_gemm,
+                            one_m, one_m, gvn_c.ref, kCubeMath);
+            // 2. grad_kd[c] = d_state @ v_new[c]^T
+            bmm_api.run(device, dst_gemm, vn_t_c.ref, gkd_c.ref, kCubeMath);
+            // 3. grad_last_exp[c] = sum_{Dk, Dv}(d_state * state[c]) (FP32)
+            mul_api.run(device, d_state_t.ref, st_cur.ref, tmp_f32_t.ref);
+            sum_api.run(device, tmp_f32_t.ref, sum_dims, false, ACL_FLOAT, gle_c.ref);
+            // 4. Pack [go[c]; gvn[c]] -> fused 2*C BMMs for [gqs; -gkc] and d_state update!
+            copy_api.run(device, go_gvn_top_t.ref, go_c.ref);
+            copy_api.run(device, go_gvn_bot_t.ref, gvn_c.ref);
+            bmm_api.run(device, go_gvn_t.ref, st_tr, gqskc_c.ref, kCubeMath);
+            // 5. d_state (FP32) = d_state * last_exp[c] + [qs[c]^T, -kc[c]^T] @ [go[c]; gvn[c]]
+            imul_api.run(device, d_state_t.ref, le_c.ref);
+            if (low_prec) {
+                bmm_api.run(device, qsnkc_t_c.ref, go_gvn_t.ref, tmp_lo_t.ref, kCubeMath);
+                cast_api.run(device, tmp_lo_t.ref, ACL_FLOAT, tmp_f32_t.ref);
+                iadd_api.run(device, d_state_t.ref, tmp_f32_t.ref, one_f);
+            } else {
+                baddbmm_api.run(device, d_state_t.ref, qsnkc_t_c.ref, go_gvn_t.ref,
+                                one_f, one_f, d_state_t.ref, kCubeMath);
+            }
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
 } // extern "C"
 } // namespace npu
 } // namespace tensorplay
