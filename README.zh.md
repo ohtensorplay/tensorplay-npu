@@ -58,6 +58,13 @@ print(y.item())
   结合 **Stax Gen-3 + Triton-Ascend 3.6 算子融合** 与 **多形状 ACLGraph 图缓存**，支持推理、
   AOTAutograd 训练、动态形状与零拷贝输出复用；`import tensorplay` 延迟加载 Triton、零 `triton`/`torch` 泄漏，
   端到端前沿模型全线较 `torch_npu` 快 **1.07×–3.05×**（`2.9–10.0 s` 编译+运行总耗时）。
+- **Layer 0 生态自动注册（`tensorplay_npu.mega_ops`）**：
+  自动向 `tensorplay.ops.mega` 注册全部 **13 个核心加速原语**
+  （`paged_attention`、`varlen_flash_attn`、`rms_norm`、`fused_rope`、`swiglu`、
+  `grouped_mm`、`w4a16_mm`、`fp8_mm`、`fused_ce`、`fused_adamw`、`deform_conv2d`、
+  `pinned_host_alloc`、`dequantize_nf4`），将 `ACLGraph`（`NPUGraph`）注册到设备无关的
+  `tp.accelerator.Graph()`，向 `tensorplay.nn.cache` 注册 CANN VMM 探测钩子，并向
+  `tensorplay.serve.GraphRuntime` 注册 `"npu"` 自动后端（`backend="auto"`）。
 - **异步流事件 HCCL 与原生 A3 MC2 通信计算融合**：
   独立通信流 + 池化 NPU Event 同步（`stream_wait_event`，零全卡同步阻塞），完整支持
   `all_gather_into_tensor`、`reduce_scatter_tensor`、`all_to_all_single`、`barrier`

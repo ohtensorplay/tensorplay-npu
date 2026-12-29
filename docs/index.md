@@ -28,6 +28,7 @@ print(y.item())
 | memory | caching allocator with VMM expandable segments (`TP_NPU_ALLOC_CONF=expandable_segments:True`), pinned host pool, and graph-private `MemPool` |
 | ACLGraph | native CANN 9.2 `aclmdlRI*` capture/replay via `tp.npu.NPUGraph`, `tp.npu.graph`, and `tp.accelerator.Graph` |
 | frontier LLM kernels | single-kernel `aclnnFlashAttentionScore`/`Grad`, FIA V5 decode, native fused RoPE/NeoX, `aclnnSwiGlu`/`Grad`, `aclnnRmsNorm`/`AddRmsNorm`/`AddLayerNorm`, `aclnnGroupedMatmulV5`, `aclnnDynamicQuantV2`, `aclnnQuantMatmulV5` |
+| Layer 0 Mega & Serve (`mega_ops.py`) | registers all 13 `tensorplay.ops.mega` ops (CANN 9.2 `aclnn*`), `ACLGraph` (`tp.accelerator.Graph`), CANN VMM probe (`tensorplay.nn.cache`), and `tensorplay.serve.GraphRuntime` `"npu"` auto-backend |
 | compiler (`backend="npu"`) | Stax Gen-3 + Triton-Ascend 3.6 kernel fusion + multi-shape ACLGraph cache (zero ONNX/ATC/pyACL dependencies) |
 | distributed (HCCL & MC2) | async stream+event HCCL collectives + native A3 MC2 (`matmul_reduce_scatter`, `all_gather_matmul`, `matmul_all_reduce`) |
 | profiling | per-operation device-time events and memory tracking |

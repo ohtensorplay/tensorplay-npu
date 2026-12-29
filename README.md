@@ -69,6 +69,15 @@ print(y.item())
   zero-copy output aliasing, and lazy Triton loading (`import tensorplay` leaks
   zero `triton` or `torch` modules) — **1.07×–3.05× faster** than `torch_npu`
   across all frontier end-to-end models in `2.9–10.0 s` compile wall time.
+- **Layer 0 Ecosystem Registration (`tensorplay_npu.mega_ops`)**:
+  automatically registers all **13 canonical `tensorplay.ops.mega` primitives**
+  (`paged_attention`, `varlen_flash_attn`, `rms_norm`, `fused_rope`, `swiglu`,
+  `grouped_mm`, `w4a16_mm`, `fp8_mm`, `fused_ce`, `fused_adamw`,
+  `deform_conv2d`, `pinned_host_alloc`, `dequantize_nf4`) backed by native
+  CANN 9.2 `aclnn*` kernels, registers `ACLGraph` (`NPUGraph`) into
+  `tp.accelerator.Graph()`, wires the CANN VMM probe into
+  `tensorplay.nn.cache`, and registers `"npu"` into
+  `tensorplay.serve.GraphRuntime` (`backend="auto"`).
 - **Async stream+event HCCL & native A3 MC2**:
   dedicated per-group communication stream with pooled NPU events
   (`stream_wait_event`, zero device-wide stalls), full collective coverage, and
@@ -205,7 +214,7 @@ ag_out, gathered = npu_dist.all_gather_matmul(x_shard, w_shard)
 
 Measured on **Ascend A3 (`Ascend910_9382`, 2×64 GB HBM, CANN 9.2.0)** in
 separate processes (`taskset -c 0-15 python benchmarks/bench_a3_vs_torch_npu.py --iters 30`),
-**38 paired workloads — 24 wins, 35/38 at parity or faster, 0 errors, 1.168×
+**38 paired workloads — 24 wins, 35/38 matching or faster, 0 errors, 1.168×
 geometric mean speedup** (`Speedup = torch_npu / tensorplay-npu`):
 
 | Category | Workload | `torch_npu` (ms) | `tensorplay-npu` (ms) | Speedup |
@@ -268,9 +277,10 @@ Full 38-workload operator table and all 17 frontier model rows live in [docs/ben
 | `tensorplay_npu/csrc/QuantFusedKernels.cpp` | CANN 9.2 `DynamicQuantV2`, `QuantMatmulV5`, and MC2 collectives |
 | `tensorplay_npu/csrc/Hccl.cpp`, `tensorplay_npu/distributed.py` | Async stream+event HCCL process group, MC2 wrappers, `tp.ops.npu.*` ops |
 | `tensorplay_npu/csrc/*Kernels.cpp` | Native `aclnn` kernels (matmul/grouped_mm, norm, conv/pool, reduce, loss, sparse, spectral, quant, etc.) |
+| `tensorplay_npu/mega_ops.py` | Layer 0 registration for all 13 `tensorplay.ops.mega` ops, `ACLGraph` (`tp.accelerator.Graph`), CANN VMM probe, and `tensorplay.serve.GraphRuntime` `"npu"` auto-backend |
 | `tensorplay_npu/_stax_npu.py`, `tensorplay_npu/compiler/` | Stax Gen-3 + Triton-Ascend 3.6 + multi-shape ACLGraph compiler backend |
 | `tensorplay_npu/utils/cpp_extension.py` | AscendC `.asc`/`.cpp` JIT & AOT builder (`ccache`, `lld`, Clang PCH, live SoC auto-detect) |
-| `tests/` | Next-gen A3 test suite (`test_aclgraph.py`, `test_vmm_and_p2p.py`, `test_frontier_kernels.py`, `test_hccl_a3.py`, `test_compiler_next.py`, and operator parity suite) |
+| `tests/` | Next-gen A3 test suite (`test_aclgraph.py`, `test_vmm_and_p2p.py`, `test_frontier_kernels.py`, `test_hccl_a3.py`, `test_compiler_next.py`, `test_mega_ops.py`, and operator verification suite) |
 | `benchmarks/bench_a3_vs_torch_npu.py` | Separate-process head-to-head Ascend A3 benchmark vs `torch_npu` |
 
 ## Versioning and compatibility

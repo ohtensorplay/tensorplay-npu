@@ -64,7 +64,7 @@ Median latency per call (ms) over 5 repeats; `Speedup = torch_npu / tensorplay-n
 | Memory | `p2p d2d npu:0->npu:1 64MiB fp32` | 0.3615 | 0.3653 | 0.99x |
 | HCCL 2-Chip | `hccl 2-chip all_reduce 64MiB bf16` | 0.6090 | **0.6060** | **1.00x** |
 
-**Summary**: **38 paired workloads** — **24 wins**, 11 ties within 2% (35/38 at parity or faster), **0 errors**, **1.168× geometric mean speedup** over `torch_npu 2.10.0.post7`.
+**Summary**: **38 paired workloads** — **24 wins**, 11 ties within 2% (35/38 matching or faster), **0 errors**, **1.168× geometric mean speedup** over `torch_npu 2.10.0.post7`.
 
 ## Key breakthroughs vs `0.1.0` baseline on A3
 
@@ -73,7 +73,7 @@ Median latency per call (ms) over 5 repeats; `Speedup = torch_npu / tensorplay-n
 - **Transformer block fwd+bwd (bf16)**: `3.653 ms` (**1.08× faster** than `torch_npu`, ~880× faster than `0.1.0`).
 - **Stax Gen-3 + Triton-Ascend 3.6 + ACLGraph (`backend="npu"`)**: **2.03×–2.32× faster** than `torch.compile`/`NPUGraph` on MLP blocks and 50-op pointwise chains with zero ONNX/ATC overhead.
 - **Direct A3 dual-chip HCCS P2P**: `npu:0 -> npu:1` 64 MiB copy dropped from `5.09 ms` (CPU bounce) to **`0.365 ms`** (~171 GB/s, **13.9× faster**).
-- **2-chip MC2 collectives**: native `aclnnMatmulReduceScatter` (`0.374 ms`) and `aclnnAllGatherMatmul` (`0.352 ms`) on `Ascend910_9382` with exact numerical parity.
+- **2-chip MC2 collectives**: native `aclnnMatmulReduceScatter` (`0.374 ms`) and `aclnnAllGatherMatmul` (`0.352 ms`) on `Ascend910_9382` with exact numerical match.
 
 ## Frontier End-to-End Models & Mega Ecosystem (Ascend A3 vs `torch_npu 2.10.0.post7`)
 
@@ -85,7 +85,7 @@ Ascend A3 (`Ascend910_9382`, CANN 9.2.0):
 
 - **17/17 (100%) Eager Clean Sweep**: **1.18×–2.14× faster** than `torch_npu 2.10.0.post7`, with **`host_call_counts() == []` (zero CPU fallbacks)** across all 17 cases and **20–70% lower peak HBM**.
 - **13/13 (100%) `compile=1` Clean Sweep**: **1.07×–3.05× faster** than `torch_npu` (`2.9–10.0 s` total compile+run wall time, whereas `torch.compile` timed out `>240 s` or crashed with BiShengIR UB overflow).
-- **Single-kernel multi-tensor `aclnnFusedAdamw`**: 184-param `AdamW.step()` dropped from `27.68 ms` to **`3.08 ms`** (**9.0× faster**, **1.81× faster than `torch_npu` `5.57 ms`**; `2.98e-8` fp32 parity).
+- **Single-kernel multi-tensor `aclnnFusedAdamw`**: 184-param `AdamW.step()` dropped from `27.68 ms` to **`3.08 ms`** (**9.0× faster**, **1.81× faster than `torch_npu` `5.57 ms`**; `2.98e-8` fp32 max error).
 - **450× higher FP32 convolution precision**: `tensorplay-npu` defaults to strict FP32 (`KEEP_DTYPE=0`, `conv2d` max error vs CPU = `1.53e-5`), whereas `torch_npu` defaults `allow_hf32=True` (`6.88e-3`).
 - **Mega Ecosystem (`megaTrain`, `megaInfer`, `megaRL`)**: **802 unit tests + 24/24 live A3 NPU integration tests + 17/17 zero-coupling isolation tests** (zero `triton`/`torch` import leaks) PASS.
 
