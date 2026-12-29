@@ -743,8 +743,11 @@ class _NpuDeviceGuard:
         import tensorplay as tp
 
         current = int(tp.npu.current_device())
-        if self._idx >= 0 and current != self._idx:
-            self._prev = current
+        if self._idx >= 0:
+            if current != self._idx:
+                self._prev = current
+            # Always invoke set_device so newly spawned OS threads bind a
+            # valid ACL context even when target device index is 0.
             tp.npu.set_device(self._idx)
         return self
 
@@ -771,6 +774,96 @@ def _isolate_ascend_runtime_package() -> None:
     package.__path__ = [package_dir]
     package.__package__ = name
     sys.modules[name] = package
+
+
+_SPECIALIZE_DTYPE_MAP: dict[str, str] = {
+    "bool": "u1",
+    "uint8": "u8",
+    "uint16": "u16",
+    "uint32": "u32",
+    "uint64": "u64",
+    "int8": "i8",
+    "int16": "i16",
+    "int32": "i32",
+    "int64": "i64",
+    "float8_e4m3fn": "fp8e4nv",
+    "float8_e5m2": "fp8e5",
+    "float16": "fp16",
+    "bfloat16": "bf16",
+    "float32": "fp32",
+    "float64": "fp64",
+}
+
+
+def _install_zero_torch_specialize() -> None:
+    """Replace Triton's C++ ``native_specialize_impl`` with a pure-Python helper.
+
+    Triton 3.6's C++ ``native_specialize_impl`` calls ``PyImport_ImportModule``
+    when inspecting non-native tensor objects, leaking external framework
+    modules into ``sys.modules``.  This replacement handles TensorPlay tensors
+    and Python scalars identically without triggering any external import.
+    """
+
+    try:
+        import triton.runtime.jit as jit_mod
+    except Exception:
+        return
+
+    orig_impl = getattr(jit_mod, "native_specialize_impl", None)
+    if orig_impl is None or getattr(orig_impl, "_tensorplay_zero_leak", False):
+        return
+
+    jit_callable_cls = getattr(jit_mod, "JITCallable", ())
+    try:
+        from triton.language.core import constexpr as constexpr_cls
+    except Exception:
+        constexpr_cls = ()
+
+    def _tp_specialize_impl(
+        backend: Any,
+        arg: Any,
+        is_const: bool,
+        specialize: bool,
+        align: bool,
+    ) -> tuple[str, Any]:
+        if hasattr(arg, "data_ptr"):
+            dt_text = str(getattr(arg, "dtype", "")).rsplit(".", 1)[-1]
+            dt_code = _SPECIALIZE_DTYPE_MAP.get(dt_text)
+            if dt_code is not None:
+                prefix = "*k" if is_const else "*"
+                if specialize and align:
+                    spec: Any = "D" if (int(arg.data_ptr()) % 16) == 0 else ""
+                else:
+                    spec = None
+                return (prefix + dt_code, spec)
+        if arg is None:
+            return ("constexpr", None)
+        if isinstance(arg, bool):
+            return ("u1", None)
+        if isinstance(arg, int):
+            if specialize and arg == 1:
+                return ("constexpr", 1)
+            if -(1 << 31) <= arg < (1 << 31):
+                ty = "i32"
+            elif arg >= (1 << 63):
+                ty = "u64"
+            else:
+                ty = "i64"
+            if specialize and align:
+                spec = "D" if (arg % 16) == 0 else ""
+            else:
+                spec = None
+            return (ty, spec)
+        if isinstance(arg, float):
+            return ("fp32", None)
+        if jit_callable_cls and isinstance(arg, jit_callable_cls):
+            return ("constexpr", arg)
+        if constexpr_cls and isinstance(arg, constexpr_cls):
+            return ("constexpr", arg.value)
+        return orig_impl(backend, arg, is_const, specialize, align)
+
+    _tp_specialize_impl._tensorplay_zero_leak = True  # type: ignore[attr-defined]
+    jit_mod.native_specialize_impl = _tp_specialize_impl
 
 
 def _install_triton_key() -> None:
@@ -1832,6 +1925,7 @@ def _register_stax_npu_impl() -> bool:
         )
 
     _isolate_ascend_runtime_package()
+    _install_zero_torch_specialize()
     _install_runtime_strategy()
     _patch_triton_ascend_driver()
     _install_triton_key()

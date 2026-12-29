@@ -38,6 +38,7 @@ __all__ = [
     "ACLGraphInputDrift",
     "ACLGraphManager",
     "ACLGraphRunner",
+    "ACLGraphStaticBlock",
     "aclgraph_skip_reason",
     "clear_aclgraph_cache",
 ]
@@ -919,21 +920,29 @@ class ACLGraphRunner:
                         staged.add(idx)
             return frozenset(staged)
 
+        tp = _tp()
+        if not tp.is_grad_enabled():
+            return frozenset()
+
         has_params = any(
             idx in live_set and _is_tensor(x) and getattr(x, "requires_grad", False)
             for idx, x in enumerate(example_inputs)
         )
         if has_params:
+            param_cls = getattr(getattr(tp, "nn", None), "Parameter", None)
             non_grad = [
                 idx
                 for idx, val in enumerate(example_inputs)
                 if idx in live_set
                 and _is_tensor(val)
                 and not getattr(val, "requires_grad", False)
+                and (param_cls is None or not isinstance(val, param_cls))
+                and (val.numel() * val.element_size() <= 8 * 1024 * 1024)
             ]
             # Avoid pre-staging large static module buffer sets (e.g. dozens of
-            # BatchNorm running_mean/running_var buffers in eval() models); let
-            # drift promotion stage only the per-step inputs that actually move.
+            # BatchNorm running_mean/running_var buffers or frozen LoRA weights /
+            # KV/recurrent states); let drift promotion stage only inputs that
+            # actually change address across steps.
             if len(non_grad) <= 12:
                 staged.update(non_grad)
         return frozenset(staged)
@@ -1089,3 +1098,203 @@ class ACLGraphRunner:
 
     def close(self) -> None:
         self.clear()
+
+
+class _StaticBlockEntry:
+    __slots__ = (
+        "graph",
+        "static_inputs",
+        "static_states",
+        "static_outputs",
+        "input_ptrs",
+        "state_ptrs",
+    )
+
+    def __init__(
+        self,
+        graph: Any,
+        static_inputs: tuple[Any, ...],
+        static_states: tuple[Any, ...],
+        static_outputs: tuple[Any, ...],
+    ) -> None:
+        self.graph = graph
+        self.static_inputs = static_inputs
+        self.static_states = static_states
+        self.static_outputs = static_outputs
+        self.input_ptrs = tuple(int(t.data_ptr()) for t in static_inputs)
+        self.state_ptrs = tuple(int(t.data_ptr()) for t in static_states)
+
+    def reset(self) -> None:
+        try:
+            self.graph.reset()
+        except Exception:
+            pass
+        self.static_inputs = ()
+        self.static_states = ()
+        self.static_outputs = ()
+        self.input_ptrs = ()
+        self.state_ptrs = ()
+
+
+class ACLGraphStaticBlock:
+    """Zero-copy state-persistent ACLGraph wrapper for static decode blocks.
+
+    Captures ``fn(inputs, states) -> (outputs, next_states)`` once per distinct
+    ``(shape, stride, dtype, device)`` signature on ``device_index``.  Inside
+    the captured graph, ``next_states`` are written back into the persistent
+    ``static_states`` buffers in-place, so autoregressive decode steps 2..N
+    pass back ``static_states`` with identical device addresses (zero state
+    staging copies, zero output clones, single ``aclmdlRIExecuteAsync`` replay).
+    """
+
+    def __init__(
+        self,
+        fn: Callable[[tuple[Any, ...], tuple[Any, ...]], tuple[tuple[Any, ...], tuple[Any, ...]]],
+        *,
+        device_index: int = 0,
+        pool: Any = None,
+        max_entries: int = 8,
+        capture_error_mode: str = "thread_local",
+    ) -> None:
+        self._fn = fn
+        self._device_index = int(device_index)
+        self._pool = pool
+        self._max_entries = max(1, int(max_entries))
+        self._capture_error_mode = str(capture_error_mode)
+        self._entries: collections.OrderedDict[tuple[Any, ...], _StaticBlockEntry] = (
+            collections.OrderedDict()
+        )
+        self._lock = threading.RLock()
+        self.captures = 0
+        self.replays = 0
+        with _LIVE_MANAGERS_LOCK:
+            _LIVE_MANAGERS.add(self)  # type: ignore[arg-type]
+
+    def _ensure_pool(self) -> Any:
+        if self._pool is None:
+            self._pool = _tp().npu.MemPool()
+        return self._pool
+
+    @staticmethod
+    def _sig(
+        inputs: tuple[Any, ...], states: tuple[Any, ...]
+    ) -> tuple[Any, ...]:
+        return (
+            tuple(
+                (tuple(t.shape), tuple(t.stride()), str(t.dtype), str(t.device))
+                for t in inputs
+            ),
+            tuple(
+                (tuple(t.shape), tuple(t.stride()), str(t.dtype), str(t.device))
+                for t in states
+            ),
+        )
+
+    def _capture(
+        self,
+        sig: tuple[Any, ...],
+        inputs: tuple[Any, ...],
+        states: tuple[Any, ...],
+    ) -> _StaticBlockEntry:
+        tp = _tp()
+        dev = self._device_index
+        pool = self._ensure_pool()
+        cap_stream = _shared_capture_stream(dev)
+        caller_stream = tp.npu.current_stream(dev)
+
+        with tp.npu.device(dev):
+            static_inputs = tuple(t.detach().clone() for t in inputs)
+            static_states = tuple(t.detach().clone() for t in states)
+            warm_inputs = tuple(t.detach().clone() for t in inputs)
+            warm_states = tuple(t.detach().clone() for t in states)
+
+            # Synchronize caller stream before switching to the shared capture
+            # stream so all input/state data and weights are visible.
+            ev_in = tp.npu.Event()
+            ev_in.record(caller_stream)
+            cap_stream.wait_event(ev_in)
+
+            graph = tp.npu.NPUGraph()
+            with tp.npu.stream(cap_stream):
+                # Warmup once on clones so lazy Triton/aclnn caches init.
+                _ = self._fn(warm_inputs, warm_states)
+                del warm_inputs, warm_states
+                cap_stream.synchronize()
+
+                restore_triton = _pin_triton_stream(int(cap_stream.npu_stream))
+                try:
+                    with tp.npu.graph(
+                        graph,
+                        pool=pool,
+                        stream=cap_stream,
+                        capture_error_mode=self._capture_error_mode,
+                    ):
+                        static_outputs, next_states = self._fn(
+                            static_inputs, static_states
+                        )
+                        if len(next_states) != len(static_states):
+                            raise ACLGraphError(
+                                f"state arity mismatch: expected {len(static_states)}, "
+                                f"got {len(next_states)}"
+                            )
+                        for ss, ns in zip(static_states, next_states):
+                            if int(ss.data_ptr()) != int(ns.data_ptr()):
+                                ss.copy_(ns)
+                finally:
+                    restore_triton()
+
+            cap_stream.synchronize()
+            entry = _StaticBlockEntry(
+                graph=graph,
+                static_inputs=static_inputs,
+                static_states=static_states,
+                static_outputs=tuple(static_outputs),
+            )
+            if len(self._entries) >= self._max_entries:
+                _, evicted = self._entries.popitem(last=False)
+                evicted.reset()
+            self._entries[sig] = entry
+            self.captures += 1
+            return entry
+
+    def __call__(
+        self,
+        inputs: Sequence[Any],
+        states: Sequence[Any],
+    ) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+        in_t = tuple(inputs)
+        st_t = tuple(states)
+        sig = self._sig(in_t, st_t)
+        tp = _tp()
+        dev = self._device_index
+
+        with self._lock:
+            entry = self._entries.get(sig)
+            if entry is None:
+                entry = self._capture(sig, in_t, st_t)
+            else:
+                self._entries.move_to_end(sig)
+
+            with tp.npu.device(dev):
+                for src, dst, dst_ptr in zip(
+                    in_t, entry.static_inputs, entry.input_ptrs
+                ):
+                    if int(src.data_ptr()) != dst_ptr:
+                        dst.copy_(src)
+                for src, dst, dst_ptr in zip(
+                    st_t, entry.static_states, entry.state_ptrs
+                ):
+                    if int(src.data_ptr()) != dst_ptr:
+                        dst.copy_(src)
+                entry.graph.replay()
+            self.replays += 1
+            return entry.static_outputs, entry.static_states
+
+    def clear(self) -> None:
+        with self._lock:
+            for entry in self._entries.values():
+                entry.reset()
+            self._entries.clear()
+
+    def __len__(self) -> int:
+        return len(self._entries)
