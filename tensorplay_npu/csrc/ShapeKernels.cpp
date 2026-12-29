@@ -1336,7 +1336,8 @@ Tensor pixel_unshuffle_kernel(const Tensor& self, int64_t downscale_factor) {
 // -- stack ------------------------------------------------------------------
 
 Tensor stack_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
-    static const OpApi api("aclnnStack");
+    static const OpApi stack_api("aclnnStack");
+    static const OpApi cat_api("aclnnCat");
     if (tensors.empty()) {
         return cpu_fallback::Kernel<"stack", sig::stack>::call(tensors, dim);
     }
@@ -1344,8 +1345,10 @@ Tensor stack_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     for (const Tensor& t : tensors) {
         dtype = promoteTypes(dtype, t.dtype());
     }
+    const bool scalar_inputs = tensors[0].dim() == 0;
     aclDataType acl_dt = ACL_DT_UNDEFINED;
-    bool native = api.valid() && acl_dtype_of(dtype, &acl_dt) &&
+    bool native = (scalar_inputs ? cat_api.valid() : stack_api.valid()) &&
+                  acl_dtype_of(dtype, &acl_dt) &&
                   tensors[0].dim() + 1 <= kMaxAclDims;
     for (const Tensor& t : tensors) {
         native = native && on_device(t) && t.sizes().vec() == tensors[0].sizes().vec() &&
@@ -1370,7 +1373,13 @@ Tensor stack_kernel(const std::vector<Tensor>& tensors, int64_t dim) {
     AclArgs args;
     const AclTensorListRef list = args.tensor_list(operands);
     const AclTensorRef outr = args.tensor(out);
-    api.run(index, list, axis, outr);
+    if (scalar_inputs) {
+        // AclTensorRef lifts 0-D scalars to 1-D {1}; concatenating along dim 0
+        // produces the exact 1-D {N} output expected by stack(0-D tensors, 0).
+        cat_api.run(index, list, int64_t{0}, outr);
+    } else {
+        stack_api.run(index, list, axis, outr);
+    }
     return out;
 }
 
