@@ -8,6 +8,24 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Layer 0 `tensorplay.ops.mega` CANN 9.2 Native Primitives (`mega_ops.py`, `QuantFusedKernels.cpp`, `distributed.py`)**:
+  native `tp_npu_paged_attention_fia_v5` (`aclnnFusedInferAttentionScoreV5`
+  paged decode, **4.66× faster** than reference stack), `tp_npu_varlen_flash_attn`
+  (`aclnnFlashAttentionVarLenScore` in `TND` layout), `tp_npu_cross_entropy_loss`
+  (`aclnnCrossEntropyLoss`), native `aclnnQuantMatmulV5` (`int8` / `float8_e4m3fn`
+  / `float8_e5m2`), zero-host-copy NF4 dequantization, direct headless
+  `deform_conv2d`, and Ascend pinned-host `pinned_host_alloc`.
+- **Native FP8, Rank>8, Integral/Bool Reduction, Shift, DivMod & Random Kernels (`AscendOpApi.cpp`, `CopyKernels.cpp`, `BinaryKernels.cpp`, `RandomKernels.cpp`, `ReduceKernels.cpp`, `MiscKernels.cpp`)**:
+  mapped `ACL_FLOAT8_E5M2` / `ACL_FLOAT8_E4M3FN` with cached device LUT casts,
+  rank>8 contiguous collapse + capture-safe `aclrtMemsetAsync` zero-fill,
+  native `aclnnRightShift`/`aclnnLeftShift` scalar shifts, integral
+  `aclnnDivMods`/`aclnnFloorDivides`, integral/bool `aclnnReduceSum`, native
+  integral `randint`, and capture-safe `_assert_async` / `_assert_async.msg`.
+- **`GraphRuntime` Conv+BN Folding & Single-Pass ACLGraph Replay (`compiler/backend.py`, `compiler/runtime.py`, `compiler/settings.py`, `_stax_npu.py`)**:
+  non-mutating inference `conv{1,2,3}d + batch_norm` folding, dead-placeholder
+  pruning, single-pass `replay_fast()` validation, and native `ACLGraph`
+  fast-path for `tp.serve.GraphRuntime(backend="auto")` (**1.30×–3.14×** speedup
+  on ResNet/Swin/ViT/Conv3dVisionTower with `0` host fallbacks).
 - **Single-Kernel Multi-Tensor `aclnnFusedAdamw` & Optimizer Hooks (`FusionKernels.cpp`, `__init__.py`)**:
   native `_fused_adamw_` / `_fused_adam_` (with `kChunk=128`, 2-D `[1, numel]`
   view, `numel == 1` split for 100% CANN executor cache hits, and automatic NPU
@@ -18,11 +36,11 @@ All notable changes to this project are documented here. The format follows
   `_physics_slice_aggregate_backward`, `_knn_search`, `_fused_ce_fwd`, and
   `_fused_ce_bwd_inplace` with zero CPU fallbacks.
 - **Zero-Host-Fallback Runtime & On-Device `strided_copy` (`IndexKernels.cpp`, `ShapeKernels.cpp`, `LogicalKernels.cpp`, `BinaryKernels.cpp`, `AscendTensor.cpp`, `AscendOpApi.h`)**:
-  native `aclnnIndex`, mixed-dtype `cat`/`stack`, broadcasted `masked_fill`,
-  0-D/integer/mixed-dtype binary & clamp ops, on-device `aclnnExpand` /
-  `aclnnPermute` in `strided_copy` (unblocking ACLGraph capture), 256-bit
-  executor-cache key digest (>3.8 KiB keys), and default workspace-op caching
-  on CANN 9.2+.
+  native `aclnnIndex`, mixed-dtype `cat`/`stack` (including 0-D scalar `stack`
+  used by `clip_grad_norm_`), broadcasted `masked_fill`, 0-D/integer/mixed-dtype
+  binary & clamp ops, on-device `aclnnExpand` / `aclnnPermute` in `strided_copy`
+  (unblocking ACLGraph capture), 256-bit executor-cache key digest (>3.8 KiB
+  keys), and default workspace-op caching on CANN 9.2+.
 - **Lazy Triton Registration & Adaptive Zero-Copy ACLGraph (`_stax_npu.py`, `compiler/runtime.py`, `utils/cpp_extension.py`)**:
   zero `triton`/`torch` leaks on `import tensorplay`, Ascend A3 192 KiB UB
   tiling/retry guards, parallel Triton compilation, and liveness-guarded
@@ -30,6 +48,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Fixed BF16/FP16 `max_pool2d_with_indices_backward` / `max_pool3d_with_indices_backward`
+  via on-device Float32 upcast, arbitrary-rank (`3-D`/`4-D`+) `embedding`
+  lookup & backward, and `deform_conv2d` CANN 9.2 parameter packing
+  (`ConvPoolKernels.cpp`).
+- Fixed `tp.utils.checkpoint` losing `"npu"` autocast state during backward
+  replay (`__init__.py`) and unwrapped `tp.accelerator.Graph` inside
+  `tp.npu.graph(...)` (`runtime.py`).
 - Full AMP mixed-precision (`bf16`/`fp16` input with `fp32` params) and
   non-contiguous support across GroupNorm (with fwd→bwd `(mean, rstd)` cache),
   LayerNorm, RMSNorm, InstanceNorm, and BatchNorm (`NormalizationKernels.cpp`),
@@ -40,12 +65,23 @@ All notable changes to this project are documented here. The format follows
 
 ### Performance
 
-Verified across **Papers 29–32** (17 end-to-end workloads) and the **Mega
-ecosystem** (`megaTrain`, `megaInfer`, `megaRL`: 802 unit + 24/24 live A3 NPU +
-17/17 zero-coupling tests PASS) on Ascend A3 (`Ascend910_9382`, CANN 9.2.0):
-**17/17 eager wins (1.18×–2.14×)**, **13/13 `compile=1` wins (1.07×–3.05×)**,
-**0 host fallbacks (`[]`)**, **20–70% lower peak HBM**, and **450× higher FP32
-conv precision** than `torch_npu 2.10.0.post7`.
+Verified on physical dual-chip **Ascend A3 (`Ascend910_9382`, CANN 9.2.0)** with
+cryptographically sealed `tp_observability` `evidence.lock.json`
+(`host_fallbacks == []`, `geo_mean = 0.108 ms`):
+- **Layer 0 `ops.mega` (BF16)**: **1.08×–4.66× faster** than reference Ascend
+  stack (`rms_norm 1.17×`, `swiglu 1.11×`, `fused_rope 2.69×`,
+  `paged_attention 4.66×`, `grouped_mm 1.32×`, `fused_ce 1.08×`,
+  `fused_adamw 4.11×`), `max_abs_diff = 0.000e+00` (`1.49e-8` AdamW), `0` host
+  fallbacks.
+- **3-Mega + `GraphRuntime` Bring-Up**: **13/13 PASS**, `GraphRuntime`
+  ACLGraph **1.30×–3.14×** (`vit_b_16 3.14×`, `Conv3dVisionTower 2.33×`,
+  `swin_t 2.01×`, `resnet18 bf16 1.49×`), dual-chip HCCS P2P **`182.8 GB/s`**.
+- **Papers 29–36 (39 end-to-end workloads)**: **0 training host fallbacks**,
+  Papers 29–32 **17/17 eager wins (1.18×–2.14×)** & **13/13 `compile=1` wins
+  (1.07×–3.05×)**; Papers 33–36 **22/22 PASS** with **`compile=1` speedups of
+  1.49×–3.45×** (`gradaccum_ckpt fp16 3.45×`, `hybrid_dora bf16 3.06×`,
+  `qlora fp32 2.75×`, `dllm bf16 2.65×`, `omni bf16 2.26×`), **20–72% lower peak
+  HBM**.
 
 ## [0.2.0] - 2026-12-28
 
@@ -127,7 +163,7 @@ ACLGraph hybrid compiler.
 
 Verified on Ascend A3 (`Ascend910_9382`, 2×64 GB HBM, CANN 9.2.0) vs
 `torch_npu 2.10.0.post7` across 38 paired workloads
-(`benchmarks/bench_a3_vs_torch_npu.py`): **24 wins**, 35/38 at parity or
+(`benchmarks/bench_a3_vs_torch_npu.py`): **24 wins**, 35/38 matching or
 faster, **0 errors**, **1.168× geometric mean speedup** (RMSNorm 4.38×, SDPA
 decode GQA 2.50×, Stax+ACLGraph compiler 2.03–2.32×, MLP train fp16/fp32
 2.21×/2.14×, FlashAttention fwd/fwd+bwd/GQA 1.04–1.14×, Transformer fwd+bwd

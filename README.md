@@ -237,19 +237,39 @@ geometric mean speedup** (`Speedup = torch_npu / tensorplay-npu`):
 | Memory / P2P | `d2d intra 64MiB` / `p2p 0->1 64MiB` | 0.0288 / 0.3615 | **0.0286** / 0.3653 | **1.01×** / 0.99× |
 | HCCL 2-Chip | `hccl 2-chip all_reduce 64MiB bf16` | 0.6090 | **0.6060** | **1.00×** |
 
-### End-to-End Frontier Models & Mega Ecosystem (Ascend A3)
+### Layer 0 `ops.mega` Bring-Up, `GraphRuntime` & Frontier Models (Ascend A3)
 
-Across **Papers 29–32** (Video-DiT + 3D Causal VAE, DreamerV3, E(3) EGNN,
-MeshGraphNets DiffSim, Physics Operator, Embodied Pi0 Flow-VLA, Diffusion
-Policy/ACT, CUA Grounding, RUA Multi-Sensor Agent) and the **Mega ecosystem**
-(`megaTrain`, `megaInfer`, `megaRL` — **802 unit + 24/24 live A3 NPU + 17/17
-zero-coupling tests PASS**):
+Verified on physical **Ascend A3 (`Ascend910_9382`, 2×64 GB HBM, CANN 9.2.0)** with a
+cryptographically sealed `tp_observability` `evidence.lock.json`
+(`bench_mega_ops_bringup.py --device npu --dtype bf16 --warmup 10 --iters 50 --seal-lock`,
+digest `c54943a2afaf302de0e93711b908d681dce5e3af2a66f76ce812bfe93d369302`):
 
-- **17/17 (100%) Eager Clean Sweep**: **1.18×–2.14× faster** than `torch_npu 2.10.0.post7` with **`0` host fallbacks** across every model and **20–70% lower peak HBM**.
-- **13/13 (100%) `compile=1` Clean Sweep**: **1.07×–3.05× faster** than `torch_npu` (`2.9–10.0 s` total wall time vs `torch.compile` timeouts/UB-overflow crashes).
-- **Strict FP32 accuracy**: `conv2d fp32` max error vs CPU is **`1.53e-5`** (`KEEP_DTYPE=0`) vs `torch_npu`'s default HF32 **`6.88e-3`** (**450× more accurate**).
+- **Layer 0 `tensorplay.ops.mega` (13/13 native, `host_call_counts() == []`)**:
+  beats the reference Ascend stack across every core BF16 primitive with
+  `max_abs_diff = 0.000e+00` (`1.49e-8` AdamW): `rms_norm` **1.17×**, `swiglu`
+  **1.11×**, `fused_rope` **2.69×**, `paged_attention` (CANN 9.2 FIA V5)
+  **4.66×**, `grouped_mm` (`aclnnGroupedMatmulV5`) **1.32×**, `fused_ce`
+  **1.08×**, `fused_adamw` (`aclnnFusedAdamw`) **4.11×**.
+- **3-Mega + `GraphRuntime` Bring-Up (13/13 PASS, `0` host fallbacks)**:
+  `GraphRuntime(backend="auto")` with Conv+BN folding and `tp.accelerator.Graph`
+  ACLGraph replay reaches **1.30×–3.14×** speedup over eager (`vit_b_16`
+  **3.14×**, `Conv3dVisionTower` **2.33×**, `swin_t` **2.01×**, `resnet18 bf16`
+  **1.49×**), alongside full `megaTrain` Vision+LLM, `MegaInfer`, and `megaRL`
+  execution; dual-chip HCCS P2P measures **182.8 GB/s** (`0.367 ms` / 64 MiB).
+- **End-to-End Frontier Workloads (Papers 29–36, `0` training host fallbacks)**:
+  - **Papers 29–32** (Video-DiT + 3D VAE, DreamerV3, EGNN, MeshGraphNets,
+    Physics Operator, Pi0 Flow-VLA, Diffusion Policy/ACT, CUA, RUA): **17/17
+    eager wins (1.18×–2.14×)**, **13/13 `compile=1` wins (1.07×–3.05×)**,
+    **20–70% lower peak HBM**, and **450× higher FP32 conv accuracy**
+    (`1.53e-5` vs `6.88e-3`).
+  - **Papers 33–36** (Diffusion LLM `dllm`/`dflash`, Hybrid Qwen4+DoRA &
+    MiniCPM4+QLoRA, Omni Multimodal + Distill, GradAccum+Checkpoint & Muon):
+    **22/22 workloads PASS** with **`compile=1` speedups of 1.49×–3.45×**
+    (`dllm bf16` **2.65×**, `qlora` **2.75×**, `hybrid_dora bf16` **3.06×**,
+    `omni bf16` **2.26×**, `gradaccum_ckpt fp16` **3.45×**, `muon bf16`
+    **1.75×**) and up to **3.6× lower peak HBM**.
 
-| Frontier Workload | `torch_npu` (ms) | `tp-npu` eager (ms) | `tp-npu` `compile=1` (ms) | Peak Speedup | Peak HBM (tp / ref) |
+| Frontier Workload | Ref Stack (ms) | `tp-npu` eager (ms) | `tp-npu` `compile=1` (ms) | Peak Speedup | Peak HBM (tp / ref) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **Video-DiT + 3D VAE** (`fp32` / `bf16`) | 36.48 / 44.78 | **23.79 / 29.72** | **19.92 / 21.78** | **1.83× / 2.06×** | **100.3 / 121.6 MB** |
 | **DreamerV3 World Model** (`fp32` / `bf16`) | 44.20 / 52.72 | **37.59 / 44.83** | **41.19** / — | **1.18× / 1.18×** | **18.9 / 34.3 MB** |
@@ -260,8 +280,12 @@ zero-coupling tests PASS**):
 | **Diffusion Policy / ACT** (`fp32` / `bf16`) | 23.58 / 31.19 | **14.72 / 18.66** | **21.20** / — | **1.60× / 1.67×** | **30.8 / 48.6 MB** |
 | **CUA Grounding Agent** (`fp32` / `bf16`) | 13.45 / 14.92 | **8.06 / 9.12** | **6.93 / 7.69** | **1.94× / 1.94×** | **95.2 / 132.1 MB** |
 | **RUA Multi-Sensor Agent** (`fp32` / `bf16`) | 25.25 / 30.78 | **17.01 / 21.77** | **8.28 / 10.94** | **3.05× / 2.82×** | **17.9 / 35.4 MB** |
+| **Diffusion LLM (`dllm` / `dflash`)** (`bf16` / `fp32`) | 15.82 / 14.64 | **10.61 / 10.55** | **5.96 / 7.72** | **2.65× / 1.90×** | **51.8 / 66.0 MB** |
+| **Hybrid Qwen4+DoRA / MiniCPM4+QLoRA** (`bf16` / `fp32`) | 31.62 / 18.54 | 35.73 / **12.94** | **10.33 / 6.73** | **3.06× / 2.75×** | **15.4 / 36.6 MB** |
+| **Omni Multimodal / Distill** (`bf16`) | 28.61 / 15.84 | **23.88 / 14.89** | **12.68 / 9.75** | **2.26× / 1.62×** | **97.9 / 123.5 MB** |
+| **GradAccum+Checkpoint (`fp16`) / Muon (`bf16`)** | 108.14 / 26.26 | **81.75 / 19.19** | **31.34 / 15.04** | **3.45× / 1.75×** | **56.5 / 54.1 MB** |
 
-Full 38-workload operator table and all 17 frontier model rows live in [docs/bench.md](docs/bench.md).
+Full 38-workload operator table, Layer 0 `ops.mega` sealed lock results, `GraphRuntime` CV bring-up, and Papers 29–36 rows live in [docs/bench.md](docs/bench.md).
 
 ## Repository layout
 

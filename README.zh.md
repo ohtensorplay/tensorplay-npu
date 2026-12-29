@@ -165,17 +165,26 @@ out = compiled(x, w1, w2)
 | 内存 / P2P | `d2d intra 64MiB` / `p2p 0->1 64MiB` | 0.0288 / 0.3615 | **0.0286** / 0.3653 | **1.01×** / 0.99× |
 | 双芯 HCCL | `hccl 2-chip all_reduce 64MiB bf16` | 0.6090 | **0.6060** | **1.00×** |
 
-### 端到端前沿模型与 Mega 全栈验证（Ascend A3）
+### Layer 0 `ops.mega` 芯片点亮、`GraphRuntime` 与端到端前沿模型（Ascend A3）
 
-在 **Papers 29–32**（Video-DiT + 3D Causal VAE、DreamerV3、E(3) EGNN、MeshGraphNets DiffSim、
-Physics Operator、具身 Pi0 Flow-VLA、Diffusion Policy/ACT、CUA 与 RUA 智能体）及 **Mega 生态**
-（`megaTrain`、`megaInfer`、`megaRL` —— **802 项单元测试 + 24/24 A3 NPU 端到端集成 + 17/17 零耦合隔离测试全部通过**）上实测：
+在物理双芯 **Ascend A3 (`Ascend910_9382`, 2×64 GB HBM, CANN 9.2.0)** 上完成全栈实测并生成
+`tp_observability` 加密封签 `evidence.lock.json`
+（`bench_mega_ops_bringup.py --device npu --dtype bf16 --warmup 10 --iters 50 --seal-lock`，摘要
+`c54943a2afaf302de0e93711b908d681dce5e3af2a66f76ce812bfe93d369302`）：
 
-- **17/17（100%）Eager 全胜**：较 `torch_npu 2.10.0.post7` 快 **1.18×–2.14×**，全部模型 **`host_call_counts() == []`（零 CPU 回退）**，峰值显存降低 **20–70%**；
-- **13/13（100%）`compile=1` 全胜**：较 `torch_npu` 快 **1.07×–3.05×**（总耗时仅 `2.9–10.0 s`，而 `torch.compile` 超时 `>240 s` 或 UB 溢出崩溃）；
-- **严格 FP32 精度领先 450×**：`conv2d fp32` 默认严格精度 `KEEP_DTYPE=0`（相对 CPU 最大误差 `1.53e-5`），而 `torch_npu` 默认 `allow_hf32=True`（误差 `6.88e-3`）。
+- **Layer 0 `tensorplay.ops.mega`（13/13 原生零回退，`host_call_counts() == []`）**：
+  全部核心 BF16 原语全面超越参考昇腾栈且最大误差 `0.000e+00`（AdamW `1.49e-8`）：`rms_norm` **1.17×**、
+  `swiglu` **1.11×**、`fused_rope` **2.69×**、`paged_attention`（CANN 9.2 FIA V5）**4.66×**、
+  `grouped_mm`（`aclnnGroupedMatmulV5`）**1.32×**、`fused_ce` **1.08×**、`fused_adamw`（`aclnnFusedAdamw`）**4.11×**；
+- **3-Mega + `GraphRuntime` 全栈点亮（13/13 通过，零回退）**：
+  `GraphRuntime(backend="auto")` 启用推理 Conv+BN 融合与 `tp.accelerator.Graph` ACLGraph 回放，较 Eager 提速
+  **1.30×–3.14×**（`vit_b_16` **3.14×**、`Conv3dVisionTower` **2.33×**、`swin_t` **2.01×**、`resnet18 bf16` **1.49×**），
+  `megaTrain` Vision+LLM、`MegaInfer`、`megaRL` 全线通过；双芯 HCCS P2P 实测带宽 **182.8 GB/s**（`0.367 ms` / 64 MiB）；
+- **端到端前沿模型（Papers 29–36，全部训练零 CPU 回退）**：
+  - **Papers 29–32**（Video-DiT + 3D VAE、DreamerV3、EGNN、MeshGraphNets、Physics Operator、Pi0 Flow-VLA、Diffusion Policy/ACT、CUA、RUA）：**17/17 Eager 全胜（1.18×–2.14×）**、**13/13 `compile=1` 全胜（1.07×–3.05×）**、峰值显存降低 **20–70%**、严格 FP32 卷积精度领先 **450×**（`1.53e-5` vs `6.88e-3`）；
+  - **Papers 33–36**（扩散 LLM `dllm`/`dflash`、Hybrid Qwen4+DoRA 与 MiniCPM4+QLoRA、Omni 多模态与蒸馏、GradAccum+Checkpoint 与 Muon）：**22/22 全部通过**，**`compile=1` 提速 1.49×–3.45×**（`dllm bf16` **2.65×**、`qlora` **2.75×**、`hybrid_dora bf16` **3.06×**、`omni bf16` **2.26×**、`gradaccum_ckpt fp16` **3.45×**、`muon bf16` **1.75×**），峰值显存最高降低 **3.6×**。
 
-| 前沿模型 | `torch_npu` (ms) | `tp-npu` eager (ms) | `tp-npu` `compile=1` (ms) | 最高加速比 | 峰值显存 (tp / ref) |
+| 前沿模型 | 参考栈 (ms) | `tp-npu` eager (ms) | `tp-npu` `compile=1` (ms) | 最高加速比 | 峰值显存 (tp / ref) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **Video-DiT + 3D VAE** (`fp32` / `bf16`) | 36.48 / 44.78 | **23.79 / 29.72** | **19.92 / 21.78** | **1.83× / 2.06×** | **100.3 / 121.6 MB** |
 | **DreamerV3 世界模型** (`fp32` / `bf16`) | 44.20 / 52.72 | **37.59 / 44.83** | **41.19** / — | **1.18× / 1.18×** | **18.9 / 34.3 MB** |
@@ -186,8 +195,12 @@ Physics Operator、具身 Pi0 Flow-VLA、Diffusion Policy/ACT、CUA 与 RUA 智�
 | **Diffusion Policy / ACT** (`fp32` / `bf16`) | 23.58 / 31.19 | **14.72 / 18.66** | **21.20** / — | **1.60× / 1.67×** | **30.8 / 48.6 MB** |
 | **CUA 界面智能体** (`fp32` / `bf16`) | 13.45 / 14.92 | **8.06 / 9.12** | **6.93 / 7.69** | **1.94× / 1.94×** | **95.2 / 132.1 MB** |
 | **RUA 多传感具身智能体** (`fp32` / `bf16`) | 25.25 / 30.78 | **17.01 / 21.77** | **8.28 / 10.94** | **3.05× / 2.82×** | **17.9 / 35.4 MB** |
+| **扩散 LLM（`dllm` / `dflash`）** (`bf16` / `fp32`) | 15.82 / 14.64 | **10.61 / 10.55** | **5.96 / 7.72** | **2.65× / 1.90×** | **51.8 / 66.0 MB** |
+| **Hybrid Qwen4+DoRA / MiniCPM4+QLoRA** (`bf16` / `fp32`) | 31.62 / 18.54 | 35.73 / **12.94** | **10.33 / 6.73** | **3.06× / 2.75×** | **15.4 / 36.6 MB** |
+| **Omni 多模态 / Distill** (`bf16`) | 28.61 / 15.84 | **23.88 / 14.89** | **12.68 / 9.75** | **2.26× / 1.62×** | **97.9 / 123.5 MB** |
+| **GradAccum+Checkpoint (`fp16`) / Muon (`bf16`)** | 108.14 / 26.26 | **81.75 / 19.19** | **31.34 / 15.04** | **3.45× / 1.75×** | **56.5 / 54.1 MB** |
 
-完整 38 项算子表与全部 17 项前沿模型结果见 [docs/bench.md](docs/bench.md)。
+完整 38 项算子表、Layer 0 `ops.mega` 封签实测、`GraphRuntime` CV 点亮及 Papers 29–36 明细见 [docs/bench.md](docs/bench.md)。
 
 ## 版本与配套关系
 

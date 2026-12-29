@@ -108,3 +108,61 @@ Ascend A3 (`Ascend910_9382`, CANN 9.2.0):
 | **P32 CUA Grounding Agent** (`bf16`) | 14.92 | **9.12** | **1.64×** | **7.69** | **1.94×** | **95.2 / 132.1** | `0` |
 | **P32 RUA Multi-Sensor Agent** (`fp32`) | 25.25 | **17.01** | **1.48×** | **8.28** | **3.05×** | **21.1 / 71.6** | `0` |
 | **P32 RUA Multi-Sensor Agent** (`bf16`) | 30.78 | **21.77** | **1.41×** | **10.94** | **2.82×** | **17.9 / 35.4** | `0` |
+
+## Layer 0 `ops.mega` Sealed Bring-Up & `GraphRuntime` (Ascend A3, CANN 9.2.0)
+
+Sealed with `tp_observability` (`benchmarks/bench_mega_ops_bringup.py --device npu --dtype bf16 --warmup 10 --iters 50 --output-dir runs/ascend_a3_bringup --seal-lock`,
+hardware fingerprint `npu:cann92:ascend910_9382:1`, lock digest
+`c54943a2afaf302de0e93711b908d681dce5e3af2a66f76ce812bfe93d369302`,
+**`host_fallbacks: []`**, geometric mean **`0.108 ms`**):
+
+### Head-to-Head Layer 0 `ops.mega` Primitives (BF16, Chip 0, 50 iters)
+
+| Primitive | `tensorplay-npu` (ms) | Ref Ascend Stack (ms) | Speedup | `max_abs_diff` | Host Fallbacks |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `rms_norm` (`aclnnRmsNorm`) | **0.0734** | 0.0856 | **1.17×** | `0.000e+00` | `0` |
+| `swiglu` (`aclnnSwiGlu`) | **0.0680** | 0.0758 | **1.11×** | `0.000e+00` | `0` |
+| `fused_rope` (`aclnnRotaryPositionEmbedding`) | **0.0730** | 0.1968 | **2.69×** | `0.000e+00` | `0` |
+| `paged_attention` (`aclnnFusedInferAttentionScoreV5`) | **0.2371** | 1.1041 | **4.66×** | `0.000e+00` | `0` |
+| `grouped_mm` (`aclnnGroupedMatmulV5`) | **0.0573** | 0.0753 | **1.32×** | `0.000e+00` | `0` |
+| `fused_ce` (`aclnnCrossEntropyLoss` / native CE) | **0.1027** | 0.1110 | **1.08×** | `0.000e+00` | `0` |
+| `fused_adamw` (`aclnnFusedAdamw`) | **0.1440** | 0.5925 | **4.11×** | `1.490e-08` | `0` |
+
+All remaining Layer 0 primitives (`varlen_flash_attn` via `aclnnFlashAttentionVarLenScore`,
+`w4a16_mm`, `fp8_mm` via `aclnnQuantMatmulV5`, `dequantize_nf4`, `deform_conv2d`, and
+`pinned_host_alloc` via native Ascend pinned pool) execute natively on A3 with **`0` host fallbacks**.
+Dual-chip HCCS P2P 64 MiB copy measures **`0.367 ms` (`182.8 GB/s`)**.
+
+### `GraphRuntime` CV/ViT Bring-Up (`backend="auto" -> "npu"`, `B=1`, `host_call_counts() == []`)
+
+| Model | Eager (ms) | `GraphRuntime` ACLGraph (ms) | Speedup | Replays | `max_abs_diff` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `resnet18` (`fp32`, 224) | 1.84 | **1.41** | **1.30×** | 31 | `2.38e-06` |
+| `resnet18` (`bf16`, 224) | 1.62 | **1.09** | **1.49×** | 31 | `0.00e+00` |
+| `convnext_tiny` (`bf16`, 224) | 5.40 | **5.33** | **1.01×** | 31 | `0.00e+00` |
+| `swin_t` (`fp32`, 224) | 9.41 | **4.68** | **2.01×** | 31 | `0.00e+00` |
+| `vit_b_16` (`bf16`, 224) | 6.39 | **2.04** | **3.14×** | 31 | `0.00e+00` |
+| `Conv3dVisionTower` (`bf16`, 2×112) | 1.15 | **0.49** | **2.33×** | 31 | `0.00e+00` |
+
+### Frontier Papers 33–36 End-to-End Training (Ascend A3, `0` Training Host Fallbacks)
+
+| Paper & Workload | Ref Stack eager (ms) | `tp-npu` eager (ms) | Eager Speedup | `tp-npu` `compile=1` (ms) | Compile Speedup | Peak HBM (MB, tp / ref) | Host Fallbacks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **P33 Diffusion LLM (`dllm`)** (`fp32`) | 10.83 | **7.44** | **1.46×** | **5.08** | **2.05×** | **61.6 / 75.2** | `0` |
+| **P33 Diffusion LLM (`dllm`)** (`bf16`) | 12.84 | **10.61** | **1.21×** | **5.96** | **2.65×** | **51.8 / 66.0** | `0` |
+| **P33 DFlash Speculative (`dflash`)** (`fp32`) | 14.98 | **10.55** | **1.42×** | **7.72** | **1.90×** | **111.8 / 167.7** | `0` |
+| **P33 DFlash Speculative (`dflash`)** (`bf16`) | 17.71 | **12.31** | **1.44×** | — | — | 111.5 / 110.4 | `0` |
+| **P34 Hybrid Qwen4+DoRA** (`fp32`) | 25.64 | 26.81 | 0.96× | **9.23** | **2.88×** | **18.4 / 66.2** | `0` |
+| **P34 Hybrid Qwen4+DoRA** (`bf16`) | 31.59 | 35.73 | 0.88× | **10.33** | **3.06×** | **15.4 / 36.6** | `0` |
+| **P34 MiniCPM4+QLoRA** (`fp32`) | 18.45 | **12.94** | **1.43×** | **6.73** | **2.75×** | **20.4 / 65.8** | `0` |
+| **P34 MiniCPM4+QLoRA** (`bf16`) | 21.30 | **13.32** | **1.60×** | — | — | **17.6 / 40.0** | `0` |
+| **P35 Omni Multimodal** (`fp32`) | 22.63 | **19.96** | **1.13×** | **10.52** | **2.15×** | **115.5 / 169.9** | `0` |
+| **P35 Omni Multimodal** (`bf16`) | 28.61 | **23.88** | **1.20×** | **12.68** | **2.26×** | **97.9 / 123.5** | `0` |
+| **P35 Multimodal Distill** (`fp32`) | 14.32 | **12.60** | **1.14×** | **9.02** | **1.59×** | **121.1 / 162.4** | `0` |
+| **P35 Multimodal Distill** (`bf16`) | 15.84 | **14.89** | **1.06×** | **9.75** | **1.62×** | **99.8 / 118.8** | `0` |
+| **P36 GradAccum+Checkpoint** (`fp32`) | 90.42 | **71.79** | **1.26×** | **26.79** | **3.37×** | **62.9 / 77.8** | `0` |
+| **P36 GradAccum+Checkpoint** (`fp16`) | 108.14 | **81.75** | **1.32×** | **31.34** | **3.45×** | 56.5 / 54.1 | `0` |
+| **P36 Muon Optimizer** (`fp32`) | 21.12 | **20.16** | **1.05×** | **14.16** | **1.49×** | **98.5 / 147.5** | `0` |
+| **P36 Muon Optimizer** (`bf16`) | 26.26 | **19.19** | **1.37×** | **15.04** | **1.75×** | **76.1 / 103.9** | `0` |
+
+Note: On `P34 Hybrid Qwen4+DoRA` (`fp32`), `tensorplay-npu` matches strict-FP32 reference (`allow_hf32=False`) with exact `0.0` diff (`3.50e-6` vs CPU); eager `hybrid_dora` uses `megaTrain`'s sparse MoE routing with per-expert `nonzero()`, whereas `compile=1` lowers static MoE + ACLGraph to **9.23–10.33 ms (2.88×–3.06× faster)**.
