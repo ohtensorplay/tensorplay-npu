@@ -141,11 +141,27 @@ std::vector<int64_t> planar_geometry(const std::vector<int64_t>& values) {
     return {1, 1, h, w};
 }
 
-// Sampling positions are read per output element with bilinear weights the
-// offset tensor encodes.  That tensor carries the horizontal and vertical
-// shifts in its channel axis.  A separate mask would first have to be packed
-// into those channels, which one descriptor cannot express, so the masked
-// spelling keeps the host result.
+// Pack interleaved TensorPlay offsets [N, 2*G*K, H, W] (dy, dx pairs) and
+// optional modulation mask [N, G*K, H, W] into CANN aclnnDeformableConv2d's
+// modulated layout [N, 3*G*K, H, W] = cat([offset_x, offset_y, mask], dim=1).
+Tensor pack_deform_offset_mask(const Tensor& offset, const Tensor& mask, bool use_mask,
+                               int64_t N, int64_t G, int64_t K, int64_t H_out, int64_t W_out,
+                               DType dtype, int index) {
+    const Tensor off_c = offset.is_contiguous() ? offset : contiguous_on_device(offset);
+    const Tensor pairs = off_c.view({N, G * K, 2, H_out, W_out});
+    const Tensor off_y = pairs.select(2, 0).contiguous();
+    const Tensor off_x = pairs.select(2, 1).contiguous();
+    Tensor mask_t;
+    if (use_mask) {
+        mask_t = mask.dtype() == dtype ? mask : cast_on_device(mask, dtype);
+        if (!mask_t.is_contiguous()) mask_t = contiguous_on_device(mask_t);
+    } else {
+        mask_t = empty_on({N, G * K, H_out, W_out}, dtype, index);
+        mask_t.fill_(Scalar(1.0));
+    }
+    return Tensor::cat({off_x, off_y, mask_t}, 1);
+}
+
 Tensor deform_conv2d_kernel(const Tensor& input, const Tensor& weight, const Tensor& offset,
                             const Tensor& mask, const std::optional<Tensor>& bias,
                             const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
@@ -158,11 +174,14 @@ Tensor deform_conv2d_kernel(const Tensor& input, const Tensor& weight, const Ten
     };
     if (!input.device().is_privateuse1() || !weight.device().is_privateuse1() ||
         !offset.device().is_privateuse1() ||
+        (use_mask && (!mask.defined() || !mask.device().is_privateuse1() ||
+                      !is_native_float(mask.dtype()) || mask.dim() != 4 ||
+                      has_negative_stride(mask))) ||
         (bias.has_value() && bias->defined() && !bias->device().is_privateuse1()) ||
         !is_native_float(input.dtype()) || input.dtype() != weight.dtype() ||
         input.dtype() != offset.dtype() || input.dim() != 4 || weight.dim() != 4 ||
         offset.dim() != 4 || has_negative_stride(input) || has_negative_stride(weight) ||
-        has_negative_stride(offset) || use_mask || !deform_conv2d_api().valid()) {
+        has_negative_stride(offset) || !deform_conv2d_api().valid()) {
         return host();
     }
     const int index = index_of(input.device());
@@ -174,27 +193,37 @@ Tensor deform_conv2d_kernel(const Tensor& input, const Tensor& weight, const Ten
     const int64_t kW = weight.sizes()[3];
     const int64_t H_out = offset.sizes()[2];
     const int64_t W_out = offset.sizes()[3];
-    if (weight.sizes()[1] * groups != C_in || offset.sizes()[1] != offset_groups * 2 * kH * kW) {
+    if (weight.sizes()[1] * groups != C_in || offset.sizes()[1] != offset_groups * 2 * kH * kW ||
+        (use_mask && mask.sizes()[1] != offset_groups * kH * kW)) {
         return host();
     }
     const std::vector<int64_t> out_shape = {N, C_out, H_out, W_out};
     Tensor out = empty_on(out_shape, dtype, index);
     if (out.numel() == 0) return out;
+    const Tensor packed_offset = pack_deform_offset_mask(
+        offset, mask, use_mask, N, offset_groups, kH * kW, H_out, W_out, dtype, index);
+    const std::optional<Tensor> b_opt =
+        (bias.has_value() && bias->defined())
+            ? std::optional<Tensor>(align_conv_bias(*bias, dtype))
+            : std::nullopt;
     const std::vector<int64_t> deformed_shape = {N, C_in, H_out * kH, W_out * kW};
     Tensor deformed = empty_on(deformed_shape, dtype, index);
     AclArgs args;
     const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCHW);
     const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCHW);
-    const AclTensorRef ofr = args.tensor_format(offset, ACL_FORMAT_NCHW);
-    const AclMaybeTensorRef br = args.maybe_tensor(bias);
-    const AclIntArrayRef ksr = args.ints({1, 1, kH, kW});
+    const AclTensorRef ofr = args.tensor_format(packed_offset, ACL_FORMAT_NCHW);
+    const AclMaybeTensorRef br = args.maybe_tensor(b_opt);
+    const AclIntArrayRef ksr = args.ints({kH, kW});
     const AclIntArrayRef strr = args.ints(planar_geometry(stride));
-    const AclIntArrayRef padr = args.ints(planar_geometry(padding));
+    const AclIntArrayRef padr = args.ints(
+        {padding.empty() ? 0 : padding[0], padding.empty() ? 0 : padding[0],
+         padding.size() > 1 ? padding[1] : (padding.empty() ? 0 : padding[0]),
+         padding.size() > 1 ? padding[1] : (padding.empty() ? 0 : padding[0])});
     const AclIntArrayRef dilr = args.ints(planar_geometry(dilation));
     const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_NCHW);
     const AclTensorRef defr = args.tensor_format(deformed, ACL_FORMAT_NCHW);
     deform_conv2d_api().run(index, ir, wr, ofr, br, ksr, strr, padr, dilr, groups, offset_groups,
-                            false, outr, defr);
+                            true, outr, defr);
     return out;
 }
 
@@ -221,13 +250,16 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> deform_conv2d_backward_kernel
     };
     if (!grad_output.device().is_privateuse1() || !input.device().is_privateuse1() ||
         !weight.device().is_privateuse1() || !offset.device().is_privateuse1() ||
+        (use_mask && (!mask.defined() || !mask.device().is_privateuse1() ||
+                      !is_native_float(mask.dtype()) || mask.dim() != 4 ||
+                      has_negative_stride(mask))) ||
         (bias.has_value() && bias->defined() && !bias->device().is_privateuse1()) ||
         !is_native_float(input.dtype()) || grad_output.dtype() != input.dtype() ||
         input.dtype() != weight.dtype() || input.dtype() != offset.dtype() ||
         grad_output.dim() != 4 || input.dim() != 4 || weight.dim() != 4 || offset.dim() != 4 ||
         has_negative_stride(grad_output) || has_negative_stride(input) ||
         has_negative_stride(weight) || has_negative_stride(offset) ||
-        use_mask || output_mask.size() != 5 || output_mask[3] ||
+        output_mask.size() != 5 ||
         !deform_conv2d_backward_api().valid() || !deform_conv2d_api().valid()) {
         return host();
     }
@@ -240,9 +272,17 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> deform_conv2d_backward_kernel
     const int64_t kW = weight.sizes()[3];
     const int64_t H_out = offset.sizes()[2];
     const int64_t W_out = offset.sizes()[3];
-    if (weight.sizes()[1] * groups != C_in || offset.sizes()[1] != offset_groups * 2 * kH * kW) {
+    const int64_t GK = offset_groups * kH * kW;
+    if (weight.sizes()[1] * groups != C_in || offset.sizes()[1] != 2 * GK ||
+        (use_mask && mask.sizes()[1] != GK)) {
         return host();
     }
+    const Tensor packed_offset = pack_deform_offset_mask(
+        offset, mask, use_mask, N, offset_groups, kH * kW, H_out, W_out, dtype, index);
+    const std::optional<Tensor> b_opt =
+        (bias.has_value() && bias->defined())
+            ? std::optional<Tensor>(align_conv_bias(*bias, dtype))
+            : std::nullopt;
     const std::vector<int64_t> conv_shape = {N, C_out, H_out, W_out};
     Tensor conv = empty_on(conv_shape, dtype, index);
     const std::vector<int64_t> offset_out_shape = {N, C_in, H_out * kH, W_out * kW};
@@ -251,33 +291,44 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> deform_conv2d_backward_kernel
     Tensor grad_input = empty_on(grad_input_shape, dtype, index);
     const std::vector<int64_t> grad_weight_shape(weight.sizes().begin(), weight.sizes().end());
     Tensor grad_weight = empty_on(grad_weight_shape, dtype, index);
-    const std::vector<int64_t> grad_offset_shape(offset.sizes().begin(), offset.sizes().end());
-    Tensor grad_offset = empty_on(grad_offset_shape, dtype, index);
+    Tensor grad_packed_offset = empty_on({N, 3 * GK, H_out, W_out}, dtype, index);
     Tensor grad_bias = empty_on({C_out}, dtype, index);
     AclArgs args;
     const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCHW);
     const AclTensorRef gr = args.tensor_format(grad_output, ACL_FORMAT_NCHW);
     const AclTensorRef wr = args.tensor_format(weight, ACL_FORMAT_NCHW);
-    const AclTensorRef ofr = args.tensor_format(offset, ACL_FORMAT_NCHW);
-    const AclMaybeTensorRef br = args.maybe_tensor(bias);
-    const AclIntArrayRef ksr = args.ints({1, 1, kH, kW});
+    const AclTensorRef ofr = args.tensor_format(packed_offset, ACL_FORMAT_NCHW);
+    const AclMaybeTensorRef br = args.maybe_tensor(b_opt);
+    const AclIntArrayRef ksr = args.ints({kH, kW});
     const AclIntArrayRef strr = args.ints(planar_geometry(stride));
-    const AclIntArrayRef padr = args.ints(planar_geometry(padding));
+    const AclIntArrayRef padr = args.ints(
+        {padding.empty() ? 0 : padding[0], padding.empty() ? 0 : padding[0],
+         padding.size() > 1 ? padding[1] : (padding.empty() ? 0 : padding[0]),
+         padding.size() > 1 ? padding[1] : (padding.empty() ? 0 : padding[0])});
     const AclIntArrayRef dilr = args.ints(planar_geometry(dilation));
     const AclTensorRef convr = args.tensor_format(conv, ACL_FORMAT_NCHW);
     const AclTensorRef ofor = args.tensor_format(offset_out, ACL_FORMAT_NCHW);
     const AclTensorRef gir = args.tensor_format(grad_input, ACL_FORMAT_NCHW);
     const AclTensorRef gwr = args.tensor_format(grad_weight, ACL_FORMAT_NCHW);
-    const AclTensorRef gofr = args.tensor_format(grad_offset, ACL_FORMAT_NCHW);
+    const AclTensorRef gofr = args.tensor_format(grad_packed_offset, ACL_FORMAT_NCHW);
     const AclTensorRef gbr = args.tensor_format(grad_bias, ACL_FORMAT_ND);
-    deform_conv2d_api().run(index, ir, wr, ofr, br, ksr, strr, padr, dilr,
-                            groups, offset_groups, false, convr, ofor);
-    deform_conv2d_backward_api().run(index, ir, gr, ofor, wr, ofr, ksr, strr, padr, dilr,
-                                     groups, offset_groups, false, gir, gwr, gofr, gbr);
-    // The mask gradient has no operator-library answer and the call does not
-    // ask for it here.
-    const std::vector<int64_t> grad_mask_shape = {N, offset_groups * kH * kW, H_out, W_out};
-    Tensor grad_mask = empty_on(grad_mask_shape, dtype, index);
+    static std::atomic<bool> bwd_soc_unsupported{false};
+    if (bwd_soc_unsupported.load(std::memory_order_relaxed)) {
+        return host();
+    }
+    try {
+        deform_conv2d_api().run(index, ir, wr, ofr, br, ksr, strr, padr, dilr,
+                                groups, offset_groups, true, convr, ofor);
+        deform_conv2d_backward_api().run(index, ir, gr, ofor, wr, ofr, ksr, strr, padr, dilr,
+                                         groups, offset_groups, true, gir, gwr, gofr, gbr);
+    } catch (const std::exception&) {
+        bwd_soc_unsupported.store(true, std::memory_order_relaxed);
+        return host();
+    }
+    const Tensor grad_x = grad_packed_offset.narrow(1, 0, GK);
+    const Tensor grad_y = grad_packed_offset.narrow(1, GK, GK);
+    Tensor grad_offset = Tensor::stack({grad_y, grad_x}, 2).reshape({N, 2 * GK, H_out, W_out});
+    Tensor grad_mask = grad_packed_offset.narrow(1, 2 * GK, GK).contiguous();
     return std::make_tuple(grad_input, grad_weight, grad_offset, grad_mask, grad_bias);
 }
 
@@ -975,14 +1026,20 @@ Tensor max_pool2d_with_indices_backward_kernel(
             grad_output, input, kernel_size, stride, padding, dilation, ceil_mode, indices);
     }
     const int index = index_of(input.device());
-    const Tensor dy = compute_operand(grad_output, input.dtype());
-    const Tensor x = compute_operand(input, input.dtype());
+    // CANN 9.2 aclnnMaxPool2dWithIndicesBackward supports Float32 only; upcast
+    // BF16/FP16 on-device and cast grad_input back so AMP runs with zero fallbacks.
+    const DType orig_dtype = input.dtype();
+    const DType work_dtype = DType::Float32;
+    const Tensor dy = compute_operand(grad_output, work_dtype);
+    const Tensor x = compute_operand(input, work_dtype);
     // The forward published int64 indices; the operator wants int32.
     const Tensor idx = indices->dtype() == DType::Int32
                            ? *indices
                            : cast_on_device(*indices, DType::Int32);
-    Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
-    if (dx.numel() == 0) return dx;
+    Tensor dx = empty_on(input.sizes().vec(), work_dtype, index);
+    if (dx.numel() == 0) {
+        return orig_dtype == work_dtype ? dx : empty_on(input.sizes().vec(), orig_dtype, index);
+    }
     AclArgs args;
     const AclTensorRef dyr = args.tensor_format(dy, ACL_FORMAT_ND);
     const AclTensorRef xr = args.tensor_format(x, ACL_FORMAT_ND);
@@ -993,7 +1050,7 @@ Tensor max_pool2d_with_indices_backward_kernel(
     const AclIntArrayRef dilr = args.ints({g.dH, g.dW});
     const AclTensorRef dxr = args.tensor_format(dx, ACL_FORMAT_ND);
     api.run(index, dyr, xr, idxr, kr, strr, padr, dilr, ceil_mode, dxr);
-    return dx;
+    return orig_dtype == work_dtype ? dx : cast_on_device(dx, orig_dtype);
 }
 
 // -- avg_pool2d -------------------------------------------------------------
@@ -1264,13 +1321,17 @@ Tensor max_pool3d_with_indices_backward_kernel(
             grad_output, input, kernel_size, stride, padding, dilation, ceil_mode, indices);
     }
     const int index = index_of(input.device());
-    const Tensor dy = compute_operand(grad_output, input.dtype());
-    const Tensor x = compute_operand(input, input.dtype());
+    const DType orig_dtype = input.dtype();
+    const DType work_dtype = (orig_dtype == DType::BFloat16) ? DType::Float32 : orig_dtype;
+    const Tensor dy = compute_operand(grad_output, work_dtype);
+    const Tensor x = compute_operand(input, work_dtype);
     const Tensor idx = indices->dtype() == DType::Int32
                            ? *indices
                            : cast_on_device(*indices, DType::Int32);
-    Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
-    if (dx.numel() == 0) return dx;
+    Tensor dx = empty_on(input.sizes().vec(), work_dtype, index);
+    if (dx.numel() == 0) {
+        return orig_dtype == work_dtype ? dx : empty_on(input.sizes().vec(), orig_dtype, index);
+    }
     AclArgs args;
     const AclTensorRef dyr = args.tensor(dy);
     const AclTensorRef xr = args.tensor(x);
@@ -1281,7 +1342,7 @@ Tensor max_pool3d_with_indices_backward_kernel(
     const AclIntArrayRef dilr = args.ints({g.dD, g.dH, g.dW});
     const AclTensorRef dxr = args.tensor(dx);
     api.run(index, dyr, xr, idxr, kr, strr, padr, dilr, ceil_mode, dxr);
-    return dx;
+    return orig_dtype == work_dtype ? dx : cast_on_device(dx, orig_dtype);
 }
 
 // The no-index backward recomputes the window winners and scatters the
@@ -2048,7 +2109,7 @@ const OpApi& embedding_api() {
 Tensor embedding_kernel(const Tensor& weight, const Tensor& indices, int64_t padding_idx,
                         bool scale_grad_by_freq, bool sparse) {
     if (!weight.device().is_privateuse1() || !indices.device().is_privateuse1() ||
-        !is_native_float(weight.dtype()) || indices.dim() > 2 ||
+        !is_native_float(weight.dtype()) || weight.dim() < 1 ||
         has_negative_stride(weight) || has_negative_stride(indices) ||
         !embedding_api().valid()) {
         return cpu_fallback::Kernel<"embedding", sig::embedding>::call(
@@ -2057,13 +2118,32 @@ Tensor embedding_kernel(const Tensor& weight, const Tensor& indices, int64_t pad
     const int index = index_of(weight.device());
     const DType dtype = weight.dtype();
     std::vector<int64_t> out_shape = indices.sizes().vec();
-    for (int64_t i = 1; i < weight.dim(); ++i) out_shape.push_back(weight.sizes()[i]);
+    int64_t row_cols = 1;
+    for (int64_t i = 1; i < weight.dim(); ++i) {
+        out_shape.push_back(weight.sizes()[i]);
+        row_cols *= weight.sizes()[i];
+    }
     Tensor out = empty_on(out_shape, dtype, index);
     if (out.numel() == 0) return out;
+    if (indices.dim() <= 2 && weight.dim() == 2) {
+        AclArgs args;
+        const AclTensorRef wr = args.tensor(weight);
+        const AclTensorRef ir = args.tensor(indices);
+        const AclTensorRef outr = args.tensor(out);
+        embedding_api().run(index, wr, ir, outr);
+        return out;
+    }
+    // Flatten arbitrary-rank indices to 1-D (and multi-axis weights to 2-D) so
+    // aclnnEmbedding handles 3-D/4-D+ codebook lookups natively with zero copy.
+    const Tensor idx_c = indices.is_contiguous() ? indices : contiguous_on_device(indices);
+    const Tensor idx_1d = idx_c.view({idx_c.numel()});
+    const Tensor w_c = weight.is_contiguous() ? weight : contiguous_on_device(weight);
+    const Tensor w_2d = weight.dim() == 2 ? w_c : w_c.view({weight.size(0), row_cols});
+    const Tensor out_2d = out.view({idx_c.numel(), row_cols});
     AclArgs args;
-    const AclTensorRef wr = args.tensor(weight);
-    const AclTensorRef ir = args.tensor(indices);
-    const AclTensorRef outr = args.tensor(out);
+    const AclTensorRef wr = args.tensor(w_2d);
+    const AclTensorRef ir = args.tensor(idx_1d);
+    const AclTensorRef outr = args.tensor(out_2d);
     embedding_api().run(index, wr, ir, outr);
     return out;
 }
@@ -2088,13 +2168,22 @@ Tensor embedding_dense_backward_kernel(const Tensor& grad_output, const Tensor& 
     }
     const int index = index_of(grad_output.device());
     const DType dtype = grad_output.dtype();
-    const std::vector<int64_t> shape = {
-        num_weights, grad_output.sizes()[static_cast<size_t>(grad_output.dim() - 1)]};
+    const int64_t cols = grad_output.sizes()[static_cast<size_t>(grad_output.dim() - 1)];
+    const std::vector<int64_t> shape = {num_weights, cols};
     Tensor out = empty_on(shape, dtype, index);
     if (out.numel() == 0) return out;
+    Tensor g_in = grad_output;
+    Tensor i_in = indices;
+    if (indices.dim() > 2 || grad_output.dim() > kMaxAclDims) {
+        const Tensor idx_c = indices.is_contiguous() ? indices : contiguous_on_device(indices);
+        const Tensor grad_c =
+            grad_output.is_contiguous() ? grad_output : contiguous_on_device(grad_output);
+        i_in = idx_c.view({idx_c.numel()});
+        g_in = grad_c.view({idx_c.numel(), cols});
+    }
     AclArgs args;
-    const AclTensorRef gr = args.tensor(grad_output);
-    const AclTensorRef ir = args.tensor(indices);
+    const AclTensorRef gr = args.tensor(g_in);
+    const AclTensorRef ir = args.tensor(i_in);
     const AclTensorRef outr = args.tensor(out);
     api.run(index, gr, ir, num_weights, padding_idx, scale_grad_by_freq, outr);
     return out;

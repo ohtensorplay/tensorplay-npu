@@ -22,6 +22,10 @@
 
 namespace tensorplay {
 namespace npu {
+
+// Shared compressed [2048, 2048] upper-triangular causal Bool mask from FusionKernels.cpp.
+const Tensor& causal_flag_mask(int index);
+
 namespace {
 
 thread_local std::string g_fused_error;
@@ -30,7 +34,8 @@ void set_fused_error(const std::string& msg) { g_fused_error = msg; }
 
 // Compact dtype code shared with Python callers (matches distributed.py).
 //   0: uint8, 1: int8, 2: int16, 3: int32, 4: int64,
-//   5: float16, 6: float32, 7: bfloat16, 8: uint64, 9: bool
+//   5: float16, 6: float32, 7: bfloat16, 8: uint64, 9: bool,
+//   10: float8_e4m3fn, 11: float8_e5m2
 bool map_acl_dtype(int code, aclDataType* out, DType* tp_out = nullptr) {
     switch (code) {
         case 0: *out = ACL_UINT8; if (tp_out) *tp_out = DType::UInt8; return true;
@@ -43,6 +48,14 @@ bool map_acl_dtype(int code, aclDataType* out, DType* tp_out = nullptr) {
         case 7: *out = ACL_BF16; if (tp_out) *tp_out = DType::BFloat16; return true;
         case 8: *out = ACL_UINT64; if (tp_out) *tp_out = DType::UInt64; return true;
         case 9: *out = ACL_BOOL; if (tp_out) *tp_out = DType::Bool; return true;
+        case 10:
+            *out = static_cast<aclDataType>(36); // ACL_FLOAT8_E4M3FN
+            if (tp_out) *tp_out = DType::Float8_e4m3fn;
+            return true;
+        case 11:
+            *out = static_cast<aclDataType>(35); // ACL_FLOAT8_E5M2
+            if (tp_out) *tp_out = DType::Float8_e5m2;
+            return true;
         default: return false;
     }
 }
@@ -470,6 +483,324 @@ int tp_npu_all_gather_matmul(
                 stream_mode,
                 out.ref,
                 gather_out_ptr ? gather_out.ref : AclTensorRef());
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- Native Paged Attention (aclnnFusedInferAttentionScoreV5) ----------------
+// Single-kernel CANN 9.2 paged attention with native blockTable, blockSize,
+// actualSeqLengthsKv, and GQA (numKeyValueHeads).
+int tp_npu_paged_attention_fia_v5_available() {
+    static const OpApi api("aclnnFusedInferAttentionScoreV5");
+    return api.valid() ? 1 : 0;
+}
+
+int tp_npu_paged_attention_fia_v5(
+    void* q_ptr, const int64_t* q_shape, const int64_t* q_strides, int q_ndim, int dtype_code,
+    void* kc_ptr, const int64_t* kc_shape, const int64_t* kc_strides, int kc_ndim,
+    void* vc_ptr, const int64_t* vc_shape, const int64_t* vc_strides, int vc_ndim,
+    void* bt_ptr, const int64_t* bt_shape, const int64_t* bt_strides, int bt_ndim,
+    const int64_t* actual_seq_kv, int actual_seq_kv_len,
+    const int64_t* actual_seq_q, int actual_seq_q_len,
+    int64_t num_heads, int64_t num_kv_heads, double scale_value,
+    int64_t block_size, int64_t sparse_mode, int64_t pre_tokens, int64_t next_tokens,
+    int64_t inner_precise, const char* input_layout,
+    void* out_ptr, const int64_t* out_shape, const int64_t* out_strides, int out_ndim,
+    int device) {
+    try {
+        static const OpApi api("aclnnFusedInferAttentionScoreV5");
+        if (!api.valid()) {
+            set_fused_error("aclnnFusedInferAttentionScoreV5 is unavailable");
+            return -1;
+        }
+        struct SingleListState {
+            AclTensorRef item;
+            aclTensorList* list = nullptr;
+            ~SingleListState() {
+                // aclDestroyTensorList destroys both the list and its element tensors.
+                if (list) aclDestroyTensorList(list);
+            }
+        };
+        auto make_single_list = [&](void* ptr, const int64_t* shape, const int64_t* strides,
+                                    int ndim, std::shared_ptr<SingleListState>* out_state,
+                                    AclTensorListRef* out_ref) -> bool {
+            if (!ptr || ndim < 0 || ndim > kMaxAclDims) return false;
+            aclDataType acl_dt = ACL_DT_UNDEFINED;
+            DType tp_dt = DType::Float32;
+            if (!map_acl_dtype(dtype_code, &acl_dt, &tp_dt)) return false;
+            auto st = std::make_shared<SingleListState>();
+            int64_t storage_len = 1;
+            if (ndim > 0) {
+                int64_t max_off = 0;
+                for (int i = 0; i < ndim; ++i) {
+                    st->item.sizes[i] = shape[i];
+                    st->item.strides[i] = strides[i];
+                    if (shape[i] == 0) {
+                        storage_len = 0;
+                        break;
+                    }
+                    max_off += (shape[i] - 1) * strides[i];
+                }
+                if (storage_len != 0) storage_len = max_off + 1;
+            }
+            int64_t storage_dims[1] = {storage_len};
+            aclTensor* raw = aclCreateTensor(
+                st->item.sizes, static_cast<uint64_t>(ndim), acl_dt,
+                st->item.strides, /*offset=*/0, ACL_FORMAT_ND, storage_dims, 1, ptr);
+            if (!raw) return false;
+            st->item.ptr = raw;
+            st->item.storage = ptr;
+            st->item.dtype = tp_dt;
+            st->item.storage_offset = 0;
+            st->item.storage_elems = storage_len;
+            st->item.ndim = ndim;
+            st->item.format = ACL_FORMAT_ND;
+            aclTensor* arr[1] = {raw};
+            st->list = aclCreateTensorList(arr, 1);
+            if (!st->list) {
+                aclDestroyTensor(raw);
+                return false;
+            }
+            out_ref->ptr = st->list;
+            out_ref->tensors = &st->item;
+            out_ref->size = 1;
+            out_ref->owner = nullptr;
+            *out_state = std::move(st);
+            return true;
+        };
+
+        RawAclTensor q, bt, out;
+        std::shared_ptr<SingleListState> k_state, v_state;
+        AclTensorListRef k_list, v_list;
+        if (!q.init(q_ptr, q_shape, q_strides, q_ndim, dtype_code) ||
+            !make_single_list(kc_ptr, kc_shape, kc_strides, kc_ndim, &k_state, &k_list) ||
+            !make_single_list(vc_ptr, vc_shape, vc_strides, vc_ndim, &v_state, &v_list) ||
+            !bt.init(bt_ptr, bt_shape, bt_strides, bt_ndim, /*int32=*/3) ||
+            !out.init(out_ptr, out_shape, out_strides, out_ndim, dtype_code)) {
+            set_fused_error("tp_npu_paged_attention_fia_v5: invalid tensor descriptor");
+            return -1;
+        }
+        // Keep key/value list states alive for the duration of async Phase 2 via q.ref.keep.
+        auto keep_bundle = std::make_shared<std::tuple<
+            std::shared_ptr<void>, std::shared_ptr<SingleListState>,
+            std::shared_ptr<SingleListState>>>(q.ref.keep, k_state, v_state);
+        q.ref.keep = std::move(keep_bundle);
+
+        AclArgs args;
+        AclIntArrayRef seq_q_ref;
+        if (actual_seq_q != nullptr && actual_seq_q_len > 0) {
+            std::vector<int64_t> sq(actual_seq_q, actual_seq_q + actual_seq_q_len);
+            seq_q_ref = args.ints(sq);
+        }
+        AclIntArrayRef seq_kv_ref;
+        if (actual_seq_kv != nullptr && actual_seq_kv_len > 0) {
+            std::vector<int64_t> skv(actual_seq_kv, actual_seq_kv + actual_seq_kv_len);
+            seq_kv_ref = args.ints(skv);
+        }
+        AclTensorRef mask_ref;
+        if (sparse_mode == 2 || sparse_mode == 3) {
+            mask_ref = args.tensor(causal_flag_mask(device));
+        }
+        static char layout_bnsd[] = "BNSD";
+        static char layout_bsnd[] = "BSND";
+        static char layout_tnd[] = "TND";
+        char* layout_ptr = layout_bnsd;
+        if (input_layout != nullptr) {
+            if (std::strcmp(input_layout, "BSND") == 0) {
+                layout_ptr = layout_bsnd;
+            } else if (std::strcmp(input_layout, "TND") == 0) {
+                layout_ptr = layout_tnd;
+            }
+        }
+
+        api.run(device,
+                q.ref,
+                k_list,
+                v_list,
+                AclTensorRef(),                                // pseShiftOptional
+                mask_ref,                                      // attenMaskOptional
+                seq_q_ref,                                     // actualSeqLengthsOptional
+                seq_kv_ref,                                    // actualSeqLengthsKvOptional
+                AclTensorRef(), AclTensorRef(), AclTensorRef(),// deqScale1, quantScale1, deqScale2
+                AclTensorRef(), AclTensorRef(),                // quantScale2, quantOffset2
+                AclTensorRef(), AclTensorRef(),                // antiquantScale, antiquantOffset
+                bt.ref,                                        // blockTableOptional
+                AclTensorRef(), AclTensorRef(),                // queryPaddingSize, kvPaddingSize
+                AclTensorRef(), AclTensorRef(),                // keyAntiquantScale/Offset
+                AclTensorRef(), AclTensorRef(),                // valueAntiquantScale/Offset
+                AclTensorRef(), AclTensorRef(),                // keySharedPrefix, valueSharedPrefix
+                AclIntArrayRef(),                              // actualSharedPrefixLenOptional
+                AclTensorRef(), AclTensorRef(), AclTensorRef(),// queryRope, keyRope, keyRopeAntiquantScale
+                AclTensorRef(), AclTensorRef(),                // dequantScaleQuery, learnableSink
+                AclIntArrayRef(), AclIntArrayRef(),            // qStartIdx, kvStartIdx
+                num_heads,
+                scale_value,
+                pre_tokens,
+                next_tokens,
+                layout_ptr,
+                num_kv_heads,
+                sparse_mode,
+                inner_precise,
+                block_size,
+                static_cast<int64_t>(0),                       // antiquantMode
+                false,                                         // softmaxLseFlag
+                static_cast<int64_t>(0),                       // keyAntiquantMode
+                static_cast<int64_t>(0),                       // valueAntiquantMode
+                static_cast<int64_t>(0),                       // queryQuantMode
+                static_cast<int64_t>(0),                       // pseType
+                out.ref,
+                AclTensorRef());                               // softmaxLse
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- Native Packed Variable-Length FlashAttention (aclnnFlashAttentionVarLenScore)
+// Executes TND packed variable-length attention in a single CANN 9.2 kernel
+// with native GQA and compressed causal sparsity.
+int tp_npu_varlen_flash_attn_available() {
+    static const OpApi api("aclnnFlashAttentionVarLenScore");
+    return api.valid() ? 1 : 0;
+}
+
+int tp_npu_varlen_flash_attn(
+    void* q_ptr, const int64_t* q_shape, const int64_t* q_strides, int q_ndim, int dtype_code,
+    void* k_ptr, const int64_t* k_shape, const int64_t* k_strides, int k_ndim,
+    void* v_ptr, const int64_t* v_shape, const int64_t* v_strides, int v_ndim,
+    const int64_t* actual_seq_q, int actual_seq_q_len,
+    const int64_t* actual_seq_kv, int actual_seq_kv_len,
+    int64_t num_heads, double scale_value,
+    int64_t sparse_mode, int64_t pre_tokens, int64_t next_tokens, int64_t inner_precise,
+    void* smax_ptr, const int64_t* smax_shape, const int64_t* smax_strides, int smax_ndim,
+    void* ssum_ptr, const int64_t* ssum_shape, const int64_t* ssum_strides, int ssum_ndim,
+    void* out_ptr, const int64_t* out_shape, const int64_t* out_strides, int out_ndim,
+    int device) {
+    try {
+        static const OpApi api("aclnnFlashAttentionVarLenScore");
+        if (!api.valid()) {
+            set_fused_error("aclnnFlashAttentionVarLenScore is unavailable");
+            return -1;
+        }
+        RawAclTensor q, k, v, smax, ssum, out;
+        if (!q.init(q_ptr, q_shape, q_strides, q_ndim, dtype_code) ||
+            !k.init(k_ptr, k_shape, k_strides, k_ndim, dtype_code) ||
+            !v.init(v_ptr, v_shape, v_strides, v_ndim, dtype_code) ||
+            !smax.init(smax_ptr, smax_shape, smax_strides, smax_ndim, /*float32=*/6) ||
+            !ssum.init(ssum_ptr, ssum_shape, ssum_strides, ssum_ndim, /*float32=*/6) ||
+            !out.init(out_ptr, out_shape, out_strides, out_ndim, dtype_code)) {
+            set_fused_error("tp_npu_varlen_flash_attn: invalid tensor descriptor");
+            return -1;
+        }
+        AclArgs args;
+        std::vector<int64_t> sq(actual_seq_q, actual_seq_q + actual_seq_q_len);
+        std::vector<int64_t> skv(actual_seq_kv, actual_seq_kv + actual_seq_kv_len);
+        AclTensorRef mask_ref;
+        if (sparse_mode == 2 || sparse_mode == 3) {
+            mask_ref = args.tensor(causal_flag_mask(device));
+        }
+        static char layout_tnd[] = "TND";
+        api.run(device,
+                q.ref,
+                k.ref,
+                v.ref,
+                AclTensorRef(),                  // realShiftOptional
+                AclTensorRef(),                  // dropMaskOptional
+                AclTensorRef(),                  // paddingMaskOptional
+                mask_ref,                        // attenMaskOptional
+                AclIntArrayRef(),                // prefixOptional
+                args.ints(sq),                   // actualSeqQLenOptional
+                args.ints(skv),                  // actualSeqKvLenOptional
+                scale_value,
+                1.0,                             // keepProb
+                pre_tokens,
+                next_tokens,
+                num_heads,
+                layout_tnd,
+                inner_precise,
+                sparse_mode,
+                smax.ref,
+                ssum.ref,
+                AclTensorRef(),                  // softmaxOutOut
+                out.ref);
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- Native Single-Kernel Cross Entropy Loss (aclnnCrossEntropyLoss) ---------
+int tp_npu_cross_entropy_loss_available() {
+    static const OpApi api("aclnnCrossEntropyLoss");
+    return api.valid() ? 1 : 0;
+}
+
+int tp_npu_cross_entropy_loss(
+    void* input_ptr, const int64_t* input_shape, const int64_t* input_strides, int input_ndim,
+    int input_dtype,
+    void* target_ptr, const int64_t* target_shape, const int64_t* target_strides, int target_ndim,
+    int target_dtype,
+    void* weight_ptr, const int64_t* weight_shape, const int64_t* weight_strides, int weight_ndim,
+    int weight_dtype,
+    const char* reduction, int64_t ignore_index, double label_smoothing,
+    void* loss_ptr, const int64_t* loss_shape, const int64_t* loss_strides, int loss_ndim,
+    int loss_dtype,
+    void* log_prob_ptr, const int64_t* log_prob_shape, const int64_t* log_prob_strides,
+    int log_prob_ndim, int log_prob_dtype,
+    void* zloss_ptr, const int64_t* zloss_shape, const int64_t* zloss_strides, int zloss_ndim,
+    void* lse_ptr, const int64_t* lse_shape, const int64_t* lse_strides, int lse_ndim,
+    int device) {
+    try {
+        static const OpApi api("aclnnCrossEntropyLoss");
+        if (!api.valid()) {
+            set_fused_error("aclnnCrossEntropyLoss is unavailable");
+            return -1;
+        }
+        RawAclTensor x, target, weight, loss, log_prob, zloss, lse;
+        if (!x.init(input_ptr, input_shape, input_strides, input_ndim, input_dtype) ||
+            !target.init(target_ptr, target_shape, target_strides, target_ndim, target_dtype) ||
+            !loss.init(loss_ptr, loss_shape, loss_strides, loss_ndim, loss_dtype) ||
+            !log_prob.init(log_prob_ptr, log_prob_shape, log_prob_strides, log_prob_ndim,
+                           log_prob_dtype) ||
+            !zloss.init(zloss_ptr, zloss_shape, zloss_strides, zloss_ndim, loss_dtype) ||
+            !lse.init(lse_ptr, lse_shape, lse_strides, lse_ndim, loss_dtype)) {
+            set_fused_error("tp_npu_cross_entropy_loss: invalid tensor descriptor");
+            return -1;
+        }
+        if (weight_ptr != nullptr &&
+            !weight.init(weight_ptr, weight_shape, weight_strides, weight_ndim, weight_dtype)) {
+            set_fused_error("tp_npu_cross_entropy_loss: invalid weight descriptor");
+            return -1;
+        }
+        static char red_mean[] = "mean";
+        static char red_sum[] = "sum";
+        static char red_none[] = "none";
+        char* red_ptr = red_mean;
+        if (reduction != nullptr) {
+            if (std::strcmp(reduction, "sum") == 0) {
+                red_ptr = red_sum;
+            } else if (std::strcmp(reduction, "none") == 0) {
+                red_ptr = red_none;
+            }
+        }
+        api.run(device,
+                x.ref,
+                target.ref,
+                weight_ptr ? weight.ref : AclTensorRef(),
+                red_ptr,
+                ignore_index,
+                label_smoothing,
+                0.0,    // lseSquareScaleForZloss
+                false,  // returnZloss
+                loss.ref,
+                log_prob.ref,
+                zloss.ref,
+                lse.ref);
         return 0;
     } catch (const std::exception& e) {
         set_fused_error(e.what());

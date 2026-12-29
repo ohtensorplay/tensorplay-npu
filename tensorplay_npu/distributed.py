@@ -52,6 +52,8 @@ _DTYPE_CODES = {
     "bfloat16": 7,
     "uint64": 8,
     "float64": 9,
+    "float8_e4m3fn": 10,
+    "float8_e5m2": 11,
 }
 
 _SUM_CODE, _PROD_CODE, _MAX_CODE, _MIN_CODE = 0, 1, 2, 3
@@ -191,6 +193,55 @@ def _bindings():
             ptr, i64p, i64p, cint,          # out
             ptr, i64p, i64p, cint,          # gather_out (optional)
             cstr, i64, i64, i64, cint,      # group, gather_index, comm_turn, stream_mode, device
+        ],
+    )
+    declare("tp_npu_paged_attention_fia_v5_available", [])
+    declare(
+        "tp_npu_paged_attention_fia_v5",
+        [
+            ptr, i64p, i64p, cint, cint,   # q
+            ptr, i64p, i64p, cint,          # k_cache
+            ptr, i64p, i64p, cint,          # v_cache
+            ptr, i64p, i64p, cint,          # block_table
+            i64p, cint,                     # actual_seq_kv, len
+            i64p, cint,                     # actual_seq_q, len
+            i64, i64, ctypes.c_double,      # num_heads, num_kv_heads, scale
+            i64, i64, i64, i64,             # block_size, sparse_mode, pre_tokens, next_tokens
+            i64, cstr,                      # inner_precise, input_layout
+            ptr, i64p, i64p, cint,          # out
+            cint,                           # device
+        ],
+    )
+    declare("tp_npu_varlen_flash_attn_available", [])
+    declare(
+        "tp_npu_varlen_flash_attn",
+        [
+            ptr, i64p, i64p, cint, cint,   # q
+            ptr, i64p, i64p, cint,          # k
+            ptr, i64p, i64p, cint,          # v
+            i64p, cint,                     # actual_seq_q, len
+            i64p, cint,                     # actual_seq_kv, len
+            i64, ctypes.c_double,           # num_heads, scale
+            i64, i64, i64, i64,             # sparse_mode, pre_tokens, next_tokens, inner_precise
+            ptr, i64p, i64p, cint,          # softmax_max
+            ptr, i64p, i64p, cint,          # softmax_sum
+            ptr, i64p, i64p, cint,          # out
+            cint,                           # device
+        ],
+    )
+    declare("tp_npu_cross_entropy_loss_available", [])
+    declare(
+        "tp_npu_cross_entropy_loss",
+        [
+            ptr, i64p, i64p, cint, cint,   # input
+            ptr, i64p, i64p, cint, cint,   # target
+            ptr, i64p, i64p, cint, cint,   # weight (optional)
+            cstr, i64, ctypes.c_double,    # reduction, ignore_index, label_smoothing
+            ptr, i64p, i64p, cint, cint,   # loss
+            ptr, i64p, i64p, cint, cint,   # log_prob
+            ptr, i64p, i64p, cint,          # zloss
+            ptr, i64p, i64p, cint,          # lse
+            cint,                           # device
         ],
     )
     declare("tp_npu_fused_last_error", [], cstr)
