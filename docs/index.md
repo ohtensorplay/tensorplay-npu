@@ -38,7 +38,6 @@ print(y.item())
 - [Installation](installation.md) — CANN 9.2+ requirements, environment variables, and verification
 - [Fused kernels](ascendc.md) — optional Ascend C kernels and how to build them
 - [Benchmarks](bench.md) — separate-process Ascend A3 head-to-head results vs `torch_npu 2.10.0.post7`
-- [Silicon Bring-Up](silicon-bringup.md) — reproducible Ascend A2/A3 bring-up runbook, acceptance gates, and `tp_observability` evidence locking
 
 The full operator list, ACLGraph/VMM/P2P/HCCL guide, and compatibility table
 live in the [repository README](https://github.com/ohtensorplay/tensorplay-npu#readme).
