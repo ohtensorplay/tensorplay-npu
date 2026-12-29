@@ -41,6 +41,7 @@ nav:
   - Installation: installation.md
   - Fused kernels: ascendc.md
   - Benchmarks: bench.md
+  - Silicon Bring-Up: silicon-bringup.md
   - Changelog: https://github.com/ohtensorplay/tensorplay-npu/blob/main/CHANGELOG.md
   - Releasing: https://github.com/ohtensorplay/tensorplay-npu/blob/main/RELEASE.md
   - Contributing: https://github.com/ohtensorplay/tensorplay-npu/blob/main/CONTRIBUTING.md

@@ -67,3 +67,51 @@ def test_npu_registers_all_canonical_mega_ops_and_unregisters_cleanly() -> None:
     for op_name in mega_ops.CANONICAL_MEGA_OPS:
         assert not mega_ops.has_mega_op(op_name, "npu")
     assert "npu" not in accel_graphs._GRAPH_BACKENDS
+
+
+def test_npu_bringup_benchmark_dry_run_and_evidence_lock(tmp_path) -> None:
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+    from tp_observability.evidence import OptimizationEvidenceLock
+
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "benchmarks" / "bench_mega_ops_bringup.py"
+    list_proc = subprocess.run(
+        [sys.executable, str(script), "--list"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "rms_norm" in list_proc.stdout
+    assert "graph_runtime_conv" in list_proc.stdout
+
+    out_dir = tmp_path / "npu_bringup"
+    run_proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--device",
+            "cpu",
+            "--dtype",
+            "fp32",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--output-dir",
+            str(out_dir),
+            "--seal-lock",
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(run_proc.stdout)
+    assert payload["backend"] == "npu"
+    assert len(payload["results"]) == 8
+    lock = OptimizationEvidenceLock.load(out_dir / "evidence.lock.json", verify=True)
+    assert len(lock.entries) == 1
