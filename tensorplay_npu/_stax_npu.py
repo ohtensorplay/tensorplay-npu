@@ -257,7 +257,7 @@ extern "C" void triton_async_launch(void* func_obj, const char* name) {
 }
 
 // Query device attributes directly through CANN 9.1+ aclrtGetDeviceInfo so
-// Triton-Ascend never needs to import torch / torch_npu for core counts.
+// Triton-Ascend queries core counts natively without external runtime imports.
 extern "C" int tp_triton_get_device_info(int device_id, int64_t* out5) {
   if (out5 == nullptr) return -1;
   out5[0] = 0;  // cube_core_num

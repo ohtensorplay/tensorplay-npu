@@ -353,7 +353,7 @@ const Tensor& causal_flag_mask(int index) {
     return mask;
 }
 
-// Complement a PyTorch/TensorPlay Bool mask (True = keep) into Ascend's
+// Complement a TensorPlay Bool mask (True = keep) into Ascend's
 // FlashAttention convention (True = mask out) in a 4D broadcastable shape.
 std::optional<Tensor> flash_flag_mask(const Tensor& mask, int64_t batch, int64_t heads,
                                       int64_t rows, int64_t cols) {
@@ -596,8 +596,8 @@ std::optional<Tensor> sdpa_flash(const Tensor& query, const Tensor& key, const T
         if (is_causal) {
             // Decode with rows == 1 and causal: position 0 attends to col 0.
             // Use sparse_mode = 2 with compressed causal mask when rows > 1;
-            // for rows == 1, leftUpCausal (j <= 0) only keeps col 0, whereas
-            // in decode S_q=1, S_kv>1, PyTorch is_causal=True keeps only col 0!
+            // for rows == 1, leftUpCausal (j <= 0) only keeps col 0, so in
+            // decode S_q=1, S_kv>1, is_causal=True keeps only col 0.
             sparse_mode = 2;
             next_tokens = 0;
             flag = causal_flag_mask(index);

@@ -366,53 +366,6 @@ int tp_npu_hccl_barrier_stream(int device, void* comm, uint64_t stream_handle) {
     return check_hccl(api.barrier(comm, resolve_stream(device, stream_handle)), "Barrier");
 }
 
-// -- Backwards-compatible current-stream wrappers ----------------------------
-
-int tp_npu_hccl_all_reduce(void* send_buf, void* recv_buf, size_t count, int dtype_code,
-                           int op_code, int device, void* comm) {
-    return tp_npu_hccl_all_reduce_stream(send_buf, recv_buf, count, dtype_code, op_code, device,
-                                         comm, 0);
-}
-
-int tp_npu_hccl_broadcast(void* buf, size_t count, int dtype_code, int root, int device,
-                          void* comm) {
-    return tp_npu_hccl_broadcast_stream(buf, count, dtype_code, root, device, comm, 0);
-}
-
-int tp_npu_hccl_reduce(void* send_buf, void* recv_buf, size_t count, int dtype_code, int op_code,
-                       int root, int device, void* comm) {
-    return tp_npu_hccl_reduce_stream(send_buf, recv_buf, count, dtype_code, op_code, root, device,
-                                     comm, 0);
-}
-
-int tp_npu_hccl_all_gather(void* send_buf, void* recv_buf, size_t send_count, int dtype_code,
-                           int device, void* comm) {
-    return tp_npu_hccl_all_gather_stream(send_buf, recv_buf, send_count, dtype_code, device, comm,
-                                         0);
-}
-
-int tp_npu_hccl_reduce_scatter(void* send_buf, void* recv_buf, size_t recv_count, int dtype_code,
-                               int op_code, int device, void* comm) {
-    return tp_npu_hccl_reduce_scatter_stream(send_buf, recv_buf, recv_count, dtype_code, op_code,
-                                             device, comm, 0);
-}
-
-int tp_npu_hccl_send(void* buf, size_t count, int dtype_code, int dst_rank, int device,
-                     void* comm) {
-    return tp_npu_hccl_send_stream(buf, count, dtype_code, dst_rank, device, comm, 0);
-}
-
-int tp_npu_hccl_recv(void* buf, size_t count, int dtype_code, int src_rank, int device,
-                     void* comm) {
-    return tp_npu_hccl_recv_stream(buf, count, dtype_code, src_rank, device, comm, 0);
-}
-
-int tp_npu_hccl_all_to_all(void* send_buf, void* recv_buf, size_t count_per_rank, int dtype_code,
-                           int device, void* comm) {
-    return tp_npu_hccl_all_to_all_stream(send_buf, recv_buf, count_per_rank, dtype_code, device,
-                                         comm, 0);
-}
-
 // Stream-level synchronization (replaces device-wide stall).
 int tp_npu_hccl_synchronize_stream(int device, uint64_t stream_handle) {
     try {

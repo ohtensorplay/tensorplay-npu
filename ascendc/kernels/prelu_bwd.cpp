@@ -1,6 +1,6 @@
 // Fused PReLU backward: one pass over the operand produces both gradients.
 //
-// The aten contract keeps the slope's gradient in the broadcast shape of the
+// The operator contract keeps the slope's gradient in the broadcast shape of the
 // three operands -- it is not reduced to the slope shape here, so the sum over
 // the axes that broadcast the slope stays with the caller, so both gradients
 // come out dense: this kernel is the elementwise pair, one launch for what used

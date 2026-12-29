@@ -1228,7 +1228,7 @@ std::optional<Tensor> index_tensor_native(const Tensor& self,
         return out;
     }
 
-    // Reorder non-adjacent indexed dims to the front (matching PyTorch/NumPy).
+    // Reorder non-adjacent indexed dims to the front.
     Tensor source = self;
     std::vector<std::optional<Tensor>> work_indices = indices;
     int64_t before = first_defined;
