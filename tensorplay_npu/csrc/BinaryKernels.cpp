@@ -1483,6 +1483,23 @@ std::optional<Tensor> pair_self_ref(const Tensor& a, const Tensor& b, const OpAp
 Tensor floor_divide_kernel(const Tensor& self, const Tensor& other) {
     static const OpApi api("aclnnFloorDivide");
     if (auto r = pair_op(self, other, api, std::nullopt)) return *r;
+    if (self.device().is_privateuse1() && other.device().is_privateuse1() &&
+        self.dim() <= kMaxAclDims && other.dim() <= kMaxAclDims &&
+        !has_negative_stride(self) && !has_negative_stride(other) &&
+        can_cast_device_dtype(self.dtype()) && can_cast_device_dtype(other.dtype()) &&
+        api.valid()) {
+        const DType dtype = binary_result_dtype(self, other);
+        const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
+        if (is_native_arith(dtype) && shape.size() <= kMaxAclDims) {
+            const int index = index_of(self.device());
+            Tensor out = empty_on(shape, dtype, index);
+            if (out.numel() == 0) return out;
+            AclArgs args;
+            api.run(index, args.tensor(compute_operand(self, dtype)),
+                    args.tensor(compute_operand(other, dtype)), args.tensor(out));
+            return out;
+        }
+    }
     return cpu_fallback::Kernel<"floor_divide", sig::floor_divide>::call(self, other);
 }
 
@@ -1495,16 +1512,24 @@ Tensor& floor_divide__kernel(Tensor& self, const Tensor& other) {
 
 Tensor floor_divide_scalar_kernel(const Tensor& self, const Scalar& other) {
     static const OpApi api("aclnnFloorDivides");
-    if (self.device().is_privateuse1() && is_native_float(self.dtype()) &&
-        self.dim() <= kMaxAclDims && !has_negative_stride(self) && api.valid()) {
-        const int index = index_of(self.device());
-        Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
-        if (out.numel() == 0) return out;
-        AclArgs args;
-        const AclTensorRef sr = args.tensor(self);
-        const AclTensorRef outr = args.tensor(out);
-        api.run(index, sr, args.scalar(other, self.dtype()), outr);
-        return out;
+    if (!other.isComplex() && self.device().is_privateuse1() &&
+        can_cast_device_dtype(self.dtype()) && self.dim() <= kMaxAclDims &&
+        !has_negative_stride(self) && api.valid()) {
+        DType dtype = self.dtype();
+        if (!isFloatingType(dtype) && other.isFloatingPoint()) {
+            dtype = globalContext().defaultDType();
+        }
+        if (is_native_arith(dtype)) {
+            const int index = index_of(self.device());
+            Tensor out = empty_on(self.sizes().vec(), dtype, index);
+            if (out.numel() == 0) return out;
+            const Tensor x = compute_operand(self, dtype);
+            AclArgs args;
+            const AclTensorRef sr = args.tensor(x);
+            const AclTensorRef outr = args.tensor(out);
+            api.run(index, sr, args.scalar(other, dtype), outr);
+            return out;
+        }
     }
     return cpu_fallback::Kernel<"floor_divide.Scalar",
                                 sig::floor_divide__Scalar>::call(self, other);
@@ -2045,16 +2070,59 @@ std::optional<Tensor> shift_tensor_kernel(const Tensor& self, const Tensor& othe
 }
 
 std::optional<Tensor> shift_scalar_kernel(const Tensor& self, const Scalar& other,
-                                          const OpApi& api) {
-    if (!shift_operand(self) || !api.valid() || self.dim() > kMaxAclDims) return std::nullopt;
+                                          const OpApi& scalar_api, const OpApi& tensor_api) {
+    if (!shift_operand(self) || other.isComplex() || self.dim() > kMaxAclDims) {
+        return std::nullopt;
+    }
     const int index = index_of(self.device());
-    Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
-    if (out.numel() == 0) return out;
-    AclArgs args;
-    const AclTensorRef xr = args.tensor(self);
-    const AclTensorRef outr = args.tensor(out);
-    api.run(index, xr, args.scalar(other, self.dtype()), outr);
-    return out;
+    if (scalar_api.valid()) {
+        Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+        if (out.numel() == 0) return out;
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(self);
+        const AclTensorRef outr = args.tensor(out);
+        scalar_api.run(index, xr, args.scalar(other, self.dtype()), outr);
+        return out;
+    }
+    static const OpApi fill_api("aclnnInplaceFillScalar");
+    if (tensor_api.valid() && fill_api.valid()) {
+        Tensor out = empty_on(self.sizes().vec(), self.dtype(), index);
+        if (out.numel() == 0) return out;
+        const Tensor shift_dev = scalar_tensor_on_device(other, self.dtype(), index);
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(self);
+        const AclTensorRef sr = args.tensor(shift_dev);
+        const AclTensorRef outr = args.tensor(out);
+        tensor_api.run(index, xr, sr, outr);
+        return out;
+    }
+    return std::nullopt;
+}
+
+bool shift_scalar_inplace_native(Tensor& self, const Scalar& other, const OpApi& scalar_api,
+                                 const OpApi& tensor_api) {
+    if (!shift_operand(self) || other.isComplex() || !self.is_contiguous() ||
+        self.dim() > kMaxAclDims) {
+        return false;
+    }
+    const int index = index_of(self.device());
+    if (self.numel() == 0) return true;
+    if (scalar_api.valid()) {
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(self);
+        scalar_api.run(index, xr, args.scalar(other, self.dtype()), xr);
+        return true;
+    }
+    static const OpApi fill_api("aclnnInplaceFillScalar");
+    if (tensor_api.valid() && fill_api.valid()) {
+        const Tensor shift_dev = scalar_tensor_on_device(other, self.dtype(), index);
+        AclArgs args;
+        const AclTensorRef xr = args.tensor(self);
+        const AclTensorRef sr = args.tensor(shift_dev);
+        tensor_api.run(index, xr, sr, xr);
+        return true;
+    }
+    return false;
 }
 
 Tensor bitwise_left_shift_tensor_kernel(const Tensor& self, const Tensor& other) {
@@ -2065,8 +2133,9 @@ Tensor bitwise_left_shift_tensor_kernel(const Tensor& self, const Tensor& other)
 }
 
 Tensor bitwise_left_shift_scalar_kernel(const Tensor& self, const Scalar& other) {
-    static const OpApi api("aclnnLeftShifts");
-    if (auto r = shift_scalar_kernel(self, other, api)) return *r;
+    static const OpApi scalar_api("aclnnLeftShifts");
+    static const OpApi tensor_api("aclnnLeftShift");
+    if (auto r = shift_scalar_kernel(self, other, scalar_api, tensor_api)) return *r;
     return cpu_fallback::Kernel<"bitwise_left_shift.Tensor_Scalar",
                                 sig::bitwise_left_shift__Tensor_Scalar>::call(self, other);
 }
@@ -2086,13 +2155,9 @@ Tensor& bitwise_left_shift__tensor_kernel(Tensor& self, const Tensor& other) {
 }
 
 Tensor& bitwise_left_shift__scalar_kernel(Tensor& self, const Scalar& other) {
-    static const OpApi api("aclnnLeftShifts");
-    if (shift_operand(self) && self.is_contiguous() && api.valid()) {
-        AclArgs args;
-        const AclTensorRef xr = args.tensor(self);
-        api.run(index_of(self.device()), xr, args.scalar(other, self.dtype()), xr);
-        return self;
-    }
+    static const OpApi scalar_api("aclnnLeftShifts");
+    static const OpApi tensor_api("aclnnLeftShift");
+    if (shift_scalar_inplace_native(self, other, scalar_api, tensor_api)) return self;
     return cpu_fallback::Kernel<"bitwise_left_shift_.Tensor_Scalar",
                                 sig::bitwise_left_shift___Tensor_Scalar>::call(self, other);
 }
@@ -2105,8 +2170,9 @@ Tensor bitwise_right_shift_tensor_kernel(const Tensor& self, const Tensor& other
 }
 
 Tensor bitwise_right_shift_scalar_kernel(const Tensor& self, const Scalar& other) {
-    static const OpApi api("aclnnRightShifts");
-    if (auto r = shift_scalar_kernel(self, other, api)) return *r;
+    static const OpApi scalar_api("aclnnRightShifts");
+    static const OpApi tensor_api("aclnnRightShift");
+    if (auto r = shift_scalar_kernel(self, other, scalar_api, tensor_api)) return *r;
     return cpu_fallback::Kernel<"bitwise_right_shift.Tensor_Scalar",
                                 sig::bitwise_right_shift__Tensor_Scalar>::call(self, other);
 }
@@ -2126,13 +2192,9 @@ Tensor& bitwise_right_shift__tensor_kernel(Tensor& self, const Tensor& other) {
 }
 
 Tensor& bitwise_right_shift__scalar_kernel(Tensor& self, const Scalar& other) {
-    static const OpApi api("aclnnRightShifts");
-    if (shift_operand(self) && self.is_contiguous() && api.valid()) {
-        AclArgs args;
-        const AclTensorRef xr = args.tensor(self);
-        api.run(index_of(self.device()), xr, args.scalar(other, self.dtype()), xr);
-        return self;
-    }
+    static const OpApi scalar_api("aclnnRightShifts");
+    static const OpApi tensor_api("aclnnRightShift");
+    if (shift_scalar_inplace_native(self, other, scalar_api, tensor_api)) return self;
     return cpu_fallback::Kernel<"bitwise_right_shift_.Tensor_Scalar",
                                 sig::bitwise_right_shift___Tensor_Scalar>::call(self, other);
 }
@@ -2391,18 +2453,74 @@ Tensor trunc_quotient(const Tensor& quotient, DType result) {
     return dropped.dtype() == result ? dropped : cast_on_device(dropped, result);
 }
 
+std::optional<Tensor> div_mod_tensor_native(const Tensor& self, const Tensor& other, int mode) {
+    static const OpApi api("aclnnDivMod");
+    const bool a_dev = self.device().is_privateuse1();
+    const bool b_dev = other.device().is_privateuse1();
+    if (!(a_dev || is_host_scalar(self)) || !(b_dev || is_host_scalar(other))) {
+        return std::nullopt;
+    }
+    if (!a_dev && !b_dev) return std::nullopt;
+    if ((a_dev && (self.dim() > kMaxAclDims || has_negative_stride(self) ||
+                   !can_cast_device_dtype(self.dtype()))) ||
+        (b_dev && (other.dim() > kMaxAclDims || has_negative_stride(other) ||
+                   !can_cast_device_dtype(other.dtype())))) {
+        return std::nullopt;
+    }
+    if (!api.valid()) return std::nullopt;
+    const DType dtype = binary_result_dtype(self, other);
+    if (!is_native_arith(dtype)) return std::nullopt;
+    const std::vector<int64_t> shape = broadcast_shapes(self.sizes(), other.sizes());
+    if (shape.size() > kMaxAclDims) return std::nullopt;
+    const int index = index_of((a_dev ? self : other).device());
+    Tensor out = empty_on(shape, dtype, index);
+    if (out.numel() == 0) return out;
+    const Tensor x = a_dev ? compute_operand(self, dtype)
+                           : scalar_tensor_on_device(self.item(), dtype, index);
+    const Tensor y = b_dev ? compute_operand(other, dtype)
+                           : scalar_tensor_on_device(other.item(), dtype, index);
+    AclArgs args;
+    api.run(index, args.tensor(x), args.tensor(y), mode, args.tensor(out));
+    return out;
+}
+
+std::optional<Tensor> div_mod_scalar_native(const Tensor& self, const Scalar& other, int mode) {
+    static const OpApi api("aclnnDivMods");
+    if (other.isComplex() || !self.device().is_privateuse1() ||
+        !can_cast_device_dtype(self.dtype()) || self.dim() > kMaxAclDims ||
+        has_negative_stride(self) || !api.valid()) {
+        return std::nullopt;
+    }
+    DType dtype = self.dtype();
+    if (!isFloatingType(dtype) && other.isFloatingPoint()) {
+        dtype = globalContext().defaultDType();
+    } else if (dtype == DType::Bool && other.isIntegral(false)) {
+        dtype = DType::Int64;
+    }
+    if (!is_native_arith(dtype)) return std::nullopt;
+    const int index = index_of(self.device());
+    Tensor out = empty_on(self.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    const Tensor x = compute_operand(self, dtype);
+    AclArgs args;
+    api.run(index, args.tensor(x), args.scalar(other, dtype), mode, args.tensor(out));
+    return out;
+}
+
 Tensor div_tensor_mode_kernel(const Tensor& self, const Tensor& other,
                               const std::optional<std::string>& rounding_mode) {
     if (!rounding_mode.has_value()) return div_kernel(self, other);
-    if (rounding_mode_device(self, other) && *rounding_mode == "floor") {
-        return floor_divide_kernel(self, other);
-    }
-    if (rounding_mode_device(self, other) && *rounding_mode == "trunc" &&
-        truncation_available() && self.dim() <= kMaxAclDims && other.dim() <= kMaxAclDims) {
-        Tensor quotient = div_kernel(compute_operand(self, DType::Float32),
-                                     compute_operand(other, DType::Float32));
-        if (quotient.device().is_privateuse1()) {
-            return trunc_quotient(quotient, binary_result_dtype(self, other));
+    if (*rounding_mode == "floor") {
+        if (auto r = div_mod_tensor_native(self, other, /*mode=*/2)) return *r;
+    } else if (*rounding_mode == "trunc") {
+        if (auto r = div_mod_tensor_native(self, other, /*mode=*/1)) return *r;
+        if (rounding_mode_device(self, other) && truncation_available() &&
+            self.dim() <= kMaxAclDims && other.dim() <= kMaxAclDims) {
+            Tensor quotient = div_kernel(compute_operand(self, DType::Float32),
+                                         compute_operand(other, DType::Float32));
+            if (quotient.device().is_privateuse1()) {
+                return trunc_quotient(quotient, binary_result_dtype(self, other));
+            }
         }
     }
     return cpu_fallback::Kernel<"div.Tensor_mode", sig::div__Tensor_mode>::call(self, other,
@@ -2412,12 +2530,16 @@ Tensor div_tensor_mode_kernel(const Tensor& self, const Tensor& other,
 Tensor div_scalar_mode_kernel(const Tensor& self, const Scalar& other,
                               const std::optional<std::string>& rounding_mode) {
     if (!rounding_mode.has_value()) return div_scalar_kernel(self, other);
-    const bool device = self.device().is_privateuse1() && is_native_float(self.dtype());
-    if (device && *rounding_mode == "floor") return floor_divide_scalar_kernel(self, other);
-    if (device && *rounding_mode == "trunc" && truncation_available()) {
-        Tensor quotient = div_scalar_kernel(compute_operand(self, DType::Float32), other);
-        if (quotient.device().is_privateuse1()) {
-            return trunc_quotient(quotient, self.dtype());
+    if (*rounding_mode == "floor") {
+        if (auto r = div_mod_scalar_native(self, other, /*mode=*/2)) return *r;
+    } else if (*rounding_mode == "trunc") {
+        if (auto r = div_mod_scalar_native(self, other, /*mode=*/1)) return *r;
+        const bool device = self.device().is_privateuse1() && is_native_float(self.dtype());
+        if (device && truncation_available()) {
+            Tensor quotient = div_scalar_kernel(compute_operand(self, DType::Float32), other);
+            if (quotient.device().is_privateuse1()) {
+                return trunc_quotient(quotient, self.dtype());
+            }
         }
     }
     return cpu_fallback::Kernel<"div.Scalar_mode", sig::div__Scalar_mode>::call(self, other,

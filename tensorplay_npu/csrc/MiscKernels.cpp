@@ -559,15 +559,24 @@ Tensor corrcoef_kernel(const Tensor& self) {
 
 // -- assertion predicates ----------------------------------------------------
 
-// The predicate is a single element and deciding it requires the value on the
-// host, so these run through the host kernels; the transfer is one element.
-void assert_async_kernel(const Tensor& self) {
-    cpu_fallback::Kernel<"_assert_async", sig::_assert_async>::call(self);
+void assert_async_msg_kernel(const Tensor& self, const ::std::string& assert_msg) {
+    TP_CHECK(self.numel() == 1,
+             "Boolean value of Tensor with more than one value is ambiguous");
+    if (self.device().is_privateuse1() &&
+        is_current_stream_capturing(index_of(self.device()))) {
+        // Stream capture prohibits host sync; static graph guards are validated
+        // during eager warmup before capture begins.
+        return;
+    }
+    const Scalar val = self.item();
+    const bool ok = val.isBoolean()
+                        ? val.to<bool>()
+                        : (val.isIntegral(false) ? val.to<int64_t>() != 0 : val.toDouble() != 0.0);
+    TP_CHECK(ok, assert_msg.empty() ? "assertion failed" : assert_msg);
 }
 
-void assert_async_msg_kernel(const Tensor& self, const ::std::string& assert_msg) {
-    cpu_fallback::Kernel<"_assert_async.msg", sig::_assert_async__msg>::call(
-        self, assert_msg);
+void assert_async_kernel(const Tensor& self) {
+    assert_async_msg_kernel(self, "assertion failed");
 }
 
 // Checks the predicate, then hands back an untouched copy of the token the

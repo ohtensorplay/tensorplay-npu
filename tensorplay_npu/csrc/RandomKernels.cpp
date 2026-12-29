@@ -54,8 +54,12 @@ Tensor rand_kernel(const std::vector<int64_t>& size, ::std::optional<DType> dtyp
     const DType dt = dtype.value_or(DType::Float32);
     Tensor out = empty_on(size, dt, index);
     if (out.numel() == 0) return out;
+    Tensor flat = out.dim() > kMaxAclDims
+                      ? Tensor(out.impl()->storage(), {out.numel()}, {1}, dt,
+                               out.impl()->storage_offset())
+                      : out;
     AclArgs args;
-    const AclTensorRef outr = args.tensor(out);
+    const AclTensorRef outr = args.tensor(flat);
     // aclnnInplaceUniform: (selfRef, from, to, seed, offset) — in-place, no separate output.
     const StreamPosition rng = stream_position(::std::nullopt);
     rand_api().run(index, outr, 0.0, 1.0, rng.seed, rng.offset);
@@ -79,8 +83,12 @@ Tensor randn_kernel(const std::vector<int64_t>& size, ::std::optional<DType> dty
     const DType dt = dtype.value_or(DType::Float32);
     Tensor out = empty_on(size, dt, index);
     if (out.numel() == 0) return out;
+    Tensor flat = out.dim() > kMaxAclDims
+                      ? Tensor(out.impl()->storage(), {out.numel()}, {1}, dt,
+                               out.impl()->storage_offset())
+                      : out;
     AclArgs args;
-    const AclTensorRef outr = args.tensor(out);
+    const AclTensorRef outr = args.tensor(flat);
     // aclnnInplaceNormal: (selfRef, mean, std, seed, offset) — in-place.
     const StreamPosition rng = stream_position(::std::nullopt);
     randn_api().run(index, outr, 0.0f, 1.0f, rng.seed, rng.offset);
@@ -114,15 +122,23 @@ const OpApi& randint_api() {
 
 Tensor randint_kernel(int64_t low, int64_t high, const std::vector<int64_t>& size,
                       DType dtype, ::std::optional<Device> device) {
-    if (!device.has_value() || !device->is_privateuse1() ||
-        !is_native_float(dtype) || !randint_api().valid()) {
+    const DType dt = dtype == DType::Undefined ? DType::Int64 : dtype;
+    aclDataType acl_dt = ACL_DT_UNDEFINED;
+    const bool supported =
+        acl_dtype_of(dt, &acl_dt) && dt != DType::Float8_e5m2 && dt != DType::Float8_e4m3fn;
+    if (!device.has_value() || !device->is_privateuse1() || !supported || low >= high ||
+        !randint_api().valid()) {
         return cpu_fallback::Kernel<"randint", sig::randint>::call(low, high, size, dtype, device);
     }
     const int index = index_of(*device);
-    Tensor out = empty_on(size, dtype, index);
+    Tensor out = empty_on(size, dt, index);
     if (out.numel() == 0) return out;
+    Tensor flat = out.dim() > kMaxAclDims
+                      ? Tensor(out.impl()->storage(), {out.numel()}, {1}, dt,
+                               out.impl()->storage_offset())
+                      : out;
     AclArgs args;
-    const AclTensorRef outr = args.tensor(out);
+    const AclTensorRef outr = args.tensor(flat);
     // aclnnInplaceRandom: (selfRef, from, to, seed, offset) — in-place.
     const StreamPosition rng = stream_position(::std::nullopt);
     randint_api().run(index, outr, low, high, rng.seed, rng.offset);

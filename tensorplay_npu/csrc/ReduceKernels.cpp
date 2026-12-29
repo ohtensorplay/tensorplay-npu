@@ -116,6 +116,30 @@ DType reduce_out_dtype(const Tensor& self, DType requested) {
     return self.dtype();
 }
 
+bool is_native_sum_dtype(DType dtype) {
+    switch (dtype) {
+        case DType::Float16:
+        case DType::BFloat16:
+        case DType::Float32:
+        case DType::Float64:
+        case DType::Int64:
+        case DType::Int32:
+        case DType::Int16:
+        case DType::Int8:
+        case DType::UInt8:
+        case DType::Bool:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool native_sum(const Tensor& self, DType out_dtype) {
+    return self.device().is_privateuse1() && self.dim() <= kMaxAclDims &&
+           is_native_sum_dtype(self.dtype()) && is_native_sum_dtype(out_dtype) &&
+           out_dtype != DType::Bool && !has_negative_stride(self) && sum_api().valid();
+}
+
 bool native_reduce(const Tensor& self, DType out_dtype, const OpApi& api) {
     return self.device().is_privateuse1() && self.dim() <= kMaxAclDims &&
            is_native_float(self.dtype()) && is_native_float(out_dtype) &&
@@ -141,8 +165,9 @@ Tensor reduced(const Tensor& self, DType out_dtype, std::vector<int64_t> dims, b
             TP_CHECK(d == 0 || d == -1, "reduction: dimension ", d,
                      " out of range for a 0-d tensor");
         }
-        Tensor out = empty_on({}, out_dtype, index);
-        strided_copy(out, x);
+        Tensor out = x.dtype() == out_dtype ? empty_on({}, out_dtype, index)
+                                            : cast_on_device(x, out_dtype);
+        if (x.dtype() == out_dtype) strided_copy(out, x);
         return keepdim ? out.view({1}) : out;
     }
     if (dims.empty()) {
@@ -168,10 +193,23 @@ Tensor reduced(const Tensor& self, DType out_dtype, std::vector<int64_t> dims, b
         }
     }
     Tensor out = empty_on(keep_shape, out_dtype, index);
+    if (x.numel() == 0) {
+        if (out.numel() > 0) out.zero_();
+        return keepdim ? out : out.view(final_shape);
+    }
+    // Cast narrow integer / bool inputs to the target accumulation dtype when
+    // reducing integers so aclnnReduceSum runs uniformly across all integer
+    // and boolean mask types.
+    const Tensor src =
+        (mode == ReduceMode::Sum &&
+         (x.dtype() == DType::Bool ||
+          (isIntegralType(x.dtype(), false) && x.dtype() != out_dtype)))
+            ? cast_on_device(x, out_dtype)
+            : x;
     aclDataType acl_out = ACL_DT_UNDEFINED;
     TP_CHECK(acl_dtype_of(out_dtype, &acl_out), "reduction: no device element type for the result");
     AclArgs args;
-    const AclTensorRef xr = args.tensor(x);
+    const AclTensorRef xr = args.tensor(src);
     const AclIntArrayRef dimsr = args.ints(axes);
     const AclTensorRef outr = args.tensor(out);
     const OpApi& api = mode == ReduceMode::Mean
@@ -183,7 +221,7 @@ Tensor reduced(const Tensor& self, DType out_dtype, std::vector<int64_t> dims, b
 
 Tensor sum_kernel(const Tensor& self, DType dtype) {
     const DType out = reduce_out_dtype(self, dtype);
-    if (!native_reduce(self, out, sum_api())) {
+    if (!native_sum(self, out)) {
         return cpu_fallback::Kernel<"sum", sig::sum>::call(self, dtype);
     }
     return reduced(self, out, {}, false, ReduceMode::Sum);
@@ -192,7 +230,7 @@ Tensor sum_kernel(const Tensor& self, DType dtype) {
 Tensor sum_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim,
                       DType dtype) {
     const DType out = reduce_out_dtype(self, dtype);
-    if (!native_reduce(self, out, sum_api())) {
+    if (!native_sum(self, out)) {
         return cpu_fallback::Kernel<"sum.dim_IntList", sig::sum__dim_IntList>::call(self, dim,
                                                                                    keepdim, dtype);
     }

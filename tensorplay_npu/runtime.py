@@ -565,7 +565,8 @@ def graph(
     If ``stream`` is provided, switches the current stream to ``stream`` for
     the duration of the capture and restores the previous stream on exit.
     """
-    if not isinstance(npu_graph, NPUGraph):
+    target = getattr(npu_graph, "_graph", npu_graph)
+    if not isinstance(target, NPUGraph):
         raise TypeError(
             f"npu_graph must be a tensorplay.npu.NPUGraph; got {type(npu_graph).__name__}"
         )
@@ -580,7 +581,7 @@ def graph(
         switched = False
 
     try:
-        npu_graph.capture_begin(
+        target.capture_begin(
             pool=pool,
             capture_error_mode=capture_error_mode,
             stream=capture_stream,
@@ -588,7 +589,7 @@ def graph(
         try:
             yield npu_graph
         finally:
-            npu_graph.capture_end()
+            target.capture_end()
     finally:
         if switched and previous is not None:
             set_stream(previous)

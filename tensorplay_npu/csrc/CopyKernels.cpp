@@ -121,15 +121,29 @@ void device_to_device(Tensor& self, const Tensor& src) {
         // large contiguous buffers, while SDMA stays faster for small buffers.
         constexpr size_t kAiCoreCopyThreshold = size_t(1) << 20;  // 1 MiB
         const size_t nbytes = static_cast<size_t>(self.numel()) * elementSize(self.dtype());
-        if (nbytes >= kAiCoreCopyThreshold && self.is_contiguous() && source.is_contiguous() &&
-            self.dim() <= kMaxAclDims && source.dim() <= kMaxAclDims) {
+        if (nbytes >= kAiCoreCopyThreshold && self.is_contiguous() && source.is_contiguous()) {
             static const OpApi copy_api("aclnnInplaceCopy");
-            if (copy_api.valid()) {
-                AclArgs args;
-                const AclTensorRef dst_ref = args.tensor(self);
-                const AclTensorRef src_ref = args.tensor(source);
-                copy_api.run(dst_index, dst_ref, src_ref);
-                return;
+            aclDataType dt = ACL_DT_UNDEFINED;
+            if (copy_api.valid() && acl_dtype_of(self.dtype(), &dt)) {
+                Tensor dst_v =
+                    self.dim() > kMaxAclDims
+                        ? Tensor(self.impl()->storage(), {self.numel()}, {1}, self.dtype(),
+                                 self.impl()->storage_offset())
+                        : self;
+                Tensor src_v =
+                    source.dim() > kMaxAclDims
+                        ? Tensor(source.impl()->storage(), {source.numel()}, {1}, source.dtype(),
+                                 source.impl()->storage_offset())
+                        : source;
+                try {
+                    AclArgs args;
+                    const AclTensorRef dst_ref = args.tensor(dst_v);
+                    const AclTensorRef src_ref = args.tensor(src_v);
+                    copy_api.run(dst_index, dst_ref, src_ref);
+                    return;
+                } catch (...) {
+                    // Fall through to async D2D memcpy for dtypes aclnnInplaceCopy declines.
+                }
             }
         }
         strided_copy(self, source);
@@ -198,29 +212,46 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src, bool non_blocking) {
 Tensor& fill_kernel(Tensor& self, const Scalar& value) {
     if (self.numel() == 0) return self;
     const int index = index_of(self.device());
-    // The library's zeroing launch is the cheap route here: the runtime's
-    // memset costs several times as much per call on this device, which makes
-    // a cleared tensor the slowest small operator in the set.
-    static const OpApi zero_api("aclnnInplaceZero");
-    if (self.is_contiguous() && value.isIntegral(true) && value.to<int64_t>() == 0 &&
-        zero_api.valid() && self.device().is_privateuse1()) {
-        AclArgs args;
-        const AclTensorRef selfr = args.tensor(self);
-        zero_api.run(index, selfr);
-        return self;
-    }
-    // A dense device tensor takes the value in one launch; only a strided
-    // view (which the in-place operator does not accept) needs the host
-    // staging below.
-    static const OpApi fill_api("aclnnInplaceFillScalar");
-    if (self.is_contiguous() && fill_api.valid() && self.device().is_privateuse1()) {
-        try {
-            AclArgs args;
-            const AclTensorRef selfr = args.tensor(self);
-            fill_api.run(index, selfr, args.scalar(value, self.dtype()));
+    const bool is_zero = (value.isIntegral(true) && value.to<int64_t>() == 0) ||
+                         (value.isFloatingPoint() && value.toDouble() == 0.0);
+    if (self.is_contiguous() && self.device().is_privateuse1()) {
+        // Collapse rank > kMaxAclDims contiguous tensors to 1-D views so
+        // high-rank allocations (e.g. rank-9 diagonal backward) stay on device.
+        Tensor flat =
+            self.dim() > kMaxAclDims
+                ? Tensor(self.impl()->storage(), {self.numel()}, {1}, self.dtype(),
+                         self.impl()->storage_offset())
+                : self;
+        const bool is_fp8 =
+            self.dtype() == DType::Float8_e5m2 || self.dtype() == DType::Float8_e4m3fn;
+        if (is_zero) {
+            // Fast AI Core zeroing for standard dtypes; async runtime memset for
+            // FP8 or any dtype aclnnInplaceZero declines (rank- & dtype-agnostic).
+            static const OpApi zero_api("aclnnInplaceZero");
+            if (!is_fp8 && zero_api.valid()) {
+                try {
+                    AclArgs args;
+                    const AclTensorRef selfr = args.tensor(flat);
+                    zero_api.run(index, selfr);
+                    return self;
+                } catch (...) {
+                    // Fall through to async device memset below.
+                }
+            }
+            memset_on_device(bytes_of(self), 0,
+                             static_cast<size_t>(self.numel()) * elementSize(self.dtype()), index);
             return self;
-        } catch (...) {
-            // A type the operator refuses keeps the host staging below.
+        }
+        static const OpApi fill_api("aclnnInplaceFillScalar");
+        if (!is_fp8 && fill_api.valid()) {
+            try {
+                AclArgs args;
+                const AclTensorRef selfr = args.tensor(flat);
+                fill_api.run(index, selfr, args.scalar(value, self.dtype()));
+                return self;
+            } catch (...) {
+                // A type the operator refuses keeps the host staging below.
+            }
         }
     }
     Tensor host = host_tensor(self.sizes().vec(), self.dtype());

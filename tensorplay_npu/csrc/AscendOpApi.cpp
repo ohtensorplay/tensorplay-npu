@@ -359,6 +359,8 @@ bool acl_dtype_of(DType dtype, aclDataType* data_type) {
         case DType::QUInt8: *data_type = ACL_UINT8; return true;
         case DType::QInt32: *data_type = ACL_INT32; return true;
         case DType::Bool: *data_type = ACL_BOOL; return true;
+        case DType::Float8_e5m2: *data_type = ACL_FLOAT8_E5M2; return true;
+        case DType::Float8_e4m3fn: *data_type = ACL_FLOAT8_E4M3FN; return true;
         default: return false;
     }
 }
@@ -379,31 +381,153 @@ DType binary_result_dtype(const Tensor& a, const Tensor& b) {
     return promoteTypes(a.dtype(), b.dtype());
 }
 
+bool is_fp8_dtype(DType dtype) {
+    return dtype == DType::Float8_e5m2 || dtype == DType::Float8_e4m3fn;
+}
+
+Tensor fp8_to_f32_lut(DType fp8_dt, int index) {
+    static std::mutex mu;
+    static auto* cache = new std::array<std::array<Tensor, 64>, 2>();
+    const size_t slot = fp8_dt == DType::Float8_e5m2 ? 0 : 1;
+    std::lock_guard<std::mutex> lock(mu);
+    Tensor& entry = (*cache)[slot][static_cast<size_t>(index)];
+    if (!entry.defined()) {
+        std::vector<float> host(256);
+        for (int i = 0; i < 256; ++i) {
+            const uint8_t b = static_cast<uint8_t>(i);
+            host[static_cast<size_t>(i)] =
+                fp8_dt == DType::Float8_e5m2 ? fp8e5m2_to_fp32_value(b)
+                                             : fp8e4m3fn_to_fp32_value(b);
+        }
+        Tensor dev = empty_on({256}, DType::Float32, index);
+        copy_to_device(bytes_of(dev), host.data(), host.size() * sizeof(float), index);
+        entry = std::move(dev);
+    }
+    return entry;
+}
+
+// Indexed by (static_cast<int32_t>(static_cast<int16_t>(f16_bits)) + 32768).
+Tensor f16_to_fp8_lut(DType fp8_dt, int index) {
+    static std::mutex mu;
+    static auto* cache = new std::array<std::array<Tensor, 64>, 2>();
+    const size_t slot = fp8_dt == DType::Float8_e5m2 ? 0 : 1;
+    std::lock_guard<std::mutex> lock(mu);
+    Tensor& entry = (*cache)[slot][static_cast<size_t>(index)];
+    if (!entry.defined()) {
+        std::vector<uint8_t> host(65536);
+        for (int i = -32768; i <= 32767; ++i) {
+            const uint16_t bits = static_cast<uint16_t>(static_cast<int16_t>(i));
+            const float val = static_cast<float>(Half(bits, Half::from_bits()));
+            host[static_cast<size_t>(i + 32768)] =
+                fp8_dt == DType::Float8_e5m2 ? fp8e5m2_from_fp32_value(val)
+                                             : fp8e4m3fn_from_fp32_value(val);
+        }
+        Tensor dev = empty_on({65536}, DType::UInt8, index);
+        copy_to_device(bytes_of(dev), host.data(), host.size(), index);
+        entry = std::move(dev);
+    }
+    return entry;
+}
+
+Tensor cast_fp8_on_device(const Tensor& t, DType dst_dtype) {
+    static const OpApi select_api("aclnnIndexSelect");
+    static const OpApi adds_api("aclnnAdds");
+    const int index = index_of(t.device());
+    const std::vector<int64_t> orig_sizes = t.sizes().vec();
+    const int64_t n = t.numel();
+    if (n == 0) return empty_on(orig_sizes, dst_dtype, index);
+
+    if (is_fp8_dtype(t.dtype())) {
+        Tensor dense_src = t.is_contiguous() ? t : contiguous_on_device(t);
+        Tensor u8_1d(dense_src.impl()->storage(), {n}, {1}, DType::UInt8,
+                     dense_src.impl()->storage_offset());
+        Tensor idx_i32 = cast_on_device(u8_1d, DType::Int32);
+        Tensor lut = fp8_to_f32_lut(t.dtype(), index);
+        Tensor f32_1d = empty_on({n}, DType::Float32, index);
+        {
+            AclArgs args;
+            select_api.run(index, args.tensor(lut), int64_t{0}, args.tensor(idx_i32),
+                           args.tensor(f32_1d));
+        }
+        Tensor f32(f32_1d.impl()->storage(), orig_sizes, DType::Float32);
+        return dst_dtype == DType::Float32 ? f32 : cast_on_device(f32, dst_dtype);
+    }
+
+    // Non-FP8 -> FP8 via Float16 + 64 KiB on-device LUT.
+    Tensor f16 = t.dtype() == DType::Float16 ? t : cast_on_device(t, DType::Float16);
+    Tensor dense_f16 = f16.is_contiguous() ? f16 : contiguous_on_device(f16);
+    Tensor i16_1d(dense_f16.impl()->storage(), {n}, {1}, DType::Int16,
+                  dense_f16.impl()->storage_offset());
+    Tensor i32_1d = cast_on_device(i16_1d, DType::Int32);
+    Tensor idx_1d = empty_on({n}, DType::Int32, index);
+    {
+        AclArgs args;
+        adds_api.run(index, args.tensor(i32_1d), args.scalar(Scalar(int64_t{32768}), DType::Int32),
+                     args.scalar(Scalar(int64_t{1}), DType::Int32), args.tensor(idx_1d));
+    }
+    Tensor lut = f16_to_fp8_lut(dst_dtype, index);
+    Tensor u8_out = empty_on({n}, DType::UInt8, index);
+    {
+        AclArgs args;
+        select_api.run(index, args.tensor(lut), int64_t{0}, args.tensor(idx_1d),
+                       args.tensor(u8_out));
+    }
+    return Tensor(u8_out.impl()->storage(), orig_sizes, dst_dtype);
+}
+
 Tensor cast_on_device(const Tensor& t, DType dtype) {
     if (t.dtype() == dtype) return t;
+    if (is_fp8_dtype(t.dtype()) || is_fp8_dtype(dtype)) {
+        return cast_fp8_on_device(t, dtype);
+    }
     static const OpApi api("aclnnCast");
     TP_CHECK(api.valid(), "aclnnCast is missing from the operator library");
     aclDataType target = ACL_DT_UNDEFINED;
     TP_CHECK(acl_dtype_of(dtype, &target), "no acl element type for ", dtype);
     Tensor out = empty_on(t.sizes().vec(), dtype, index_of(t.device()));
     if (out.numel() == 0) return out;
+    Tensor src_view = t;
+    Tensor out_view = out;
+    if (t.dim() > kMaxAclDims) {
+        Tensor dense_src = t.is_contiguous() ? t : contiguous_on_device(t);
+        src_view = Tensor(dense_src.impl()->storage(), {dense_src.numel()}, {1},
+                          dense_src.dtype(), dense_src.impl()->storage_offset());
+        out_view = Tensor(out.impl()->storage(), {out.numel()}, {1}, out.dtype(),
+                          out.impl()->storage_offset());
+    }
     AclArgs args;
-    const AclTensorRef self = args.tensor(t);
-    const AclTensorRef result = args.tensor(out);
+    const AclTensorRef self = args.tensor(src_view);
+    const AclTensorRef result = args.tensor(out_view);
     api.run(index_of(t.device()), self, target, result);
     return out;
 }
 
 void cast_into(const Tensor& dst, const Tensor& src) {
+    if (dst.numel() == 0) return;
+    if (is_fp8_dtype(src.dtype()) || is_fp8_dtype(dst.dtype())) {
+        Tensor converted = cast_fp8_on_device(src, dst.dtype());
+        copy_on_device(bytes_of(dst), bytes_of(converted),
+                       static_cast<size_t>(dst.numel()) * elementSize(dst.dtype()),
+                       index_of(dst.device()));
+        return;
+    }
     static const OpApi api("aclnnCast");
     TP_CHECK(api.valid(), "aclnnCast is missing from the operator library");
     aclDataType target = ACL_DT_UNDEFINED;
     TP_CHECK(acl_dtype_of(dst.dtype(), &target), "no acl element type for ", dst.dtype());
-    if (dst.numel() == 0) return;
     const int index = index_of(dst.device());
+    Tensor src_view = src;
+    Tensor dst_view = dst;
+    if ((src.dim() > kMaxAclDims || dst.dim() > kMaxAclDims) &&
+        src.is_contiguous() && dst.is_contiguous()) {
+        src_view = Tensor(src.impl()->storage(), {src.numel()}, {1}, src.dtype(),
+                          src.impl()->storage_offset());
+        dst_view = Tensor(dst.impl()->storage(), {dst.numel()}, {1}, dst.dtype(),
+                          dst.impl()->storage_offset());
+    }
     AclArgs args;
-    const AclTensorRef self = args.tensor(src);
-    const AclTensorRef result = args.tensor(dst);
+    const AclTensorRef self = args.tensor(src_view);
+    const AclTensorRef result = args.tensor(dst_view);
     api.run(index, self, target, result);
 }
 
