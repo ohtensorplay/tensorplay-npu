@@ -45,6 +45,7 @@ __all__ = [
     "library",
     "load",
     "load_custom_ops",
+    "mega_ops",
     "set_host_call_counting",
     "reset_host_call_counts",
     "host_call_counts",
@@ -252,6 +253,11 @@ def load(verbose: bool = False) -> None:
 
         _stax_npu.register_stax_npu_backend()
         _patch_optim_for_npu()
+        _patch_checkpoint_for_npu()
+
+        from . import mega_ops as _mega_ops
+
+        _mega_ops.register_mega_backend()
 
 
 def _patch_optim_for_npu() -> None:
@@ -374,6 +380,50 @@ def _patch_optim_for_npu() -> None:
     _adamw_mod.adam = _npu_adam
 
 
+def _patch_checkpoint_for_npu() -> None:
+    """Include ``npu`` in activation-checkpoint autocast state capture.
+
+    Core ``tensorplay.utils.checkpoint._capture_autocast_states`` queries
+    ``"privateuse1"``, which raises after ``rename_privateuse1_backend("npu")``.
+    """
+    import functools
+
+    import tensorplay as tp
+    from tensorplay.utils import checkpoint as _ckpt_mod
+
+    if getattr(_ckpt_mod, "_npu_autocast_patched", False):
+        return
+    _ckpt_mod._npu_autocast_patched = True
+
+    orig_capture = _ckpt_mod._capture_autocast_states
+
+    @functools.wraps(orig_capture)
+    def _npu_capture_autocast_states():
+        states = list(orig_capture())
+        if not any(entry[0] == "npu" for entry in states):
+            try:
+                avail_fn = getattr(tp.amp, "is_autocast_available", None)
+                if not callable(avail_fn) or avail_fn("npu"):
+                    cache_enabled = True
+                    try:
+                        cache_enabled = bool(tp.is_autocast_cache_enabled())
+                    except Exception:
+                        cache_enabled = True
+                    states.append(
+                        (
+                            "npu",
+                            bool(tp.is_autocast_enabled("npu")),
+                            tp.get_autocast_dtype("npu"),
+                            cache_enabled,
+                        )
+                    )
+            except Exception:
+                pass
+        return states
+
+    _ckpt_mod._capture_autocast_states = _npu_capture_autocast_states
+
+
 def set_host_call_counting(enabled: bool = True) -> None:
     """Turns per-operator counting of host-fallback calls on or off."""
     _library().tp_npu_set_host_call_counting(1 if enabled else 0)
@@ -456,7 +506,7 @@ def load_custom_ops(*paths: str, verbose: bool = False) -> list[str]:
 
 
 def __getattr__(name: str):
-    if name in ("library", "distributed", "compiler"):
+    if name in ("library", "distributed", "compiler", "mega_ops"):
         import importlib
 
         module = importlib.import_module(f"{__name__}.{name}")
