@@ -166,3 +166,37 @@ Dual-chip HCCS P2P 64 MiB copy measures **`0.367 ms` (`182.8 GB/s`)**.
 | **P36 Muon Optimizer** (`bf16`) | 26.26 | **19.19** | **1.37×** | **15.04** | **1.75×** | **76.1 / 103.9** | `0` |
 
 Note: On `P34 Hybrid Qwen4+DoRA` (`fp32`), `tensorplay-npu` matches strict-FP32 reference (`allow_hf32=False`) with exact `0.0` diff (`3.50e-6` vs CPU); eager `hybrid_dora` uses `megaTrain`'s sparse MoE routing with per-expert `nonzero()`, whereas `compile=1` lowers static MoE + ACLGraph to **9.23–10.33 ms (2.88×–3.06× faster)**.
+
+## Real 64-Layer 27.11B Hybrid Model (`Qwen3.6-27B`) 2×64 GB A3 Saturation
+
+End-to-end 6-section hardware saturation on physical dual-chip **Ascend A3
+(`Ascend910_9382`, 2×64 GB = 128 GB HBM, CANN 9.2.0)** running the real 56 GB
+BF16 `Qwen3.6-27B` checkpoint (64 layers, 3:1 Gated DeltaNet + Full Attention,
+`H=5120, I=17408, vocab=248320`, LoRA `r=32`, `217.6M` trainable params,
+`TP_NPU_ALLOC_CONF=expandable_segments:True`, `zero_torch = True`,
+**`host_call_counts() == []`** across all 6 sections):
+
+### Section 1 — Dual-Chip Physical Roofline (Head-to-Head vs `torch_npu 2.10.0.post7`)
+
+| Metric (2× Ascend A3, BF16) | `tensorplay-npu` | `torch_npu 2.10.0.post7` | Ratio |
+| --- | ---: | ---: | ---: |
+| Aggregate BF16 GEMM Peak (`attn_proj` / `square_16384`) | **677.21 TFLOPS** | 676.91 TFLOPS | **1.000×** |
+| Aggregate HBM Copy Bandwidth (256 MiB BF16) | **2,511.6 GB/s** | 2,526.7 GB/s | **0.994×** |
+| Dual-Chip HCCS P2P (`0→1` / `1→0`, 256 MiB BF16) | **202.5 / 202.8 GB/s** | — | True-async `P2PRelay` |
+
+### Sections 2–6 — Full 64-Layer `Qwen3.6-27B` Single-Run Saturation Scorecard (`host_call_counts() == []`)
+
+| Section / Workload | Config | Throughput / Latency | Speedup | Peak HBM (`dev0 + dev1`) | Telemetry / Notes |
+| --- | --- | ---: | ---: | ---: | --- |
+| **Sec 2: GDN Layer** | `L=2048` / `L=4096` fwd+bwd | **33.39 / 65.62 ms** | 1.13× vs pre-wave | — | `61.3k / 62.4k tok/s/layer` |
+| **Sec 2: Full-Attn Layer** | `L=2048` / `L=4096` fwd+bwd | **19.58 / 39.15 ms** | 1.57× (fused RMSNorm) | — | `104.6k tok/s/layer`, FlashAttn |
+| **Sec 2: LM-Head CE** | `vocab=248320, chunk=1024` | **74.25 ms** | 1.35× (in-place CE) | — | Single-buffer `fused_ce_bwd` |
+| **Sec 3: Stage-1 SFT** | `seq, gc=2, pack=2048, ga=4` | `861.6 tok/s` (`9.507 s`) | 1.00× baseline | `41.46 + 40.19 = 81.65 GB` | `MFU(6N)=20.75%` |
+| **Sec 3: Stage-1 SFT** | `1F1B, gc=1, pack=4096, ga=4` | **1,045.0 tok/s** | **1.213×** | `32.23 + 29.22 = 61.45 GB` | `MFU(6N)=25.17%`, **660.1 W** |
+| **Sec 3: Stage-1 SFT (Best)** | `1F1B, gc=2, pack=2048, ga=4` | **1,135.5 tok/s** (`7.214 s`) | **1.318×** | `54.94 + 40.26 = 95.20 GB` | **`MFU(6N)=27.35%`**, `100%` peak AICore |
+| **Sec 4: Stage-2 APO-zero** | `pair_b=1 seq` → `pair_b=2 1F1B gc=2` | `0.69` → **1.06 pairs/s** | **1.536×** | `54.67 + 40.30 = 94.98 GB` | `loss_mean=0.25717` (finite) |
+| **Sec 5: Stage-3 GSPO** | `mb=1 gc=1` → `mb=4 gc=2 fused` | `1.05` → **2.14 seq/s** (**1,093.1 tok/s**) | **2.038×** | `58.05 + 55.41 = 113.46 GB` | **88.6% of 128 GB HBM**, exact `loss=0.39998` |
+| **Sec 6: Decode `B=1`** | `ACLGraphStaticBlock` (48 GDN) | **12.6 tok/s** (`79.13 ms/step`) | **2.52×** vs eager | `27.27 + 25.88 = 53.15 GB` | `0.00e+00` graph error |
+| **Sec 6: Decode `B=8`** | `ACLGraphStaticBlock` (48 GDN) | **81.7 tok/s** (`97.92 ms/step`) | **2.13×** vs eager | `31.54 + 30.57 = 62.11 GB` | `prefill 2,656 tok/s` |
+| **Sec 6: Decode `B=16`** | `ACLGraphStaticBlock` (48 GDN) | **144.0 tok/s** (`111.12 ms/step`) | **1.85×** vs eager | `36.87 + 35.96 = 72.83 GB` | `prefill 2,880 tok/s` |
+| **Sec 6: Decode `B=24`** | `ACLGraphStaticBlock` (48 GDN) | **188.6 tok/s** (`127.25 ms/step`) | **1.52×** vs eager | `42.28 + 41.36 = 83.64 GB` | `15.0×` batch scaling |

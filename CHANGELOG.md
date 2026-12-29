@@ -8,6 +8,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **2×64 GB A3 27B Runtime, VMM & Multi-Thread Dispatch (`AscendAllocator.h/.cpp`, `AscendOpApi.h/.cpp`, `AscendRuntime.h/.cpp`, `CopyKernels.cpp`)**:
+  `8 GiB` VMM large virtual reserve with interior chunk unmap/remap,
+  `ForceDeviceGuard`, `DeferredReady` lifetime protection, per-device
+  `empty_cache_device(index)` OOM recovery, clearable workspaces reclaiming
+  `-4.74 GB/chip`, auto-detected multi-thread safe `run_atomic_mt` dispatch
+  eliminating CANN 9.2 `OpExecCache` concurrent races, and true-async per-pair
+  `P2PRelay` with `dst_ready_ev` ordering (**202.8 GB/s** dual-chip HCCS P2P).
+- **Native Gated DeltaNet (GDN), Triton-Ascend 3.6 Fused GDN & `ACLGraphStaticBlock` Decode (`QuantFusedKernels.cpp`, `FusionKernels.cpp`, `compiler/triton_gdn.py`, `compiler/runtime.py`, `_stax_npu.py`, `mega_ops.py`)**:
+  native C++ Masked Block Schur inverse + chunk-major GDN scan (**2.90× faster**,
+  `-490 MB/layer`), 4 Triton-Ascend 3.6 fused GDN kernels with zero-torch
+  specialize and unconditional multi-thread `_NpuDeviceGuard`, single-buffer
+  in-place `fused_ce_fwd_npu` / `fused_ce_bwd_inplace_npu`, and state-persistent
+  zero-copy `ACLGraphStaticBlock` auto-wired for eval GDN decode (**2.52×** at
+  `B=1`, `0.00e+00` error).
 - **Layer 0 `tensorplay.ops.mega` CANN 9.2 Native Primitives (`mega_ops.py`, `QuantFusedKernels.cpp`, `distributed.py`)**:
   native `tp_npu_paged_attention_fia_v5` (`aclnnFusedInferAttentionScoreV5`
   paged decode, **4.66× faster** than reference stack), `tp_npu_varlen_flash_attn`
@@ -48,6 +62,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Fixed `aclnnRmsNormGrad` (`NormalizationKernels.cpp`) to always allocate
+  `dgammaOut` / `rstd` in `Float32` per CANN 9.2 OpDef and registered `"npu"` in
+  `tp.nn.functional._FUSED_RMS_NORM_DEVICES` (**3.71× faster** across 256
+  RMSNorms/step on 64-layer 27B; Full-Attn layer **1.57× faster**).
+- Fixed `aclnnForeachNorm` (`ForeachKernels.cpp`) to pass `ord` scalar as
+  `Float32` per CANN 9.2 OpDef, enabling BF16/FP16 `clip_grad_norm_`.
 - Fixed BF16/FP16 `max_pool2d_with_indices_backward` / `max_pool3d_with_indices_backward`
   via on-device Float32 upcast, arbitrary-rank (`3-D`/`4-D`+) `embedding`
   lookup & backward, and `deform_conv2d` CANN 9.2 parameter packing
@@ -82,6 +102,14 @@ cryptographically sealed `tp_observability` `evidence.lock.json`
   1.49×–3.45×** (`gradaccum_ckpt fp16 3.45×`, `hybrid_dora bf16 3.06×`,
   `qlora fp32 2.75×`, `dllm bf16 2.65×`, `omni bf16 2.26×`), **20–72% lower peak
   HBM**.
+- **Real 64-Layer 27.11B (`Qwen3.6-27B`) 2×64 GB A3 6-Section Saturation (`zero_torch=True`, `host_call_counts()==[]`)**:
+  physical roofline **`677.21 TFLOPS`** (`1.000×` vs `torch_npu`), **`2,511.6 GB/s`**
+  HBM copy, **`202.8 GB/s`** HCCS P2P; Stage-1 SFT 1F1B **`1,135.5 tok/s`**
+  (`MFU(6N)=27.35%`, `1.318×`, `100%` peak AICore, `660.1 W` peak power); Stage-2
+  APO-zero **`1.06 pairs/s`** (`1.536×`, finite loss); Stage-3 GSPO **`2.14 seq/s`
+  (`1,093.1 tok/s`, `2.038×`, `113.46 / 128 GB` = 88.6% HBM)**; Batched KV-Cache
+  decode with `ACLGraphStaticBlock` **`12.6 → 81.7 → 144.0 → 188.6 tok/s`**
+  (`B=1,8,16,24`, **2.52×** at `B=1`).
 
 ## [0.2.0] - 2026-12-28
 

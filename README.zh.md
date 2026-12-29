@@ -42,21 +42,25 @@ print(y.item())
   与 `thread_local` 预分配缓存键，Eager 小算子派发超越 `torch_npu 2.10.0.post7`（**1.06×**）。
 - **原生 ACLGraph（`aclmdlRI*`）**：提供 `tp.npu.NPUGraph`、`tp.npu.graph(...)`、
   `tp.npu.MemPool` 并完整接入设备无关的 `tp.accelerator.Graph()`。
-- **VMM 可扩展虚拟内存与双芯 HCCS 直连 P2P**：支持
-  `TP_NPU_ALLOC_CONF=expandable_segments:True`（基于 CANN VMM 虚拟地址映射），并支持
-  Ascend A3 双芯 `npu:0 <-> npu:1` 直连 HCCS P2P 传输（约 171 GB/s，零 CPU 中转）。
-- **前沿 CANN 9.2 LLM / MoE 算子栈**：
+- **VMM 可扩展虚拟内存、多线程并发派发与双芯 HCCS 直连 P2P**：支持
+  `TP_NPU_ALLOC_CONF=expandable_segments:True`（8 GiB 虚拟区间、中部段释放与按卡 OOM
+  回收）、多线程安全 `run_atomic_mt` 派发与可回收工作空间（单卡释放 `4.74 GB`），以及
+  真正异步的逐对 `P2PRelay` 双芯 `npu:0 <-> npu:1` 直连 HCCS P2P 传输（**202.8 GB/s**，零 CPU 中转）。
+- **前沿 CANN 9.2 LLM、Gated DeltaNet (GDN) 与 MoE 算子栈**：
   - 单核 `aclnnFlashAttentionScore` + `aclnnFlashAttentionScoreGrad`（支持 causal、GQA、
     布尔/加性 mask、零拷贝 BSND、FP16/BF16/FP32）以及 `aclnnFusedInferAttentionScoreV5`
     解码快路径（较 `torch_npu` 快 **2.50×**）。
-  - 原生融合 `aclnnRotaryPositionEmbedding`（含 NeoX `_fused_rope_neox`）、
-    `aclnnSwiGlu`/`Grad`、`aclnnRmsNorm`（较 `F.rms_norm` 快 **4.38×**）、
-    `aclnnGroupedMatmulV5`、原生 `PhysicsKernels`（`_physics_slice_aggregate` / `_knn_search` / `_fused_ce_*`）、
-    单核多张量 **`aclnnFusedAdamw`**（较单张量提速 **9.0×**，较 `torch_npu` 快 **1.81×**），以及
+  - 原生 C++ 掩码分块 Schur 逆与 chunk-major GDN 扫描（提速 **2.90×**、每层省 `490 MB`）、
+    4 个 Triton-Ascend 3.6 融合 GDN 内核（零 `torch` 依赖、多线程设备上下文安全）、原位单缓冲分块
+    CE、单核 `aclnnRmsNorm` + `aclnnRmsNormGrad`（64 层 256 次归一化提速 **3.71×**；单算子较
+    `F.rms_norm` 快 **4.38×**）、`aclnnRotaryPositionEmbedding`（含 NeoX `_fused_rope_neox`）、
+    `aclnnSwiGlu`/`Grad`、`aclnnGroupedMatmulV5`、原生 `PhysicsKernels`、单核多张量
+    **`aclnnFusedAdamw`**（较单张量提速 **9.0×**，较 `torch_npu` 快 **1.81×**），以及
     `tp.ops.npu.{add_rms_norm, add_layer_norm, dynamic_quant, quant_matmul}`。
-- **新一代 `backend="npu"` 混合编译器（彻底移除 ONNX / ATC / pyACL 且零依赖泄漏）**：
+- **新一代 `backend="npu"` 混合编译器与 `ACLGraphStaticBlock` 解码（彻底移除 ONNX / ATC / pyACL 且零依赖泄漏）**：
   结合 **Stax Gen-3 + Triton-Ascend 3.6 算子融合** 与 **多形状 ACLGraph 图缓存**，支持推理、
-  AOTAutograd 训练、动态形状与零拷贝输出复用；`import tensorplay` 延迟加载 Triton、零 `triton`/`torch` 泄漏，
+  AOTAutograd 训练、动态形状、零拷贝输出复用与状态驻留 `ACLGraphStaticBlock` 批量解码（64 层 27B
+  `B=1` 提速 **2.52×**，`0.00e+00` 误差）；`import tensorplay` 延迟加载 Triton、零 `triton`/`torch` 泄漏，
   端到端前沿模型全线较 `torch_npu` 快 **1.07×–3.05×**（`2.9–10.0 s` 编译+运行总耗时）。
 - **Layer 0 生态自动注册（`tensorplay_npu.mega_ops`）**：
   自动向 `tensorplay.ops.mega` 注册全部 **13 个核心加速原语**
@@ -200,7 +204,27 @@ out = compiled(x, w1, w2)
 | **Omni 多模态 / Distill** (`bf16`) | 28.61 / 15.84 | **23.88 / 14.89** | **12.68 / 9.75** | **2.26× / 1.62×** | **97.9 / 123.5 MB** |
 | **GradAccum+Checkpoint (`fp16`) / Muon (`bf16`)** | 108.14 / 26.26 | **81.75 / 19.19** | **31.34 / 15.04** | **3.45× / 1.75×** | **56.5 / 54.1 MB** |
 
-完整 38 项算子表、Layer 0 `ops.mega` 封签实测、`GraphRuntime` CV 点亮及 Papers 29–36 明细见 [docs/bench.md](docs/bench.md)。
+### 真实 64 层 27.11B 混合架构模型（`Qwen3.6-27B`）双芯 128 GB A3 极限压测
+
+在物理双芯 **Ascend A3 (`2×64 GB = 128 GB HBM`)** 上运行真实 56 GB BF16 `Qwen3.6-27B`
+（64 层 3:1 Gated DeltaNet + Full Attention，`H=5120, I=17408, vocab=248320`，LoRA `r=32`，
+`TP_NPU_ALLOC_CONF=expandable_segments:True`，**`zero_torch = True`**，全部 6 个章节
+**`host_call_counts() == []` 零 CPU 回退**）：
+
+- **双芯物理 Roofline**：BF16 GEMM 聚合峰值 **`677.21 TFLOPS`**（对比 `torch_npu 676.91 TF` 达
+  **1.000×**）、HBM 拷贝 **`2,511.6 GB/s`**、双芯 HCCS P2P **`202.8 GB/s`**；
+- **Stage-1 SFT（`pack=2048/4096, ga=4`，双阶段 1F1B）**：**`1,135.5 tok/s`**
+  （`7.214 s/step`，**`MFU(6N)=27.35%`**，较顺序执行提速 **`1.318×`**，AICore 峰值 `100%`、
+  整卡功耗峰值 `660.1 W`、显存 `95.2 / 128 GB`）；
+- **Stage-2 APO-zero（`1F1B, gc=2`）**：`0.69 →` **`1.06 pairs/s`**（提速 **`1.536×`**，
+  `loss_mean=0.25717`，显存 `94.98 GB`）；
+- **Stage-3 GSPO（`mb=4, gc=2, fused_head`）**：`1.05 →` **`2.14 seq/s`**（**`1,093.1 tok/s`**，
+  提速 **`2.038×`**，`loss=0.39998` 逐位一致，显存打满 **`113.46 / 128 GB` = 88.6%**）；
+- **批量 KV-Cache 解码（`ACLGraphStaticBlock` 自动接管）**：`B=1` **`12.6 tok/s`**（`79.1 ms/step`，
+  较 Eager 提速 **2.52×**）→ `B=8` **`81.7 tok/s`** → `B=16` **`144.0 tok/s`** → `B=24`
+  **`188.6 tok/s`**（显存 `83.64 GB`）。
+
+完整 38 项算子表、Layer 0 `ops.mega` 封签实测、`GraphRuntime` CV 点亮、Papers 29–36 明细与 64 层 27B 压测表见 [docs/bench.md](docs/bench.md)。
 
 ## 版本与配套关系
 

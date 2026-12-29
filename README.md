@@ -47,28 +47,35 @@ print(y.item())
 - **Native ACLGraph (`aclmdlRI*`)**: first-class `tp.npu.NPUGraph`,
   `tp.npu.graph(...)`, `tp.npu.MemPool`, and device-agnostic
   `tp.accelerator.Graph()` with capture-aware `AscendOpApi` execution.
-- **VMM expandable segments & direct dual-chip HCCS P2P**:
-  `TP_NPU_ALLOC_CONF=expandable_segments:True` over CANN VMM
-  (`aclrtReserveMemAddress` / `aclrtMallocPhysical` / `aclrtMapMem`), plus
-  direct `npu:0 <-> npu:1` HCCS P2P transfers (~171 GB/s, zero CPU bounce).
-- **Frontier CANN 9.2 LLM & MoE kernels**:
+- **VMM expandable segments, multi-thread dispatch & direct dual-chip HCCS P2P**:
+  `TP_NPU_ALLOC_CONF=expandable_segments:True` over CANN VMM (`8 GiB` large
+  virtual ranges, interior unmap/remap, per-device OOM reclaim), multi-thread
+  host dispatch (`run_atomic_mt` + clearable workspaces reclaiming `4.74 GB/chip`),
+  and true-async per-pair `P2PRelay` direct `npu:0 <-> npu:1` HCCS P2P transfers
+  (**202.8 GB/s**, zero CPU bounce).
+- **Frontier CANN 9.2 LLM, Gated DeltaNet (GDN) & MoE kernels**:
   - Single-kernel `aclnnFlashAttentionScore` + `aclnnFlashAttentionScoreGrad`
     (causal, GQA, boolean/additive masks, zero-copy BSND, FP16/BF16/FP32) and
     `aclnnFusedInferAttentionScoreV5` decode fast path (**2.50× faster** than
     `torch_npu`).
-  - Native `aclnnRotaryPositionEmbedding` (`rotary_embedding` fwd+bwd,
-    `fused_rope`, and NeoX `_fused_rope_neox`), `aclnnSwiGlu` / `aclnnSwiGluGrad`,
-    `aclnnRmsNorm` (**4.38× faster** than `torch.nn.functional.rms_norm`),
-    `aclnnGroupedMatmulV5`, native `PhysicsKernels` (`_physics_slice_aggregate`,
-    `_knn_search`, `_fused_ce_*`), single-kernel multi-tensor
-    **`aclnnFusedAdamw`** (**9.0× faster**, **1.81× faster than `torch_npu`**),
-    and `tp.ops.npu.{add_rms_norm, add_layer_norm, dynamic_quant, quant_matmul}`.
-- **Next-gen `backend="npu"` compiler (zero ONNX / ATC / pyACL & zero import leaks)**:
+  - Native C++ Masked Block Schur inverse + chunk-major GDN scan (**2.90× faster**,
+    `-490 MB/layer`), 4 Triton-Ascend 3.6 fused GDN kernels (zero-torch specialize,
+    multi-thread device-guard safe), in-place single-buffer fused chunked CE
+    (`aclnnCrossEntropyLoss` / `_fused_ce_*`), native `aclnnRmsNorm` +
+    `aclnnRmsNormGrad` (**3.71× faster** across 256 norms/step; **4.38×** single-op),
+    `aclnnRotaryPositionEmbedding` (incl. NeoX `_fused_rope_neox`),
+    `aclnnSwiGlu`/`Grad`, `aclnnGroupedMatmulV5`, native `PhysicsKernels`,
+    single-kernel multi-tensor **`aclnnFusedAdamw`** (**9.0× faster**, **1.81×
+    faster than `torch_npu`**), and `tp.ops.npu.{add_rms_norm, add_layer_norm,
+    dynamic_quant, quant_matmul}`.
+- **Next-gen `backend="npu"` compiler & `ACLGraphStaticBlock` decode (zero ONNX / ATC / pyACL & zero import leaks)**:
   two-stage **Stax Gen-3 + Triton-Ascend 3.6 + multi-shape ACLGraph** engine
   supporting inference, AOTAutograd training, dynamic shapes, adaptive
-  zero-copy output aliasing, and lazy Triton loading (`import tensorplay` leaks
-  zero `triton` or `torch` modules) — **1.07×–3.05× faster** than `torch_npu`
-  across all frontier end-to-end models in `2.9–10.0 s` compile wall time.
+  zero-copy output aliasing, state-persistent `ACLGraphStaticBlock` batched
+  decode (`2.52×` faster at `B=1`, `0.00e+00` error on 64-layer 27B), and lazy
+  Triton loading (`import tensorplay` leaks zero `triton` or `torch` modules) —
+  **1.07×–3.05× faster** than `torch_npu` across all frontier end-to-end models
+  in `2.9–10.0 s` compile wall time.
 - **Layer 0 Ecosystem Registration (`tensorplay_npu.mega_ops`)**:
   automatically registers all **13 canonical `tensorplay.ops.mega` primitives**
   (`paged_attention`, `varlen_flash_attn`, `rms_norm`, `fused_rope`, `swiglu`,
@@ -285,7 +292,28 @@ digest `c54943a2afaf302de0e93711b908d681dce5e3af2a66f76ce812bfe93d369302`):
 | **Omni Multimodal / Distill** (`bf16`) | 28.61 / 15.84 | **23.88 / 14.89** | **12.68 / 9.75** | **2.26× / 1.62×** | **97.9 / 123.5 MB** |
 | **GradAccum+Checkpoint (`fp16`) / Muon (`bf16`)** | 108.14 / 26.26 | **81.75 / 19.19** | **31.34 / 15.04** | **3.45× / 1.75×** | **56.5 / 54.1 MB** |
 
-Full 38-workload operator table, Layer 0 `ops.mega` sealed lock results, `GraphRuntime` CV bring-up, and Papers 29–36 rows live in [docs/bench.md](docs/bench.md).
+### Real 64-Layer 27.11B Hybrid Model (`Qwen3.6-27B`) 2×64 GB A3 Saturation
+
+Full 6-section hardware saturation on real 56 GB BF16 `Qwen3.6-27B` (64 layers,
+3:1 Gated DeltaNet + Full Attention, `H=5120, I=17408, vocab=248320`, LoRA
+`r=32`, `TP_NPU_ALLOC_CONF=expandable_segments:True`, **`zero_torch = True`**,
+**`host_call_counts() == []`** across all 6 sections):
+
+- **2×A3 Physical Roofline**: **`677.21 TFLOPS`** BF16 GEMM (**1.000×** vs
+  `torch_npu 676.91 TF`), **`2,511.6 GB/s`** HBM copy, **`202.8 GB/s`** HCCS P2P.
+- **Stage-1 SFT (`pack=2048/4096, ga=4`, 2-stage 1F1B)**: **`1,135.5 tok/s`**
+  (`7.214 s/step`, **`MFU(6N)=27.35%`**, **`1.318×`** vs sequential, `100%` peak
+  AICore / `660.1 W` peak power, `95.2 GB` / `128 GB` HBM).
+- **Stage-2 APO-zero (`1F1B, gc=2`)**: `0.69 →` **`1.06 pairs/s`** (**1.536×**,
+  finite `loss_mean=0.25717`, `94.98 GB` HBM).
+- **Stage-3 GSPO (`mb=4, gc=2, fused_head`)**: `1.05 →` **`2.14 seq/s`**
+  (**`1,093.1 tok/s`**, **`2.038×`**, bit-exact `loss=0.39998`, `113.46 / 128 GB`
+  = **88.6% dual-chip HBM saturation**).
+- **Batched KV-Cache Decode (`ACLGraphStaticBlock` auto-hook)**: `B=1`
+  **`12.6 tok/s`** (`79.1 ms/step`, **2.52×** vs eager) → `B=8` **`81.7 tok/s`**
+  → `B=16` **`144.0 tok/s`** → `B=24` **`188.6 tok/s`** (`83.64 GB` HBM).
+
+Full 38-workload operator table, Layer 0 `ops.mega` sealed lock results, `GraphRuntime` CV bring-up, Papers 29–36 rows, and 64-layer 27B saturation breakdown live in [docs/bench.md](docs/bench.md).
 
 ## Repository layout
 
