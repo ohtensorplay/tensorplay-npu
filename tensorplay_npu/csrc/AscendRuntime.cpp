@@ -7,11 +7,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_set>
+#include <vector>
 #include <unistd.h>
 
 #if defined(__GLIBC__)
@@ -135,6 +140,22 @@ DeviceGuard::~DeviceGuard() {
     }
 }
 
+ForceDeviceGuard::ForceDeviceGuard(int index) : previous_(current_device()), current_(index) {
+    check_index(current_);
+    int32_t actual = -1;
+    if (aclrtGetDevice(&actual) != ACL_SUCCESS || actual != current_) {
+        TP_ACL_CHECK(aclrtSetDevice(current_));
+    }
+    thread_device() = current_;
+}
+
+ForceDeviceGuard::~ForceDeviceGuard() {
+    if (current_ != previous_) {
+        (void)aclrtSetDevice(previous_);
+        thread_device() = previous_;
+    }
+}
+
 aclrtStream default_stream(int index) {
     check_index(index);
     aclrtStream s = g_default_streams[index].load(std::memory_order_acquire);
@@ -196,6 +217,9 @@ bool stream_query(int index, aclrtStream value) {
 }
 
 void stream_synchronize(int index, aclrtStream value) {
+    if (has_pending_p2p()) [[unlikely]] {
+        wait_all_p2p_to_device(index);
+    }
     // Queued launches must reach the stream before the host waits on it.
     detail::TaskQueue::get().drain(index);
     check_index(index);
@@ -214,6 +238,9 @@ void stream_wait_event(int index, aclrtStream value, uint64_t event) {
 aclrtStream stream(int index) { return current_stream(index); }
 
 void synchronize(int index) {
+    if (has_pending_p2p()) [[unlikely]] {
+        wait_all_p2p_to_device(index);
+    }
     // Queued launches must have run before the device-level sync, otherwise
     // a host read would race the worker thread still setting the stream up.
     detail::TaskQueue::get().drain(index);
@@ -341,34 +368,409 @@ bool enable_peer_access(int device, int peer_device) {
     return false;
 }
 
+bool DeferredReady::is_complete() const noexcept {
+    if (!submitted.load(std::memory_order_acquire)) return false;
+    const uint64_t ev = event.load(std::memory_order_acquire);
+    if (ev == 0) return true;
+    aclrtEventRecordedStatus status = ACL_EVENT_RECORDED_STATUS_NOT_READY;
+    return aclrtQueryEventStatus(reinterpret_cast<aclrtEvent>(ev), &status) == ACL_SUCCESS &&
+           status == ACL_EVENT_RECORDED_STATUS_COMPLETE;
+}
+
+void DeferredReady::wait_submitted() {
+    if (submitted.load(std::memory_order_acquire)) return;
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [this] { return submitted.load(std::memory_order_acquire); });
+}
+
+void DeferredReady::wait_complete() {
+    wait_submitted();
+    const uint64_t ev = event.load(std::memory_order_acquire);
+    if (ev != 0) {
+        (void)aclrtSynchronizeEvent(reinterpret_cast<aclrtEvent>(ev));
+    }
+}
+
+DeferredReady::~DeferredReady() {
+    const uint64_t ev = event.load(std::memory_order_relaxed);
+    if (ev != 0) {
+        event_destroy(ev);
+    }
+}
+
+namespace {
+
+struct P2PTicket {
+    int src_index = 0;
+    int dst_index = 0;
+    void* dst = nullptr;
+    const void* src = nullptr;
+    const void* dst_base = nullptr;
+    size_t nbytes = 0;
+    uint64_t src_ev = 0;
+    uint64_t dst_ready_ev = 0;  // prior work on dst_stream before writing recycled dst block
+    aclrtStream p2p_stream = nullptr;
+    std::shared_ptr<DeferredReady> ready = std::make_shared<DeferredReady>();
+    // Streams on dst_index that have already queued a wait on this ticket.
+    std::vector<aclrtStream> waited_streams;
+
+    ~P2PTicket() {
+        if (src_ev != 0) event_destroy(src_ev);
+        if (dst_ready_ev != 0) event_destroy(dst_ready_ev);
+    }
+};
+
+struct P2PRelayChannel {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::shared_ptr<P2PTicket>> queue;
+    std::thread worker;
+    bool started = false;
+    int pid = 0;
+};
+
+struct PendingP2PDevice {
+    std::mutex mu;
+    std::vector<std::shared_ptr<P2PTicket>> tickets;
+    std::atomic<aclrtStream> p2p_stream{nullptr};
+    std::mutex stream_mu;
+};
+
+std::atomic<int64_t> g_active_p2p_count{0};
+
+PendingP2PDevice& pending_p2p_dev(int dst_index) {
+    static auto* table = new std::array<PendingP2PDevice, kMaxDevices>();
+    return (*table)[static_cast<size_t>(dst_index)];
+}
+
+aclrtStream get_p2p_stream(int dst_index) {
+    PendingP2PDevice& dev = pending_p2p_dev(dst_index);
+    aclrtStream s = dev.p2p_stream.load(std::memory_order_acquire);
+    if (s != nullptr) return s;
+    std::lock_guard<std::mutex> lk(dev.stream_mu);
+    s = dev.p2p_stream.load(std::memory_order_relaxed);
+    if (s == nullptr) {
+        ForceDeviceGuard guard(dst_index);
+        TP_ACL_CHECK(aclrtCreateStream(&s));
+        dev.p2p_stream.store(s, std::memory_order_release);
+    }
+    return s;
+}
+
+P2PRelayChannel& p2p_relay_channel(int src_index, int dst_index) {
+    static auto* table = new std::array<std::array<P2PRelayChannel, 8>, 8>();
+    const size_t si = static_cast<size_t>(src_index) & 7u;
+    const size_t di = static_cast<size_t>(dst_index) & 7u;
+    return (*table)[si][di];
+}
+
+void run_p2p_ticket(const std::shared_ptr<P2PTicket>& ticket) {
+    // 1. Wait for source compute stream event to finish on src_index.
+    if (ticket->src_ev != 0) {
+        ForceDeviceGuard src_guard(ticket->src_index);
+        const aclError ev_ret =
+            aclrtSynchronizeEvent(reinterpret_cast<aclrtEvent>(ticket->src_ev));
+        if (ev_ret != ACL_SUCCESS) {
+            std::fprintf(stderr, "[TP-P2P] src sync event failed: %d (%s)\n",
+                         static_cast<int>(ev_ret), aclGetRecentErrMsg());
+        }
+    }
+    // 2. Ensure any prior work on dst_stream that may have used a recycled
+    // CachingAllocator block at `dst` finishes before p2p_stream writes to it,
+    // then execute direct HCCS P2P DMA on p2p_stream and sync p2p_stream
+    // (~0.1ms for 20MB at 203 GB/s) so bytes physically land in dst HBM.
+    {
+        ForceDeviceGuard dst_guard(ticket->dst_index);
+        if (ticket->dst_ready_ev != 0) {
+            const aclError wret = aclrtStreamWaitEvent(
+                ticket->p2p_stream, reinterpret_cast<aclrtEvent>(ticket->dst_ready_ev));
+            if (wret != ACL_SUCCESS) {
+                (void)aclrtSynchronizeEvent(reinterpret_cast<aclrtEvent>(ticket->dst_ready_ev));
+            }
+        }
+        aclError ret = aclrtMemcpyAsync(ticket->dst, ticket->nbytes,
+                                        const_cast<void*>(ticket->src), ticket->nbytes,
+                                        ACL_MEMCPY_DEVICE_TO_DEVICE, ticket->p2p_stream);
+        if (ret == ACL_SUCCESS) {
+            ret = aclrtSynchronizeStream(ticket->p2p_stream);
+        }
+        if (ret != ACL_SUCCESS) {
+            (void)aclrtSynchronizeStream(ticket->p2p_stream);
+            ret = aclrtMemcpy(ticket->dst, ticket->nbytes, ticket->src, ticket->nbytes,
+                              ACL_MEMCPY_DEVICE_TO_DEVICE);
+        }
+        if (ret != ACL_SUCCESS) {
+            std::fprintf(stderr, "[TP-P2P] D2D copy %d->%d (%zu B) failed: %d (%s)\n",
+                         ticket->src_index, ticket->dst_index, ticket->nbytes,
+                         static_cast<int>(ret), aclGetRecentErrMsg());
+        }
+    }
+    // 3. Publish physical completion to waiting compute TaskQueue and CachingAllocator.
+    {
+        std::lock_guard<std::mutex> lk(ticket->ready->mu);
+        ticket->ready->submitted.store(true, std::memory_order_release);
+    }
+    ticket->ready->cv.notify_all();
+}
+
+void enqueue_p2p_relay(std::shared_ptr<P2PTicket> ticket) {
+    const int src_index = ticket->src_index;
+    const int dst_index = ticket->dst_index;
+    P2PRelayChannel& ch = p2p_relay_channel(src_index, dst_index);
+    const int cur_pid = static_cast<int>(::getpid());
+    {
+        std::lock_guard<std::mutex> lk(ch.mu);
+        if (!ch.started || ch.pid != cur_pid) {
+            ch.queue.clear();
+            ch.pid = cur_pid;
+            ch.started = true;
+            ch.worker = std::thread([&ch]() {
+                for (;;) {
+                    std::shared_ptr<P2PTicket> next;
+                    {
+                        std::unique_lock<std::mutex> wlk(ch.mu);
+                        ch.cv.wait(wlk, [&ch] { return !ch.queue.empty(); });
+                        next = std::move(ch.queue.front());
+                        ch.queue.pop_front();
+                    }
+                    run_p2p_ticket(next);
+                }
+            });
+            ch.worker.detach();
+        }
+        ch.queue.push_back(std::move(ticket));
+    }
+    ch.cv.notify_one();
+}
+
+void prune_completed_tickets_locked(PendingP2PDevice& dev) {
+    auto it = dev.tickets.begin();
+    while (it != dev.tickets.end()) {
+        if ((*it)->ready->is_complete()) {
+            it = dev.tickets.erase(it);
+            g_active_p2p_count.fetch_sub(1, std::memory_order_release);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void enqueue_stream_wait_for_ticket(int dst_index, aclrtStream dst_stream,
+                                    const std::shared_ptr<P2PTicket>& ticket) {
+    if (detail::pipeline_enabled() && !detail::is_multithread_dispatch() &&
+        !is_stream_capturing(dst_index, dst_stream)) {
+        detail::TaskQueue::get().enqueue(dst_index, [ticket, dst_index, dst_stream]() {
+            ticket->ready->wait_submitted();
+            const uint64_t ev = ticket->ready->event.load(std::memory_order_acquire);
+            if (ev != 0) {
+                ForceDeviceGuard guard(dst_index);
+                const aclError wret = aclrtStreamWaitEvent(
+                    dst_stream, reinterpret_cast<aclrtEvent>(ev));
+                if (wret != ACL_SUCCESS) {
+                    (void)aclrtSynchronizeEvent(reinterpret_cast<aclrtEvent>(ev));
+                }
+            }
+        });
+        return;
+    }
+    ticket->ready->wait_submitted();
+    const uint64_t ev = ticket->ready->event.load(std::memory_order_acquire);
+    if (ev != 0) {
+        ForceDeviceGuard guard(dst_index);
+        const aclError wret = aclrtStreamWaitEvent(
+            dst_stream, reinterpret_cast<aclrtEvent>(ev));
+        if (wret != ACL_SUCCESS) {
+            (void)aclrtSynchronizeEvent(reinterpret_cast<aclrtEvent>(ev));
+        }
+    }
+}
+
+} // namespace
+
+bool has_pending_p2p() noexcept {
+    return g_active_p2p_count.load(std::memory_order_acquire) > 0;
+}
+
+void await_pending_p2p_for_ptr(int dst_index, const void* dst_base, aclrtStream dst_stream) {
+    if (!has_pending_p2p() || dst_base == nullptr) return;
+    PendingP2PDevice& dev = pending_p2p_dev(dst_index);
+    std::vector<std::shared_ptr<P2PTicket>> to_wait;
+    {
+        std::lock_guard<std::mutex> lk(dev.mu);
+        prune_completed_tickets_locked(dev);
+        for (const auto& t : dev.tickets) {
+            if (t->dst_base != dst_base) continue;
+            auto& ws = t->waited_streams;
+            if (std::find(ws.begin(), ws.end(), dst_stream) == ws.end()) {
+                ws.push_back(dst_stream);
+                to_wait.push_back(t);
+            }
+        }
+    }
+    for (const auto& t : to_wait) {
+        enqueue_stream_wait_for_ticket(dst_index, dst_stream, t);
+    }
+}
+
+void await_pending_p2p_on_device(int dst_index, aclrtStream dst_stream) {
+    if (!has_pending_p2p()) return;
+    PendingP2PDevice& dev = pending_p2p_dev(dst_index);
+    std::vector<std::shared_ptr<P2PTicket>> to_wait;
+    {
+        std::lock_guard<std::mutex> lk(dev.mu);
+        prune_completed_tickets_locked(dev);
+        for (const auto& t : dev.tickets) {
+            auto& ws = t->waited_streams;
+            if (std::find(ws.begin(), ws.end(), dst_stream) == ws.end()) {
+                ws.push_back(dst_stream);
+                to_wait.push_back(t);
+            }
+        }
+    }
+    for (const auto& t : to_wait) {
+        t->ready->wait_submitted();
+        const uint64_t ev = t->ready->event.load(std::memory_order_acquire);
+        if (ev != 0) {
+            DeviceGuard guard(dst_index);
+            (void)aclrtStreamWaitEvent(dst_stream, reinterpret_cast<aclrtEvent>(ev));
+        }
+    }
+}
+
+void wait_all_p2p_to_device(int dst_index) {
+    if (!has_pending_p2p()) return;
+    PendingP2PDevice& dev = pending_p2p_dev(dst_index);
+    std::vector<std::shared_ptr<P2PTicket>> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(dev.mu);
+        prune_completed_tickets_locked(dev);
+        snapshot = dev.tickets;
+    }
+    for (const auto& t : snapshot) {
+        t->ready->wait_complete();
+    }
+    {
+        std::lock_guard<std::mutex> lk(dev.mu);
+        prune_completed_tickets_locked(dev);
+    }
+}
+
 void copy_between_devices(void* dst, int dst_index, const void* src, int src_index,
-                          size_t nbytes, bool non_blocking) {
+                          size_t nbytes, bool non_blocking,
+                          void* dst_base, const void* src_base) {
     if (nbytes == 0) return;
     if (dst_index == src_index) {
         copy_on_device(dst, src, nbytes, dst_index);
         return;
     }
-    flush_launches(src_index);
-    flush_launches(dst_index);
+    if (dst_base == nullptr) dst_base = dst;
+    if (src_base == nullptr) src_base = src;
 
-    // Direct P2P path (HCCS on Ascend A3): enable peer access in both
-    // directions when supported, order behind source stream, and issue direct
-    // D2D DMA without bouncing through host RAM.
-    if (enable_peer_access(dst_index, src_index)) {
-        (void)enable_peer_access(src_index, dst_index);
-        // Ensure source stream's pending writes have landed before peer DMA reads them;
-        // fast-path skip the sync when the source stream is already idle.
+    flush_launches(src_index);
+    const aclrtStream src_stream = stream(src_index);
+    if (has_pending_p2p()) [[unlikely]] {
+        // Only wait if `src_base` itself is the destination of an in-flight P2P copy
+        // onto `src_index`, avoiding false serialization with unrelated incoming P2P
+        // (e.g. backward grad arriving on npu:0 while forward activation leaves npu:0).
+        PendingP2PDevice& sdev = pending_p2p_dev(src_index);
+        std::vector<std::shared_ptr<P2PTicket>> src_tickets;
         {
-            DeviceGuard src_guard(src_index);
-            const aclrtStream src_stream = stream(src_index);
-            aclrtStreamStatus st = ACL_STREAM_STATUS_NOT_READY;
-            if (aclrtStreamQuery(src_stream, &st) != ACL_SUCCESS ||
-                st != ACL_STREAM_STATUS_COMPLETE) {
-                TP_ACL_CHECK(aclrtSynchronizeStream(src_stream));
+            std::lock_guard<std::mutex> lk(sdev.mu);
+            prune_completed_tickets_locked(sdev);
+            for (const auto& t : sdev.tickets) {
+                if (t->dst_base == src_base) src_tickets.push_back(t);
             }
         }
-        DeviceGuard dst_guard(dst_index);
+        for (const auto& t : src_tickets) {
+            t->ready->wait_submitted();
+            const uint64_t ev = t->ready->event.load(std::memory_order_acquire);
+            if (ev != 0) {
+                DeviceGuard guard(src_index);
+                (void)aclrtStreamWaitEvent(src_stream, reinterpret_cast<aclrtEvent>(ev));
+            }
+        }
+    }
+
+    // Direct P2P path (HCCS on Ascend A3): enable peer access in both
+    // directions when supported.  When non_blocking=true and src_stream is
+    // busy, offload the src_ev wait + P2P DMA onto a dedicated per-pair relay
+    // thread and p2p_stream so the host thread returns immediately without
+    // stalling 2-chip 1F1B pipelining.
+    if (enable_peer_access(dst_index, src_index)) {
+        (void)enable_peer_access(src_index, dst_index);
+        bool src_idle = false;
+        {
+            DeviceGuard src_guard(src_index);
+            aclrtStreamStatus st = ACL_STREAM_STATUS_NOT_READY;
+            src_idle = (aclrtStreamQuery(src_stream, &st) == ACL_SUCCESS &&
+                        st == ACL_STREAM_STATUS_COMPLETE);
+        }
+
         const aclrtStream dst_stream = stream(dst_index);
+        if (non_blocking && !src_idle &&
+            !is_stream_capturing(src_index, src_stream) &&
+            !is_stream_capturing(dst_index, dst_stream)) {
+            uint64_t src_ev = 0;
+            {
+                DeviceGuard src_guard(src_index);
+                src_ev = event_create(false);
+                if (src_ev != 0 &&
+                    aclrtRecordEvent(reinterpret_cast<aclrtEvent>(src_ev), src_stream) !=
+                        ACL_SUCCESS) {
+                    event_destroy(src_ev);
+                    src_ev = 0;
+                }
+            }
+            if (src_ev != 0) {
+                // Order p2p_stream after prior work on dst_stream so recycled
+                // CachingAllocator blocks cannot be overwritten out of order.
+                flush_launches(dst_index);
+                uint64_t dst_ready_ev = 0;
+                {
+                    DeviceGuard dst_guard(dst_index);
+                    aclrtStreamStatus dst_st = ACL_STREAM_STATUS_NOT_READY;
+                    if (aclrtStreamQuery(dst_stream, &dst_st) != ACL_SUCCESS ||
+                        dst_st != ACL_STREAM_STATUS_COMPLETE) {
+                        dst_ready_ev = event_create(false);
+                        if (dst_ready_ev != 0 &&
+                            aclrtRecordEvent(reinterpret_cast<aclrtEvent>(dst_ready_ev),
+                                             dst_stream) != ACL_SUCCESS) {
+                            event_destroy(dst_ready_ev);
+                            dst_ready_ev = 0;
+                        }
+                    }
+                }
+                auto ticket = std::make_shared<P2PTicket>();
+                ticket->src_index = src_index;
+                ticket->dst_index = dst_index;
+                ticket->dst = dst;
+                ticket->src = src;
+                ticket->dst_base = dst_base;
+                ticket->nbytes = nbytes;
+                ticket->src_ev = src_ev;
+                ticket->dst_ready_ev = dst_ready_ev;
+                ticket->p2p_stream = get_p2p_stream(dst_index);
+
+                record_deferred_use(src_index, const_cast<void*>(src_base), ticket->ready);
+                record_deferred_use(dst_index, dst_base, ticket->ready);
+                {
+                    PendingP2PDevice& dev = pending_p2p_dev(dst_index);
+                    std::lock_guard<std::mutex> lk(dev.mu);
+                    prune_completed_tickets_locked(dev);
+                    dev.tickets.push_back(ticket);
+                    g_active_p2p_count.fetch_add(1, std::memory_order_release);
+                }
+                enqueue_p2p_relay(std::move(ticket));
+                return;
+            }
+        }
+
+        flush_launches(dst_index);
+        if (!src_idle) {
+            DeviceGuard src_guard(src_index);
+            TP_ACL_CHECK(aclrtSynchronizeStream(src_stream));
+        }
+        DeviceGuard dst_guard(dst_index);
         const aclError ret = aclrtMemcpyAsync(dst, nbytes, const_cast<void*>(src), nbytes,
                                               ACL_MEMCPY_DEVICE_TO_DEVICE, dst_stream);
         if (ret == ACL_SUCCESS) {
@@ -385,6 +787,7 @@ void copy_between_devices(void* dst, int dst_index, const void* src, int src_ind
     }
 
     // Fallback when peer access is not available: bounce through host memory.
+    flush_launches(dst_index);
     std::unique_ptr<char[]> bounce(new char[nbytes]);
     copy_to_host(bounce.get(), src, nbytes, src_index);
     copy_to_device(dst, bounce.get(), nbytes, dst_index);
@@ -513,6 +916,9 @@ void copy_to_device(void* device_dst, const void* host_src, size_t nbytes, int i
 
 void copy_to_host(void* host_dst, const void* device_src, size_t nbytes, int index) {
     if (nbytes == 0) return;
+    if (has_pending_p2p()) [[unlikely]] {
+        wait_all_p2p_to_device(index);
+    }
     flush_launches(index);
     DeviceGuard guard(index);
     const aclrtStream s = stream(index);
@@ -534,16 +940,23 @@ void copy_to_device_async(void* device_dst, const void* host_src, size_t nbytes,
 
 void copy_to_host_async(void* host_dst, const void* device_src, size_t nbytes, int index) {
     if (nbytes == 0) return;
+    const aclrtStream s = stream(index);
+    if (has_pending_p2p()) [[unlikely]] {
+        await_pending_p2p_on_device(index, s);
+    }
     flush_launches(index);
     DeviceGuard guard(index);
     TP_ACL_CHECK(aclrtMemcpyAsync(host_dst, nbytes, const_cast<void*>(device_src), nbytes,
-                                  ACL_MEMCPY_DEVICE_TO_HOST, stream(index)));
+                                  ACL_MEMCPY_DEVICE_TO_HOST, s));
 }
 
 void copy_on_device(void* dst, const void* src, size_t nbytes, int index) {
     if (nbytes == 0) return;
     const aclrtStream s = stream(index);
     if (!is_stream_capturing(index, s)) {
+        if (has_pending_p2p()) [[unlikely]] {
+            await_pending_p2p_on_device(index, s);
+        }
         flush_launches(index);
     }
     DeviceGuard guard(index);

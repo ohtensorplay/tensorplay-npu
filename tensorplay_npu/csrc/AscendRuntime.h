@@ -3,8 +3,12 @@
 // Ascend runtime glue: error checking, per-device streams, thread-local device
 // state, direct dual-chip P2P transfers, ACLGraph capture tracking, and events.
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <utility>
 
 #include <acl/acl.h>
@@ -41,6 +45,20 @@ public:
     ~DeviceGuard();
     DeviceGuard(const DeviceGuard&) = delete;
     DeviceGuard& operator=(const DeviceGuard&) = delete;
+
+private:
+    int previous_;
+    int current_;
+};
+
+// Like DeviceGuard, but always verifies CANN's live aclrtGetDevice() so cold
+// VMM operations stay immune to external libraries calling aclrtSetDevice().
+class ForceDeviceGuard {
+public:
+    explicit ForceDeviceGuard(int index);
+    ~ForceDeviceGuard();
+    ForceDeviceGuard(const ForceDeviceGuard&) = delete;
+    ForceDeviceGuard& operator=(const ForceDeviceGuard&) = delete;
 
 private:
     int previous_;
@@ -94,11 +112,32 @@ private:
     aclmdlRICaptureMode prev_mode_ = ACL_MODEL_RI_CAPTURE_MODE_GLOBAL;
 };
 
+// Synchronization gate for an in-flight async cross-device P2P DMA so
+// CachingAllocator retains source/destination storage until the DMA lands.
+struct DeferredReady {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<bool> submitted{false};
+    std::atomic<uint64_t> event{0};
+
+    bool is_complete() const noexcept;
+    void wait_submitted();
+    void wait_complete();
+    ~DeferredReady();
+};
+
 // Direct peer-to-peer (HCCS on Ascend A3) queries and cross-device copies.
 bool can_access_peer(int device, int peer_device);
 bool enable_peer_access(int device, int peer_device);
 void copy_between_devices(void* dst, int dst_index, const void* src, int src_index,
-                          size_t nbytes, bool non_blocking = false);
+                          size_t nbytes, bool non_blocking = false,
+                          void* dst_base = nullptr, const void* src_base = nullptr);
+
+// Zero-overhead fast check and per-tensor/per-device async P2P ordering hooks.
+bool has_pending_p2p() noexcept;
+void await_pending_p2p_for_ptr(int dst_index, const void* dst_base, aclrtStream dst_stream);
+void await_pending_p2p_on_device(int dst_index, aclrtStream dst_stream);
+void wait_all_p2p_to_device(int dst_index);
 
 // Byte copies between the host and a device, ordered on the device's stream;
 // they return once the bytes have landed.

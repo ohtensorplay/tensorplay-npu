@@ -2,11 +2,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 #include "Allocator.h"
 
 namespace tensorplay {
 namespace npu {
+
+struct DeferredReady;
 
 // Identifier of a graph / private memory pool (0 = default global pool).
 using MemPoolId = uint64_t;
@@ -80,12 +83,14 @@ void reset_peak_memory_stats(int index);
 void reset_accumulated_memory_stats(int index);
 // Return every cached, unused segment (not pinned by an active MemPool) to the driver.
 void empty_cache();
+void empty_cache_device(int index);
 
 // Record that the allocation based at ``base`` is used by ``stream`` (or the
 // calling thread's current stream on ``index``).  The block is then reused
 // only after that stream's work has drained.
 void record_stream(int index, void* base);
 void record_stream_on(int index, void* base, void* stream);
+void record_deferred_use(int index, void* base, std::shared_ptr<DeferredReady> ready);
 
 // Notify the allocator that ``stream`` on ``index`` has been synchronized and
 // is about to be destroyed, so deferred frees never record events on a stale

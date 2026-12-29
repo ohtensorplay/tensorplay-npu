@@ -314,32 +314,182 @@ const ExecCacheApi& exec_cache_api() {
     return api;
 }
 
-void* workspace_for(int index, aclrtStream stream, uint64_t nbytes) {
-    struct Scratch {
-        aclrtStream stream = nullptr;
-        void* ptr = nullptr;
-        size_t size = 0;
-    };
-    thread_local std::array<std::vector<Scratch>, 64> scratch;
-    TP_CHECK(index >= 0 && index < static_cast<int>(scratch.size()), "device index ", index,
-             " out of range");
-    std::vector<Scratch>& entries = scratch[static_cast<size_t>(index)];
-    for (Scratch& entry : entries) {
-        if (entry.stream != stream) continue;
-        if (static_cast<uint64_t>(entry.size) >= nbytes) return entry.ptr;
-        // Whatever the old buffer still feeds has to drain before it is freed.
-        synchronize(index);
-        void* grown = nullptr;
-        TP_ACL_CHECK(aclrtMalloc(&grown, static_cast<size_t>(nbytes), ACL_MEM_MALLOC_HUGE_FIRST));
-        if (entry.ptr != nullptr) TP_ACL_CHECK(aclrtFree(entry.ptr));
-        entry.ptr = grown;
-        entry.size = static_cast<size_t>(nbytes);
-        return entry.ptr;
+namespace {
+
+constexpr int kWorkspaceMaxDevices = 64;
+
+struct StreamWorkspace {
+    aclrtStream stream = nullptr;
+    void* ptr = nullptr;
+    size_t size = 0;
+};
+
+struct DeviceWorkspaces {
+    std::mutex mu;
+    std::vector<StreamWorkspace> entries;
+    std::atomic<bool> has_any{false};
+};
+
+std::array<DeviceWorkspaces, kWorkspaceMaxDevices>& workspace_table() {
+    static auto* table = new std::array<DeviceWorkspaces, kWorkspaceMaxDevices>();
+    return *table;
+}
+
+} // namespace
+
+bool has_op_workspaces(int index) noexcept {
+    if (index < 0 || index >= kWorkspaceMaxDevices) return false;
+    return workspace_table()[static_cast<size_t>(index)].has_any.load(std::memory_order_acquire);
+}
+
+void release_op_workspaces(int index) {
+    if (index < 0 || index >= kWorkspaceMaxDevices) return;
+    DeviceWorkspaces& dev = workspace_table()[static_cast<size_t>(index)];
+    if (!dev.has_any.load(std::memory_order_acquire)) return;
+    std::vector<void*> to_free;
+    {
+        std::lock_guard<std::mutex> lock(dev.mu);
+        for (StreamWorkspace& entry : dev.entries) {
+            if (entry.ptr != nullptr) {
+                to_free.push_back(entry.ptr);
+                entry.ptr = nullptr;
+                entry.size = 0;
+            }
+        }
+        dev.entries.clear();
+        dev.has_any.store(false, std::memory_order_release);
     }
-    void* first = nullptr;
-    TP_ACL_CHECK(aclrtMalloc(&first, static_cast<size_t>(nbytes), ACL_MEM_MALLOC_HUGE_FIRST));
-    entries.push_back(Scratch{stream, first, static_cast<size_t>(nbytes)});
-    return first;
+    if (!to_free.empty()) {
+        DeviceGuard guard(index);
+        for (void* ptr : to_free) {
+            (void)aclrtFree(ptr);
+        }
+    }
+}
+
+void release_op_workspace_for_stream(int index, aclrtStream stream) {
+    if (index < 0 || index >= kWorkspaceMaxDevices || stream == nullptr) return;
+    DeviceWorkspaces& dev = workspace_table()[static_cast<size_t>(index)];
+    if (!dev.has_any.load(std::memory_order_acquire)) return;
+    void* to_free = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(dev.mu);
+        for (auto it = dev.entries.begin(); it != dev.entries.end(); ++it) {
+            if (it->stream == stream) {
+                to_free = it->ptr;
+                dev.entries.erase(it);
+                break;
+            }
+        }
+        bool any = false;
+        for (const StreamWorkspace& e : dev.entries) {
+            if (e.ptr != nullptr) {
+                any = true;
+                break;
+            }
+        }
+        dev.has_any.store(any, std::memory_order_release);
+    }
+    if (to_free != nullptr) {
+        DeviceGuard guard(index);
+        (void)aclrtFree(to_free);
+    }
+}
+
+void* workspace_for_fast(int index, aclrtStream stream, uint64_t nbytes) {
+    if (index < 0 || index >= kWorkspaceMaxDevices) return nullptr;
+    DeviceWorkspaces& dev = workspace_table()[static_cast<size_t>(index)];
+    const size_t need = static_cast<size_t>(nbytes);
+    std::lock_guard<std::mutex> lock(dev.mu);
+    for (const StreamWorkspace& entry : dev.entries) {
+        if (entry.stream == stream && entry.size >= need && entry.ptr != nullptr) {
+            return entry.ptr;
+        }
+    }
+    return nullptr;
+}
+
+void* workspace_for(int index, aclrtStream stream, uint64_t nbytes) {
+    TP_CHECK(index >= 0 && index < kWorkspaceMaxDevices, "device index ", index, " out of range");
+    DeviceWorkspaces& dev = workspace_table()[static_cast<size_t>(index)];
+    const size_t need = static_cast<size_t>(nbytes);
+
+    // Fast path: existing stream scratch is already large enough.
+    {
+        std::lock_guard<std::mutex> lock(dev.mu);
+        for (const StreamWorkspace& entry : dev.entries) {
+            if (entry.stream == stream && entry.size >= need && entry.ptr != nullptr) {
+                return entry.ptr;
+            }
+        }
+    }
+
+    // Slow path: drain device before freeing/growing so in-flight ops complete
+    // and we never hold both the old and new workspace buffers simultaneously.
+    synchronize(index);
+    void* old_ptr = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(dev.mu);
+        for (StreamWorkspace& entry : dev.entries) {
+            if (entry.stream == stream) {
+                if (entry.size >= need && entry.ptr != nullptr) return entry.ptr;
+                old_ptr = entry.ptr;
+                entry.ptr = nullptr;
+                entry.size = 0;
+                break;
+            }
+        }
+    }
+    if (old_ptr != nullptr) {
+        DeviceGuard guard(index);
+        (void)aclrtFree(old_ptr);
+    }
+
+    void* grown = nullptr;
+    {
+        DeviceGuard guard(index);
+        aclError status = aclrtMalloc(&grown, need, ACL_MEM_MALLOC_HUGE_FIRST);
+        if (status != ACL_SUCCESS) {
+            empty_cache_device(index);
+            grown = nullptr;
+            status = aclrtMalloc(&grown, need, ACL_MEM_MALLOC_HUGE_FIRST);
+            TP_ACL_CHECK(status);
+        }
+    }
+
+    void* superseded = nullptr;
+    void* result = grown;
+    {
+        std::lock_guard<std::mutex> lock(dev.mu);
+        StreamWorkspace* target = nullptr;
+        for (StreamWorkspace& entry : dev.entries) {
+            if (entry.stream == stream) {
+                target = &entry;
+                break;
+            }
+        }
+        if (target == nullptr) {
+            dev.entries.push_back(StreamWorkspace{stream, grown, need});
+        } else if (target->ptr != nullptr && target->size >= need) {
+            superseded = grown;
+            result = target->ptr;
+        } else {
+            // Another thread raced with a smaller buffer; keep the larger one
+            // after ensuring the smaller buffer is no longer needed.
+            if (target->ptr != nullptr) {
+                superseded = target->ptr;
+            }
+            target->ptr = grown;
+            target->size = need;
+        }
+        dev.has_any.store(true, std::memory_order_release);
+    }
+    if (superseded != nullptr) {
+        if (superseded != grown) synchronize(index);
+        DeviceGuard guard(index);
+        (void)aclrtFree(superseded);
+    }
+    return result;
 }
 
 } // namespace detail
@@ -611,6 +761,10 @@ AclTensorRef AclArgs::tensor_0d(const Tensor& t) {
     aclDataType data_type = ACL_DT_UNDEFINED;
     TP_CHECK(acl_dtype_of(t.dtype(), &data_type), "no acl element type for ", t.dtype());
     const Storage& storage = t.impl()->storage();
+    if (has_pending_p2p()) [[unlikely]] {
+        const int dev_idx = index_of(t.device());
+        await_pending_p2p_for_ptr(dev_idx, storage.data(), stream(dev_idx));
+    }
     const int64_t storage_elems = static_cast<int64_t>(storage.nbytes() / t.itemsize());
     aclTensor* created = aclCreateTensor(
         nullptr, 0, data_type, nullptr, static_cast<int64_t>(t.impl()->storage_offset()),
@@ -656,6 +810,10 @@ AclTensorRef AclArgs::make_tensor(const Tensor& t, aclFormat format) {
         }
     }
     const Storage& storage = t.impl()->storage();
+    if (has_pending_p2p()) [[unlikely]] {
+        const int dev_idx = index_of(t.device());
+        await_pending_p2p_for_ptr(dev_idx, storage.data(), stream(dev_idx));
+    }
     const int64_t storage_elems = static_cast<int64_t>(storage.nbytes() / t.itemsize());
     aclTensor* created = aclCreateTensor(
         dims, static_cast<uint64_t>(ndim), data_type, strides,

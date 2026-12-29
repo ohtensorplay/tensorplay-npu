@@ -434,8 +434,12 @@ inline void note_tensor_addrs(const ExecCacheApi& cache, A... args) {
     (note_tensor_addr(cache, args), ...);
 }
 
-// Grow-only device scratch reused by non-capturing launches on a stream.
+// Clearable per-(device, stream) device scratch reused by non-capturing launches.
+void* workspace_for_fast(int index, aclrtStream stream, uint64_t nbytes);
 void* workspace_for(int index, aclrtStream stream, uint64_t nbytes);
+bool has_op_workspaces(int index) noexcept;
+void release_op_workspaces(int index);
+void release_op_workspace_for_stream(int index, aclrtStream stream);
 
 inline const char* acl_error() {
     const char* message = aclGetRecentErrMsg();
@@ -450,6 +454,14 @@ inline void cpu_pause() noexcept {
 #else
     std::this_thread::yield();
 #endif
+}
+
+// Serializes CANN libopapi / libnnopbase OpExecCache access across concurrent
+// multi-device host threads and TaskQueue workers (leaf lock; never held across
+// stream/device synchronization, TaskQueue::wait, or allocator calls).
+inline std::mutex& opapi_mutex() {
+    static auto* mu = new std::mutex();
+    return *mu;
 }
 
 // Ultra-low-overhead per-device launch worker backed by a fixed-size ring
@@ -487,6 +499,7 @@ public:
         if (!slot.worker_started.load(std::memory_order_acquire)) [[unlikely]] {
             start_worker(slot, index);
         }
+        touch_thread_exit_drain(index);
         push_ring(slot, task);
     }
 
@@ -536,8 +549,29 @@ public:
     }
 
 private:
+    // Drain any TaskQueue slots this thread pushed to BEFORE thread exit tears
+    // down CANN libopapi's thread-local executor cache (C++ LIFO TLS teardown
+    // guarantees this runs strictly before libopapi's earlier TLS destructors).
+    struct ThreadExitDrainGuard {
+        uint64_t mask = 0;
+        ~ThreadExitDrainGuard() {
+            for (int i = 0; i < 64; ++i) {
+                if (mask & (uint64_t(1) << i)) {
+                    TaskQueue::get().wait(i);
+                }
+            }
+        }
+    };
+
+    static void touch_thread_exit_drain(int index) noexcept {
+        thread_local ThreadExitDrainGuard guard;
+        if (index >= 0 && index < 64) {
+            guard.mask |= (uint64_t(1) << index);
+        }
+    }
+
     static constexpr int kSlotCount = 64;
-    static constexpr size_t kRingCapacity = 4096;
+    static constexpr size_t kRingCapacity = 16384;
     static constexpr size_t kRingMask = kRingCapacity - 1;
     // Spin budget on aarch64 yield (~few tens of microseconds) to avoid futex
     // sleep/wake between back-to-back eager launches.
@@ -646,6 +680,7 @@ private:
 
     static void execute_task(const LaunchTask& task) {
         if (task.kind == LaunchTask::Kind::AclnnLaunch) {
+            std::lock_guard<std::mutex> op_lock(opapi_mutex());
             DeviceGuard guard(task.index);
             using Phase2 = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
             const aclnnStatus status = reinterpret_cast<Phase2>(task.execute)(
@@ -738,6 +773,49 @@ inline bool cache_workspace_enabled() {
     return enabled;
 }
 
+// Detect when >= 2 host threads dispatch NPU ops (e.g. 2-thread 1F1B).
+// Single-threaded workloads keep the lock-free TaskQueue async launch pipeline;
+// multi-threaded workloads run Phase 1 + Phase 2 atomically under opapi_mutex()
+// on the caller thread (still 100% async on the NPU stream!) so CANN libnnopbase
+// OpExecCache can never evict an executor while another thread's TaskQueue runs it.
+inline bool is_multithread_dispatch() {
+    static std::atomic<bool> multithread_seen{false};
+    if (multithread_seen.load(std::memory_order_acquire)) [[unlikely]] return true;
+
+    static std::atomic<uintptr_t> owner_tid{0};
+    thread_local const uintptr_t self_tid =
+        static_cast<uintptr_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) | 1u;
+    const uintptr_t cur = owner_tid.load(std::memory_order_relaxed);
+    if (cur == self_tid) [[likely]] return false;
+    uintptr_t expected = 0;
+    if (cur == 0 &&
+        owner_tid.compare_exchange_strong(expected, self_tid, std::memory_order_acq_rel)) {
+        return false;
+    }
+    if (expected == self_tid) return false;
+
+    static std::mutex mt_init_mu;
+    std::lock_guard<std::mutex> lk(mt_init_mu);
+    if (!multithread_seen.load(std::memory_order_relaxed)) {
+        multithread_seen.store(true, std::memory_order_release);
+        const int ndev = device_count();
+        for (int d = 0; d < ndev; ++d) {
+            TaskQueue::get().wait(d);
+        }
+    }
+    return true;
+}
+
+inline bool exec_cache_enabled_for_current_thread() {
+    static const int env_mode = [] {
+        const char* env = std::getenv("TP_NPU_EXEC_CACHE");
+        if (env == nullptr || env[0] == '\0') return -1;
+        return env[0] == '0' ? 0 : 1;
+    }();
+    if (env_mode == 0) return false;
+    return true;
+}
+
 inline uint64_t splitmix64_step(uint64_t x) noexcept {
     x += 0x9e3779b97f4a7c15ull;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
@@ -827,6 +905,10 @@ public:
     void run(int index, A... args) const {
         const aclrtStream stream = npu::stream(index);
         const bool capturing = npu::is_stream_capturing(index, stream);
+        if (!capturing && detail::is_multithread_dispatch()) [[unlikely]] {
+            run_atomic_mt(index, stream, args...);
+            return;
+        }
         const PreparedLaunch prepared = prepare_launch(index, stream, capturing, args...);
         if (!capturing && detail::pipeline_enabled()) {
             detail::OwnerBag owners;
@@ -857,6 +939,102 @@ public:
         if (prepared.capture_workspace != nullptr) {
             raw_delete(prepared.capture_workspace);
         }
+    }
+
+    // Multi-thread safe atomic Phase-1 + Phase-2 launch: executes under a single
+    // opapi_mutex() hold so CANN libnnopbase OpExecCache cannot evict/mutate an
+    // executor between workspace query and stream submission, while keeping NPU
+    // stream execution 100% asynchronous across devices.
+    template <typename... A>
+    void run_atomic_mt(int index, aclrtStream stream, A... args) const {
+        if (!detail::TaskQueue::idle(index)) {
+            detail::TaskQueue::get().drain(index);
+        }
+        const detail::ExecCacheApi& cache = detail::exec_cache_api();
+        const bool allow_ws_cache = detail::cache_workspace_enabled();
+        const bool cacheable =
+            cacheable_ && detail::exec_cache_enabled_for_current_thread() &&
+            (allow_ws_cache || !needs_workspace_.load(std::memory_order_relaxed)) &&
+            (ever_hit_.load(std::memory_order_relaxed) ||
+             cache_misses_.load(std::memory_order_relaxed) < kUnprovenMissBudget) &&
+            cache.find != nullptr && cache.init != nullptr &&
+            cache.set_key != nullptr && cache.add_tensor_addr != nullptr;
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            uint64_t workspace_size = 0;
+            aclOpExecutor* executor = nullptr;
+            void* workspace = nullptr;
+            bool need_grow = false;
+            {
+                std::lock_guard<std::mutex> op_lock(detail::opapi_mutex());
+                DeviceGuard guard(index);
+                bool cache_live = false;
+                if (cacheable) {
+                    cache.init();
+                    cache_live = true;
+                    if (cache.usable != nullptr) cache.usable(name_);
+                    std::string& cache_buf = detail::tls_cache_key_buf();
+                    cache_buf.append(name_);
+                    detail::append_args(cache_buf, args...);
+                    detail::append_arg(cache_buf, static_cast<uint64_t>(index));
+                    detail::append_arg(cache_buf,
+                                       static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stream)));
+                    detail::compact_cache_key_if_needed(cache_buf, name_);
+                    detail::note_tensor_addrs(cache, args...);
+                    cache.set_key(reinterpret_cast<const uint8_t*>(cache_buf.data()),
+                                  cache_buf.size());
+                    executor = cache.find(reinterpret_cast<const uint8_t*>(cache_buf.data()),
+                                          cache_buf.size(), &workspace_size);
+                    if (executor != nullptr && workspace_size != 0 && !allow_ws_cache) {
+                        executor = nullptr;
+                    }
+                }
+                if (cacheable) {
+                    if (executor != nullptr) {
+                        if (!ever_hit_.load(std::memory_order_relaxed)) {
+                            ever_hit_.store(true, std::memory_order_relaxed);
+                        }
+                    } else if (!ever_hit_.load(std::memory_order_relaxed)) {
+                        cache_misses_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                struct MtRelease {
+                    const detail::ExecCacheApi* cache;
+                    bool live;
+                    ~MtRelease() {
+                        if (live) cache->uninit();
+                    }
+                } release{&cache, cache_live};
+
+                if (executor == nullptr) {
+                    using Phase1 = aclnnStatus (*)(typename detail::acl_arg<A>::type..., uint64_t*,
+                                                   aclOpExecutor**);
+                    const aclnnStatus status = reinterpret_cast<Phase1>(get_workspace_)(
+                        detail::native_arg(args)..., &workspace_size, &executor);
+                    TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_,
+                             " workspace query failed: ", detail::acl_error());
+                    TP_CHECK(executor != nullptr, "aclnn ", name_, " produced no executor");
+                }
+                if (workspace_size != 0) {
+                    needs_workspace_.store(true, std::memory_order_relaxed);
+                    workspace = detail::workspace_for_fast(index, stream, workspace_size);
+                    if (workspace == nullptr) {
+                        need_grow = true;
+                    }
+                }
+                if (!need_grow) {
+                    using Phase2 = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
+                    const aclnnStatus status = reinterpret_cast<Phase2>(execute_)(
+                        workspace, workspace_size, executor, stream);
+                    TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_,
+                             " failed: ", detail::acl_error());
+                    return;
+                }
+            }
+            // Grow stream workspace outside opapi_mutex, then retry Phase 1 + Phase 2.
+            (void)detail::workspace_for(index, stream, workspace_size);
+        }
+        TP_CHECK(false, "aclnn ", name_, " failed to acquire stream workspace after retry");
     }
 
     struct PreparedLaunch {
@@ -892,7 +1070,7 @@ public:
         const detail::ExecCacheApi& cache = detail::exec_cache_api();
         const bool allow_ws_cache = detail::cache_workspace_enabled();
         const bool cacheable =
-            !capturing && cacheable_ &&
+            !capturing && cacheable_ && detail::exec_cache_enabled_for_current_thread() &&
             (allow_ws_cache || !needs_workspace_.load(std::memory_order_relaxed)) &&
             (ever_hit_.load(std::memory_order_relaxed) ||
              cache_misses_.load(std::memory_order_relaxed) < kUnprovenMissBudget) &&
@@ -900,78 +1078,82 @@ public:
             cache.set_key != nullptr && cache.add_tensor_addr != nullptr;
         uint64_t workspace_size = 0;
         aclOpExecutor* executor = nullptr;
-        bool cache_live = false;
-        std::string* cache_buf_ptr = nullptr;
-        if (cacheable) {
-            cache.init();
-            cache_live = true;
-            if (cache.usable != nullptr) cache.usable(name_);
-            std::string& cache_buf = detail::tls_cache_key_buf();
-            cache_buf_ptr = &cache_buf;
-            cache_buf.append(name_);
-            detail::append_args(cache_buf, args...);
-            detail::append_arg(cache_buf, static_cast<uint64_t>(index));
-            detail::append_arg(cache_buf,
-                               static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stream)));
-            detail::compact_cache_key_if_needed(cache_buf, name_);
-            detail::note_tensor_addrs(cache, args...);
-            cache.set_key(reinterpret_cast<const uint8_t*>(cache_buf.data()), cache_buf.size());
-            executor = cache.find(reinterpret_cast<const uint8_t*>(cache_buf.data()),
-                                  cache_buf.size(), &workspace_size);
-            if (executor != nullptr && workspace_size != 0 && !allow_ws_cache) {
-                executor = nullptr;
-            }
-        }
-        if (trace) [[unlikely]] detail::trace_now(&t_cache);
-        const bool cache_hit = executor != nullptr;
-        if (cacheable) {
-            if (cache_hit) {
-                if (!ever_hit_.load(std::memory_order_relaxed)) {
-                    ever_hit_.store(true, std::memory_order_relaxed);
+        bool cache_hit = false;
+        {
+            std::lock_guard<std::mutex> op_lock(detail::opapi_mutex());
+            bool cache_live = false;
+            std::string* cache_buf_ptr = nullptr;
+            if (cacheable) {
+                cache.init();
+                cache_live = true;
+                if (cache.usable != nullptr) cache.usable(name_);
+                std::string& cache_buf = detail::tls_cache_key_buf();
+                cache_buf_ptr = &cache_buf;
+                cache_buf.append(name_);
+                detail::append_args(cache_buf, args...);
+                detail::append_arg(cache_buf, static_cast<uint64_t>(index));
+                detail::append_arg(cache_buf,
+                                   static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stream)));
+                detail::compact_cache_key_if_needed(cache_buf, name_);
+                detail::note_tensor_addrs(cache, args...);
+                cache.set_key(reinterpret_cast<const uint8_t*>(cache_buf.data()), cache_buf.size());
+                executor = cache.find(reinterpret_cast<const uint8_t*>(cache_buf.data()),
+                                      cache_buf.size(), &workspace_size);
+                if (executor != nullptr && workspace_size != 0 && !allow_ws_cache) {
+                    executor = nullptr;
                 }
-            } else if (!ever_hit_.load(std::memory_order_relaxed)) {
-                cache_misses_.fetch_add(1, std::memory_order_relaxed);
             }
-        }
-        struct Release {
-            const detail::ExecCacheApi* cache;
-            bool live;
-            bool traced;
-            const std::string* buf;
-            ~Release() {
-                if (!live) return;
-                if (!traced) {
-                    cache->uninit();
-                } else {
-                    timespec before{}, after{};
-                    detail::trace_now(&before);
-                    cache->uninit();
-                    detail::trace_now(&after);
-                    std::fprintf(stderr, "[TPTRACE]   uninit                   %.2fus\n",
-                                 detail::trace_us(before, after));
-                    if (buf != nullptr) {
-                        uint64_t probe_ws = 0;
-                        aclOpExecutor* probe =
-                            cache->find(reinterpret_cast<const uint8_t*>(buf->data()), buf->size(),
-                                        &probe_ws);
-                        std::fprintf(stderr, "[TPTRACE]   post-uninit stored=%d probe_ws=%llu\n",
-                                     probe != nullptr ? 1 : 0,
-                                     static_cast<unsigned long long>(probe_ws));
+            if (trace) [[unlikely]] detail::trace_now(&t_cache);
+            cache_hit = executor != nullptr;
+            if (cacheable) {
+                if (cache_hit) {
+                    if (!ever_hit_.load(std::memory_order_relaxed)) {
+                        ever_hit_.store(true, std::memory_order_relaxed);
+                    }
+                } else if (!ever_hit_.load(std::memory_order_relaxed)) {
+                    cache_misses_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            struct Release {
+                const detail::ExecCacheApi* cache;
+                bool live;
+                bool traced;
+                const std::string* buf;
+                ~Release() {
+                    if (!live) return;
+                    if (!traced) {
+                        cache->uninit();
+                    } else {
+                        timespec before{}, after{};
+                        detail::trace_now(&before);
+                        cache->uninit();
+                        detail::trace_now(&after);
+                        std::fprintf(stderr, "[TPTRACE]   uninit                   %.2fus\n",
+                                     detail::trace_us(before, after));
+                        if (buf != nullptr) {
+                            uint64_t probe_ws = 0;
+                            aclOpExecutor* probe =
+                                cache->find(reinterpret_cast<const uint8_t*>(buf->data()),
+                                            buf->size(), &probe_ws);
+                            std::fprintf(stderr, "[TPTRACE]   post-uninit stored=%d probe_ws=%llu\n",
+                                         probe != nullptr ? 1 : 0,
+                                         static_cast<unsigned long long>(probe_ws));
+                        }
                     }
                 }
-            }
-        } release{&cache, cache_live, trace, trace ? cache_buf_ptr : nullptr};
+            } release{&cache, cache_live, trace, trace ? cache_buf_ptr : nullptr};
 
-        if (executor == nullptr) {
-            using Phase1 = aclnnStatus (*)(typename detail::acl_arg<A>::type..., uint64_t*,
-                                           aclOpExecutor**);
-            const aclnnStatus status = reinterpret_cast<Phase1>(get_workspace_)(
-                detail::native_arg(args)..., &workspace_size, &executor);
-            TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_,
-                     " workspace query failed: ", detail::acl_error());
-            TP_CHECK(executor != nullptr, "aclnn ", name_, " produced no executor");
+            if (executor == nullptr) {
+                using Phase1 = aclnnStatus (*)(typename detail::acl_arg<A>::type..., uint64_t*,
+                                               aclOpExecutor**);
+                const aclnnStatus status = reinterpret_cast<Phase1>(get_workspace_)(
+                    detail::native_arg(args)..., &workspace_size, &executor);
+                TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_,
+                         " workspace query failed: ", detail::acl_error());
+                TP_CHECK(executor != nullptr, "aclnn ", name_, " produced no executor");
+            }
+            if (trace) [[unlikely]] detail::trace_now(&t_phase1);
         }
-        if (trace) [[unlikely]] detail::trace_now(&t_phase1);
         if (workspace_size != 0) {
             needs_workspace_.store(true, std::memory_order_relaxed);
         }
@@ -1012,9 +1194,13 @@ public:
         timespec t_phase2{};
         if (prepared.trace) [[unlikely]] detail::trace_now(&t_phase2);
         using Phase2 = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
-        const aclnnStatus status =
-            reinterpret_cast<Phase2>(execute_)(prepared.workspace, prepared.workspace_size,
-                                               prepared.executor, stream);
+        aclnnStatus status = ACL_SUCCESS;
+        {
+            std::lock_guard<std::mutex> op_lock(detail::opapi_mutex());
+            status = reinterpret_cast<Phase2>(execute_)(prepared.workspace,
+                                                        prepared.workspace_size,
+                                                        prepared.executor, stream);
+        }
         TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_, " failed: ", detail::acl_error());
         if (prepared.trace) [[unlikely]] {
             static thread_local int printed = 0;
@@ -1049,26 +1235,29 @@ public:
         DeviceGuard guard(index);
         const detail::ExecCacheApi& cache = detail::exec_cache_api();
         const bool session = cache.init != nullptr && cache.uninit != nullptr;
-        if (session) {
-            cache.init();
-            if (cache.set_key != nullptr) cache.set_key(nullptr, 0);
-        }
-        struct EndSession {
-            const detail::ExecCacheApi* cache;
-            bool live;
-            ~EndSession() {
-                if (live) cache->uninit();
-            }
-        } end_session{&cache, session};
         uint64_t workspace_size = 0;
         aclOpExecutor* executor = nullptr;
-        using Phase1 = aclnnStatus (*)(typename detail::acl_arg<A>::type..., uint64_t*,
-                                       aclOpExecutor**);
-        aclnnStatus status = reinterpret_cast<Phase1>(get_workspace_)(
-            detail::native_arg(args)..., &workspace_size, &executor);
-        TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_,
-                 " workspace query failed: ", detail::acl_error());
-        TP_CHECK(executor != nullptr, "aclnn ", name_, " produced no executor");
+        {
+            std::lock_guard<std::mutex> op_lock(detail::opapi_mutex());
+            if (session) {
+                cache.init();
+                if (cache.set_key != nullptr) cache.set_key(nullptr, 0);
+            }
+            struct EndSession {
+                const detail::ExecCacheApi* cache;
+                bool live;
+                ~EndSession() {
+                    if (live) cache->uninit();
+                }
+            } end_session{&cache, session};
+            using Phase1 = aclnnStatus (*)(typename detail::acl_arg<A>::type..., uint64_t*,
+                                           aclOpExecutor**);
+            const aclnnStatus status = reinterpret_cast<Phase1>(get_workspace_)(
+                detail::native_arg(args)..., &workspace_size, &executor);
+            TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_,
+                     " workspace query failed: ", detail::acl_error());
+            TP_CHECK(executor != nullptr, "aclnn ", name_, " produced no executor");
+        }
         if (workspace_size != 0) {
             needs_workspace_.store(true, std::memory_order_relaxed);
         }
@@ -1076,8 +1265,13 @@ public:
                               ? nullptr
                               : detail::workspace_for(index, stream, workspace_size);
         using Phase2 = aclnnStatus (*)(void*, uint64_t, aclOpExecutor*, aclrtStream);
-        status = reinterpret_cast<Phase2>(execute_)(workspace, workspace_size, executor, stream);
-        TP_CHECK(status == ACL_SUCCESS, "aclnn ", name_, " failed: ", detail::acl_error());
+        aclnnStatus exec_status = ACL_SUCCESS;
+        {
+            std::lock_guard<std::mutex> op_lock(detail::opapi_mutex());
+            exec_status = reinterpret_cast<Phase2>(execute_)(workspace, workspace_size, executor,
+                                                             stream);
+        }
+        TP_CHECK(exec_status == ACL_SUCCESS, "aclnn ", name_, " failed: ", detail::acl_error());
         synchronize(index);
     }
 

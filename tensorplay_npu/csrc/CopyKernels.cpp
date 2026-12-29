@@ -88,7 +88,7 @@ void device_to_host(Tensor& self, const Tensor& src, bool non_blocking) {
     host_copy_into(self, to_host_dense(src));
 }
 
-void device_to_device(Tensor& self, const Tensor& src) {
+void device_to_device(Tensor& self, const Tensor& src, bool non_blocking) {
     const int dst_index = index_of(self.device());
     const int src_index = index_of(src.device());
     if (src_index != dst_index) {
@@ -105,11 +105,15 @@ void device_to_device(Tensor& self, const Tensor& src) {
         }
         const size_t nbytes = static_cast<size_t>(self.numel()) * elementSize(self.dtype());
         if (self.is_contiguous()) {
-            copy_between_devices(bytes_of(self), dst_index, bytes_of(source), src_index, nbytes);
+            copy_between_devices(bytes_of(self), dst_index, bytes_of(source), src_index, nbytes,
+                                 non_blocking, const_cast<void*>(self.impl()->storage().data()),
+                                 source.impl()->storage().data());
             return;
         }
         Tensor staging = empty_on(self.sizes().vec(), self.dtype(), dst_index);
-        copy_between_devices(bytes_of(staging), dst_index, bytes_of(source), src_index, nbytes);
+        copy_between_devices(bytes_of(staging), dst_index, bytes_of(source), src_index, nbytes,
+                             non_blocking, const_cast<void*>(staging.impl()->storage().data()),
+                             source.impl()->storage().data());
         strided_copy(self, staging);
         return;
     }
@@ -200,7 +204,7 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src, bool non_blocking) {
              "NPU copies run between NPU devices and the host, not ", src.device().toString(),
              " -> ", self.device().toString());
     if (self_npu && src_npu) {
-        device_to_device(self, src);
+        device_to_device(self, src, non_blocking);
     } else if (self_npu) {
         host_to_device(self, src, non_blocking);
     } else {
