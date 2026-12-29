@@ -92,6 +92,132 @@ def _publish_tag(callable_obj: Any, tag: str, *, is_backward: bool) -> None:
         pass
 
 
+def _fold_inference_conv_bn(
+    graph_module: Any, example_inputs: list[Any], *, is_backward: bool
+) -> int:
+    """Fold ``conv{1,2,3}d -> batch_norm(training=False)`` into a single conv in inference.
+
+    Operates strictly on the traced ``graph_module`` copy with newly allocated
+    folded weight/bias buffers so caller module parameters are never mutated.
+    """
+
+    import tensorplay as tp
+
+    if is_backward or (
+        not tp.is_inference_mode_enabled() and tp.is_grad_enabled()
+    ):
+        return 0
+    graph = getattr(graph_module, "graph", None)
+    if graph is None:
+        return 0
+
+    placeholders = list(getattr(graph, "placeholders", ()))
+    ph_values: dict[Any, Any] = {
+        node: val for node, val in zip(placeholders, example_inputs)
+    }
+
+    def _resolve_static(node: Any) -> Any:
+        if node is None:
+            return None
+        if node in ph_values:
+            val = ph_values[node]
+            return val if isinstance(val, tp.Tensor) else None
+        if getattr(node, "op", None) == "get_attr":
+            try:
+                val = graph_module._get_attr(node.target)
+                return val if isinstance(val, tp.Tensor) else None
+            except Exception:
+                return None
+        return None
+
+    folded = 0
+    for node in list(graph.nodes):
+        if node.op != "call_function":
+            continue
+        tname = str(getattr(node.target, "__name__", node.target)).lower()
+        if "batch_norm" not in tname or "backward" in tname or len(node.args) < 8:
+            continue
+        conv_node = node.args[0]
+        if getattr(conv_node, "op", None) != "call_function":
+            continue
+        cname = str(getattr(conv_node.target, "__name__", conv_node.target)).lower()
+        if cname not in (
+            "conv1d.default",
+            "conv2d.default",
+            "conv3d.default",
+            "conv1d",
+            "conv2d",
+            "conv3d",
+        ):
+            continue
+        if len(getattr(conv_node, "users", ())) != 1:
+            continue
+        training = node.args[5]
+        if training is not False:
+            continue
+        eps = node.args[7]
+        if not isinstance(eps, (int, float)):
+            continue
+        if len(conv_node.args) < 3:
+            continue
+
+        w = _resolve_static(conv_node.args[1])
+        b_conv = _resolve_static(conv_node.args[2])
+        if conv_node.args[2] is not None and b_conv is None:
+            continue
+        gamma = _resolve_static(node.args[1])
+        if node.args[1] is not None and gamma is None:
+            continue
+        beta = _resolve_static(node.args[2])
+        if node.args[2] is not None and beta is None:
+            continue
+        running_mean = _resolve_static(node.args[3])
+        running_var = _resolve_static(node.args[4])
+        if w is None or running_mean is None or running_var is None:
+            continue
+        if w.dim() not in (3, 4, 5) or running_mean.numel() != w.shape[0]:
+            continue
+
+        with tp.no_grad():
+            inv_std = tp.rsqrt(running_var.float() + float(eps))
+            scale = gamma.float() * inv_std if gamma is not None else inv_std
+            view_shape = [int(w.shape[0])] + [1] * (w.dim() - 1)
+            w_folded = (w.float() * scale.reshape(view_shape)).to(w.dtype).contiguous()
+            b_base = (
+                b_conv.float()
+                if b_conv is not None
+                else tp.zeros_like(running_mean, dtype=tp.float32)
+            )
+            b_folded = (b_base - running_mean.float()) * scale
+            if beta is not None:
+                b_folded = b_folded + beta.float()
+            b_folded = b_folded.to(w.dtype).contiguous()
+
+        w_attr = f"_npu_folded_conv_w_{folded}"
+        b_attr = f"_npu_folded_conv_b_{folded}"
+        setattr(graph_module, w_attr, w_folded)
+        setattr(graph_module, b_attr, b_folded)
+        if hasattr(graph_module, "root") and graph_module.root is not graph_module:
+            setattr(graph_module.root, w_attr, w_folded)
+            setattr(graph_module.root, b_attr, b_folded)
+
+        with graph.inserting_before(conv_node):
+            w_node = graph.create_node("get_attr", w_attr, (), {})
+            b_node = graph.create_node("get_attr", b_attr, (), {})
+
+        new_args = list(conv_node.args)
+        new_args[1] = w_node
+        new_args[2] = b_node
+        conv_node.args = tuple(new_args)
+        node.replace_all_uses_with(conv_node)
+        graph.erase_node(node)
+        folded += 1
+
+    if folded:
+        graph_module.recompile()
+    return folded
+
+
 def _backend(
     graph_module: Any,
     example_inputs: list[Any],
@@ -102,13 +228,27 @@ def _backend(
     dynamic = kwargs.get("dynamic")
     is_backward = bool(getattr(graph_module, "meta", {}).get("aot_backward", False))
 
+    # Fold Conv + BatchNorm in inference graphs before Stax / ACLGraph capture
+    # so ResNet/CNN serving eliminates redundant BatchNorm launches and HBM I/O.
+    if settings.fusion and not is_backward:
+        try:
+            _fold_inference_conv_bn(
+                graph_module, example_inputs, is_backward=is_backward
+            )
+        except Exception:
+            log.debug("inference conv+bn folding skipped", exc_info=True)
+
     # Stage 1: Stax Gen-3 Triton-Ascend fusion (unless eager-graph mode or
     # large static-shape model graph under reduce-overhead where native CANN
     # 9.2 AscendC aclnn + ACLGraph beats CUDA-shaped Triton codegen).
     used_stax = False
     compiled: Callable[..., Any] = graph_module
     use_stax = settings.use_stax
-    if use_stax and settings.mode == "reduce-overhead" and settings.use_aclgraph:
+    if (
+        use_stax
+        and settings.mode in ("default", "reduce-overhead")
+        and settings.use_aclgraph
+    ):
         from .. import _stax_npu
 
         if _stax_npu._should_use_native_aclgraph_fastpath(

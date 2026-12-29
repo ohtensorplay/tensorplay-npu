@@ -1161,13 +1161,18 @@ def _should_use_native_aclgraph_fastpath(
         return False
     call_nodes = 0
     has_heavy_aclnn = False
+    has_conv = False
     for node in graph.nodes:
         if node.op in ("call_function", "call_method"):
             call_nodes += 1
-            if not has_heavy_aclnn:
-                tname = str(getattr(node.target, "__name__", node.target)).lower()
-                if any(h in tname for h in _HEAVY_ACLNN_HINTS):
-                    has_heavy_aclnn = True
+            tname = str(getattr(node.target, "__name__", node.target)).lower()
+            if not has_conv and "conv" in tname:
+                has_conv = True
+                has_heavy_aclnn = True
+            elif not has_heavy_aclnn and any(h in tname for h in _HEAVY_ACLNN_HINTS):
+                has_heavy_aclnn = True
+    if has_conv and call_nodes >= 2:
+        return True
     min_nodes = int(os.environ.get("TP_NPU_NATIVE_ACLGRAPH_MIN_NODES", "20"))
     return has_heavy_aclnn and call_nodes >= min_nodes
 

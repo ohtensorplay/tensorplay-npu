@@ -258,10 +258,14 @@ def aclgraph_skip_reason(
     return None
 
 
-def _layout_signature(args: Sequence[Any]) -> tuple[Any, ...]:
+def _layout_signature(
+    args: Sequence[Any], live_positions: tuple[int, ...] | None = None
+) -> tuple[Any, ...]:
     sig: list[Any] = []
     append = sig.append
-    for arg in args:
+    indices = range(len(args)) if live_positions is None else live_positions
+    for idx in indices:
+        arg = args[idx]
         if _is_tensor(arg):
             append((tuple(arg.shape), tuple(arg.stride()), arg.dtype, arg.device))
         else:
@@ -362,6 +366,11 @@ class _GraphEntry:
         "staged_positions",
         "unstaged_checks",
         "staged_pairs",
+        "n_args",
+        "fast_unstaged",
+        "fast_unstaged_weak",
+        "fast_staged",
+        "fast_scalars",
         "clone_positions",
         "last_aliases",
         "single_output",
@@ -381,6 +390,12 @@ class _GraphEntry:
         single_output: bool,
         output_type: type,
         clone_positions: set[int] | None = None,
+        *,
+        n_args: int = 0,
+        fast_unstaged: tuple[tuple[int, Any, int, Any], ...] = (),
+        fast_unstaged_weak: tuple[tuple[int, int, Any, Any, Any, Any], ...] = (),
+        fast_staged: tuple[tuple[int, Any, Any, Any, Any, Any], ...] = (),
+        fast_scalars: tuple[tuple[int, type, Any], ...] = (),
     ) -> None:
         self.signature = signature
         self.graph = graph
@@ -397,6 +412,11 @@ class _GraphEntry:
         self.staged_pairs = tuple(
             (pos, static_inputs[pos]) for pos in sorted(staged_positions)
         )
+        self.n_args = n_args
+        self.fast_unstaged = fast_unstaged
+        self.fast_unstaged_weak = fast_unstaged_weak
+        self.fast_staged = fast_staged
+        self.fast_scalars = fast_scalars
         self.clone_positions: set[int] = (
             set(clone_positions) if clone_positions is not None else set()
         )
@@ -407,6 +427,10 @@ class _GraphEntry:
 
     def reset(self) -> None:
         self.last_aliases = []
+        self.fast_unstaged = ()
+        self.fast_unstaged_weak = ()
+        self.fast_staged = ()
+        self.fast_scalars = ()
         self.static_inputs = []
         self.static_outputs = []
         reset_fn = getattr(self.graph, "reset", None)
@@ -469,6 +493,8 @@ class ACLGraphManager:
         staged_positions: frozenset[int] = frozenset(),
         warmup_on_copies: bool = False,
         clone_positions: set[int] | None = None,
+        live_positions: tuple[int, ...] | None = None,
+        retain_unstaged_identity: bool = False,
     ) -> _GraphEntry:
         tp = _tp()
         with self._lock:
@@ -484,13 +510,18 @@ class ACLGraphManager:
                 _, evicted = self._entries.popitem(last=False)
                 evicted.reset()
 
+            live_set = (
+                frozenset(live_positions)
+                if live_positions is not None
+                else frozenset(range(len(args)))
+            )
             tensor_positions = tuple(
-                idx for idx, arg in enumerate(args) if _is_tensor(arg)
+                idx for idx in sorted(live_set) if _is_tensor(args[idx])
             )
             static_inputs: list[Any] = []
             actual_staged: set[int] = set()
             for idx, arg in enumerate(args):
-                if idx in staged_positions and _is_tensor(arg):
+                if idx in staged_positions and idx in live_set and _is_tensor(arg):
                     buf = _stage_tensor(arg)
                     if buf is not None:
                         static_inputs.append(buf)
@@ -560,9 +591,30 @@ class ACLGraphManager:
             input_ptrs = tuple(
                 int(static_inputs[pos].data_ptr()) for pos in tensor_positions
             )
-            # Only retain graph-owned staged buffers; holding strong references
-            # to unstaged caller inputs (e.g. forward's saved activations passed
-            # into backward) would artificially pin their refcounts and VRAM.
+            # Build single-pass fast-replay metadata. For forward/inference
+            # regions, unstaged inputs are static weights/buffers whose Python
+            # identity rarely changes; for backward regions, avoid strong refs
+            # to caller activations so forward's alias refcounts stay accurate.
+            fast_unstaged_list: list[tuple[int, Any, int, Any]] = []
+            fast_unstaged_weak_list: list[tuple[int, int, Any, Any, Any, Any]] = []
+            fast_staged_list: list[tuple[int, Any, Any, Any, Any, Any]] = []
+            for pos, ptr in zip(tensor_positions, input_ptrs):
+                t = static_inputs[pos]
+                if pos in staged_frozen:
+                    fast_staged_list.append(
+                        (pos, t, t.shape, t.stride(), t.dtype, t.device)
+                    )
+                elif retain_unstaged_identity:
+                    fast_unstaged_list.append((pos, t, ptr, t.shape))
+                else:
+                    fast_unstaged_weak_list.append(
+                        (pos, ptr, t.shape, t.stride(), t.dtype, t.device)
+                    )
+            fast_scalars = tuple(
+                (idx, type(args[idx]), args[idx])
+                for idx in sorted(live_set)
+                if not _is_tensor(args[idx])
+            )
             kept_inputs = [
                 (buf if idx in staged_frozen else None)
                 for idx, buf in enumerate(static_inputs)
@@ -578,10 +630,113 @@ class ACLGraphManager:
                 single_output=single_output,
                 output_type=output_type,
                 clone_positions=clone_positions,
+                n_args=len(args),
+                fast_unstaged=tuple(fast_unstaged_list),
+                fast_unstaged_weak=tuple(fast_unstaged_weak_list),
+                fast_staged=tuple(fast_staged_list),
+                fast_scalars=fast_scalars,
             )
             self._entries[signature] = entry
             self.captures += 1
             return entry
+
+    def replay_fast(
+        self,
+        entry: _GraphEntry,
+        args: Sequence[Any],
+        *,
+        clone_outputs: bool = True,
+    ) -> tuple[bool, Any]:
+        """Single-pass layout+pointer validation and ACLGraph replay.
+
+        Returns ``(True, outputs)`` on a steady-state hit, or ``(False, None)``
+        when layout/shape/scalar metadata changed and the caller should fall
+        back to signature lookup.  Raises ``ACLGraphInputDrift`` on pure
+        address drift or ``_ACLGraphOutputAliased`` when a prior output is live.
+        """
+
+        if len(args) != entry.n_args:
+            return False, None
+
+        for pos, expected_type, expected_val in entry.fast_scalars:
+            a = args[pos]
+            if type(a) is not expected_type or a != expected_val:
+                return False, None
+
+        moved: list[int] | None = None
+        for pos, obj, recorded_ptr, shp in entry.fast_unstaged:
+            a = args[pos]
+            if a is obj:
+                if int(a.data_ptr()) != recorded_ptr:
+                    if moved is None:
+                        moved = [pos]
+                    else:
+                        moved.append(pos)
+                elif a.shape != shp:
+                    return False, None
+            else:
+                if not _is_tensor(a) or a.shape != shp:
+                    return False, None
+                if int(a.data_ptr()) != recorded_ptr:
+                    if moved is None:
+                        moved = [pos]
+                    else:
+                        moved.append(pos)
+
+        for pos, recorded_ptr, shp, st, dt, dev in entry.fast_unstaged_weak:
+            a = args[pos]
+            if (
+                not _is_tensor(a)
+                or a.shape != shp
+                or a.stride() != st
+                or a.dtype != dt
+                or a.device != dev
+            ):
+                return False, None
+            if int(a.data_ptr()) != recorded_ptr:
+                if moved is None:
+                    moved = [pos]
+                else:
+                    moved.append(pos)
+
+        for pos, _static_buf, shp, st, dt, dev in entry.fast_staged:
+            a = args[pos]
+            if (
+                not _is_tensor(a)
+                or a.shape != shp
+                or a.stride() != st
+                or a.dtype != dt
+                or a.device != dev
+            ):
+                return False, None
+
+        if moved is not None:
+            raise ACLGraphInputDrift(
+                f"input tensor(s) moved at position(s) {moved}", moved
+            )
+
+        if clone_outputs and entry.last_aliases:
+            aliases = entry.last_aliases
+            live: list[int] = []
+            for idx in range(len(aliases)):
+                if aliases[idx] is not None and sys.getrefcount(aliases[idx]) > 2:
+                    live.append(idx)
+            entry.last_aliases = [None] * len(aliases)
+            if live:
+                entry.clone_positions.update(live)
+                raise _ACLGraphOutputAliased(live)
+
+        for pos, static_buf, _shp, _st, _dt, _dev in entry.fast_staged:
+            static_buf.copy_(args[pos])
+
+        entry.graph.replay()
+        entry.replays += 1
+        self.replays += 1
+
+        outputs = _materialize_outputs(entry, clone_outputs=clone_outputs)
+        if entry.single_output:
+            return True, outputs[0]
+        return True, entry.output_type(outputs)
 
     def replay(
         self,
@@ -700,15 +855,34 @@ class ACLGraphRunner:
         self._staged_by_sig: dict[tuple[Any, ...], frozenset[int]] = {}
         self._promotions_by_sig: dict[tuple[Any, ...], int] = {}
         self._drift_counts_by_sig: dict[tuple[Any, ...], dict[int, int]] = {}
+        self._live_positions: tuple[int, ...] | None = self._compute_live_positions(
+            graph_module, len(example_inputs)
+        )
         self._initial_staged: frozenset[int] = self._compute_initial_staged(
             graph_module, example_inputs
         )
         self._fallback = False
         self._fallback_count = 0
-        # Steady-state fast path: remember the last replayed entry and its
-        # layout signature (without holding strong refs to caller tensors!).
+        # Steady-state fast path: remember the last replayed entry for
+        # single-pass validation without rebuilding layout tuples.
         self._last_entry: _GraphEntry | None = None
-        self._last_sig: tuple[Any, ...] | None = None
+
+    @staticmethod
+    def _compute_live_positions(
+        graph_module: Any, n_inputs: int
+    ) -> tuple[int, ...] | None:
+        graph = getattr(graph_module, "graph", None)
+        if graph is None:
+            return None
+        placeholders = list(getattr(graph, "placeholders", ()))
+        if len(placeholders) != n_inputs or not placeholders:
+            return None
+        live = tuple(
+            idx
+            for idx, node in enumerate(placeholders)
+            if len(getattr(node, "users", ())) > 0
+        )
+        return live if len(live) < n_inputs else None
 
     def _compute_initial_staged(
         self, graph_module: Any, example_inputs: Sequence[Any]
@@ -727,13 +901,18 @@ class ACLGraphRunner:
 
         if self._mutates_inputs:
             return frozenset()
+        live_set = (
+            frozenset(self._live_positions)
+            if self._live_positions is not None
+            else frozenset(range(len(example_inputs)))
+        )
         staged: set[int] = set()
         if self._is_backward:
             graph = getattr(graph_module, "graph", None)
             if graph is not None:
                 placeholders = list(getattr(graph, "placeholders", ()))
                 for idx, (node, val) in enumerate(zip(placeholders, example_inputs)):
-                    if not _is_tensor(val):
+                    if idx not in live_set or not _is_tensor(val):
                         continue
                     name = str(getattr(node, "name", "")).lower()
                     if name.startswith("tangent") or name.startswith("grad_"):
@@ -741,40 +920,23 @@ class ACLGraphRunner:
             return frozenset(staged)
 
         has_params = any(
-            _is_tensor(x) and getattr(x, "requires_grad", False)
-            for x in example_inputs
+            idx in live_set and _is_tensor(x) and getattr(x, "requires_grad", False)
+            for idx, x in enumerate(example_inputs)
         )
         if has_params:
-            for idx, val in enumerate(example_inputs):
-                if _is_tensor(val) and not getattr(val, "requires_grad", False):
-                    staged.add(idx)
+            non_grad = [
+                idx
+                for idx, val in enumerate(example_inputs)
+                if idx in live_set
+                and _is_tensor(val)
+                and not getattr(val, "requires_grad", False)
+            ]
+            # Avoid pre-staging large static module buffer sets (e.g. dozens of
+            # BatchNorm running_mean/running_var buffers in eval() models); let
+            # drift promotion stage only the per-step inputs that actually move.
+            if len(non_grad) <= 12:
+                staged.update(non_grad)
         return frozenset(staged)
-
-    def _remember_fast(self, entry: _GraphEntry, args: Sequence[Any]) -> None:
-        self._last_entry = entry
-        self._last_sig = entry.signature
-
-    def _try_fast_entry(self, args: Sequence[Any]) -> _GraphEntry | None:
-        entry = self._last_entry
-        if entry is None or self._last_sig is None:
-            return None
-        sig = self._last_sig
-        if len(args) != len(sig):
-            return None
-        for arg, item in zip(args, sig):
-            if _is_tensor(arg):
-                if (
-                    item[0] == "scalar"
-                    or tuple(arg.shape) != item[0]
-                    or tuple(arg.stride()) != item[1]
-                    or arg.dtype != item[2]
-                    or arg.device != item[3]
-                ):
-                    return None
-            else:
-                if item[0] != "scalar" or item[1] != type(arg).__name__ or item[2] != arg:
-                    return None
-        return entry
 
     def _can_use_graph(self, args: Sequence[Any]) -> bool:
         if self._fallback:
@@ -801,6 +963,8 @@ class ACLGraphRunner:
                 args,
                 staged_positions=staged,
                 warmup_on_copies=self._mutates_inputs,
+                live_positions=self._live_positions,
+                retain_unstaged_identity=not self._is_backward,
             )
         except Exception as exc:
             if self._settings.pass_through_build_failures:
@@ -813,7 +977,7 @@ class ACLGraphRunner:
             self._fallback_count += 1
             return self._compiled(*args)
 
-        self._remember_fast(entry, args)
+        self._last_entry = entry
         outputs = _materialize_outputs(
             entry, clone_outputs=self._settings.clone_outputs
         )
@@ -826,10 +990,18 @@ class ACLGraphRunner:
             self._fallback_count += 1
             return self._compiled(*args)
 
-        entry = self._try_fast_entry(args)
+        entry = self._last_entry
         signature: tuple[Any, ...] | None = None
-        if entry is None:
-            signature = _layout_signature(args)
+        try:
+            if entry is not None:
+                matched, out = self._manager.replay_fast(
+                    entry, args, clone_outputs=self._settings.clone_outputs
+                )
+                if matched:
+                    return out
+                entry = None
+
+            signature = _layout_signature(args, self._live_positions)
             entry = self._manager.get(signature)
             if entry is None:
                 staged = self._staged_by_sig.get(signature)
@@ -839,12 +1011,10 @@ class ACLGraphRunner:
                         self._staged_by_sig[signature] = staged
                 return self._capture_and_return(signature, args, staged)
 
-        try:
             out = self._manager.replay(
                 entry, args, clone_outputs=self._settings.clone_outputs
             )
-            if self._last_entry is not entry:
-                self._remember_fast(entry, args)
+            self._last_entry = entry
             return out
         except _ACLGraphOutputAliased:
             # Caller still holds an output from the previous replay; run the
@@ -857,6 +1027,7 @@ class ACLGraphRunner:
                 self._fallback_count += 1
                 return self._compiled(*args)
             if signature is None:
+                assert entry is not None
                 signature = entry.signature
             prev_staged = self._staged_by_sig.get(signature, frozenset())
             promotions = self._promotions_by_sig.get(signature, 0)
@@ -864,17 +1035,15 @@ class ACLGraphRunner:
             for pos in drift.positions:
                 counts[pos] = counts.get(pos, 0) + 1
             if promotions >= _PROMOTION_LIMIT:
-                # Stage all tensor inputs for this layout once drift is pervasive.
+                # Stage all live tensor inputs for this layout once drift is pervasive.
+                assert entry is not None
                 new_staged = frozenset(entry.tensor_positions)
             elif (
                 promotions == 0
                 and self._is_backward
                 and len(drift.positions) > 8
             ):
-                # First-time bulk drift in backward typically happens once when
-                # forward re-captures its static output pool. Re-bind all saved
-                # activations directly (zero-copy) while staging position 0 if
-                # it drifted (fresh per-step grad_output tangent).
+                assert entry is not None
                 tangent_stage = (
                     frozenset({0})
                     if 0 in drift.positions and 0 in entry.tensor_positions
@@ -913,7 +1082,6 @@ class ACLGraphRunner:
 
     def clear(self) -> None:
         self._last_entry = None
-        self._last_sig = None
         self._manager.clear()
         self._staged_by_sig.clear()
         self._promotions_by_sig.clear()

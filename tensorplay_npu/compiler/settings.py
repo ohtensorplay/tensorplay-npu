@@ -27,7 +27,7 @@ _MODE_PRESETS: dict[str, dict[str, Any]] = {
         "max_autotune": False,
         "coordinate_descent_tuning": False,
         "fusion": True,
-        "warmup_iters": 2,
+        "warmup_iters": 1,
     },
     "max-autotune": {
         "use_stax": True,
@@ -119,7 +119,7 @@ class CompilationSettings:
     #: Maximum distinct input shape/layout entries cached per region.
     max_graph_entries: int = 16
     #: Warmup runs on the capture stream before ``capture_begin``.
-    warmup_iters: int = 2
+    warmup_iters: int = 1
     #: Clone captured graph outputs on replay so callers never observe aliasing.
     clone_outputs: bool = True
     #: ACLGraph capture error mode: ``"thread_local"``, ``"global"``, ``"relaxed"``.
