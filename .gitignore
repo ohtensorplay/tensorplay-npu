@@ -13,6 +13,7 @@ refs/
 .atomcode/
 tmp/
 device-acceptance/
+runs/
 
 # mkdocs output
 site/

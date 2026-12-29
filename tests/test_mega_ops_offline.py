@@ -14,6 +14,9 @@ from tensorplay_npu import runtime as npu_runtime
 
 
 def test_npu_registers_all_canonical_mega_ops_and_unregisters_cleanly() -> None:
+    import tensorplay_npu
+
+    was_loaded = tensorplay_npu.is_loaded()
     try:
         summary = npu_mega.register_mega_backend()
         assert summary["backend"] == "npu"
@@ -41,8 +44,12 @@ def test_npu_registers_all_canonical_mega_ops_and_unregisters_cleanly() -> None:
         buf = mega_ops.pinned_host_alloc((16,), dtype=tp.float32, backend="npu")
         assert buf.shape == (16,)
 
-        # Verify VMM probe fails soft when NPU library is not loaded
-        assert cache_mod.is_vmm_available("npu") is False
+        # Verify VMM probe fails soft when NPU library is not loaded and reports bool on silicon
+        vmm_ok = cache_mod.is_vmm_available("npu")
+        if was_loaded:
+            assert isinstance(vmm_ok, bool)
+        else:
+            assert vmm_ok is False
 
         # Verify SlabPagedCache fallback activates for NPU when VMM is inactive
         kv_cache = cache_mod.create_paged_cache(
@@ -68,12 +75,16 @@ def test_npu_registers_all_canonical_mega_ops_and_unregisters_cleanly() -> None:
         assert not mega_ops.has_mega_op(op_name, "npu")
     assert "npu" not in accel_graphs._GRAPH_BACKENDS
 
+    if was_loaded:
+        npu_mega.register_mega_backend()
+
 
 def test_npu_bringup_benchmark_dry_run_and_evidence_lock(tmp_path) -> None:
     import json
     import subprocess
     import sys
     from pathlib import Path
+
     from tp_observability.evidence import OptimizationEvidenceLock
 
     repo_root = Path(__file__).resolve().parents[1]

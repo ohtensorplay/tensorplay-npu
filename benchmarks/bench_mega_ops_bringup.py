@@ -85,43 +85,57 @@ def _run_case(
     if name == "rms_norm":
         x = tp.randn(8, 128, 1024, dtype=dtype, device=device)
         w = tp.ones(1024, dtype=dtype, device=device)
-        fn = lambda: mega_ops.rms_norm(x, weight=w, eps=1e-6, backend=backend_override)
+
+        def fn():
+            return mega_ops.rms_norm(x, weight=w, eps=1e-6, backend=backend_override)
     elif name == "swiglu":
         x = tp.randn(8, 128, 2048, dtype=dtype, device=device)
-        fn = lambda: mega_ops.swiglu(x, backend=backend_override)
+
+        def fn():
+            return mega_ops.swiglu(x, backend=backend_override)
     elif name == "fused_rope":
         q = tp.randn(2, 8, 64, 64, dtype=dtype, device=device)
         k = tp.randn(2, 8, 64, 64, dtype=dtype, device=device)
         cos = tp.ones(64, 32, dtype=dtype, device=device)
         sin = tp.zeros(64, 32, dtype=dtype, device=device)
-        fn = lambda: mega_ops.fused_rope(q, k, cos, sin, backend=backend_override)
+
+        def fn():
+            return mega_ops.fused_rope(q, k, cos, sin, backend=backend_override)
     elif name == "paged_attention":
         q = tp.randn(2, 8, 1, 64, dtype=dtype, device=device)
         k_cache = tp.randn(16, 16, 2, 64, dtype=dtype, device=device)
         v_cache = tp.randn(16, 16, 2, 64, dtype=dtype, device=device)
         block_table = tp.tensor([[0, 1, 2, 3], [4, 5, 6, 7]], dtype=tp.int32, device=device)
         seqused_k = tp.tensor([64, 48], dtype=tp.int32, device=device)
-        fn = lambda: mega_ops.paged_attention(
-            q, k_cache, v_cache, block_table, seqused_k, backend=backend_override
-        )
+
+        def fn():
+            return mega_ops.paged_attention(
+                q, k_cache, v_cache, block_table, seqused_k, backend=backend_override
+            )
     elif name == "grouped_mm":
         a = tp.randn(32, 256, dtype=dtype, device=device)
         b = tp.randn(4, 256, 256, dtype=dtype, device=device)
         offs = tp.tensor([8, 16, 24, 32], dtype=tp.int32, device=device)
-        fn = lambda: mega_ops.grouped_mm(a, b, offs, backend=backend_override)
+
+        def fn():
+            return mega_ops.grouped_mm(a, b, offs, backend=backend_override)
     elif name == "fused_ce":
         logits = tp.randn(64, 512, dtype=dtype, device=device)
         targets = tp.randint(0, 512, (64,), dtype=tp.int64, device=device)
-        fn = lambda: mega_ops.fused_ce(logits, targets, backend=backend_override)
+
+        def fn():
+            return mega_ops.fused_ce(logits, targets, backend=backend_override)
     elif name == "fused_adamw":
         params = [tp.randn(256, 256, dtype=tp.float32, device=device) for _ in range(4)]
         grads = [tp.randn(256, 256, dtype=tp.float32, device=device) for _ in range(4)]
         exp_avgs = [tp.zeros_like(p) for p in params]
         exp_avg_sqs = [tp.zeros_like(p) for p in params]
         steps = [tp.zeros((), dtype=tp.float32, device=device) for _ in params]
-        fn = lambda: mega_ops.fused_adamw(
-            params, grads, exp_avgs, exp_avg_sqs, steps, lr=1e-3, backend=backend_override
-        )
+
+        def fn():
+            return mega_ops.fused_adamw(
+                params, grads, exp_avgs, exp_avg_sqs, steps, lr=1e-3, backend=backend_override
+            )
     elif name == "graph_runtime_conv":
         model = tp.nn.Sequential(
             tp.nn.Conv2d(3, 16, kernel_size=3, padding=1),
@@ -136,7 +150,9 @@ def _run_case(
             use_accelerator_graph=device.startswith("npu"),
         )
         rt = tp.serve.GraphRuntime(model, config=cfg)
-        fn = lambda: rt.infer(inp)
+
+        def fn():
+            return rt.infer(inp)
     else:
         raise ValueError(f"Unknown bring-up benchmark case: {name!r}")
 
@@ -176,7 +192,9 @@ def _record_observability(
         name="tensorplay_npu_bringup_v1",
         target_kind="inference_kernel",
         dimensions=(
-            SearchDimension("dtype", "categorical", choices=("fp32", "fp16", "bf16"), default="bf16"),
+            SearchDimension(
+                "dtype", "categorical", choices=("fp32", "fp16", "bf16"), default="bf16"
+            ),
             SearchDimension("use_aclgraph", "bool", default=True),
         ),
         primary_metric="geo_mean_ms",

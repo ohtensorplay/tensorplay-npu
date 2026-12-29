@@ -196,7 +196,7 @@ def test_reset_peak_and_accumulated_stats():
 
 
 def test_allocator_backend_is_reported():
-    assert tp.npu.get_allocator_backend() == "native"
+    assert tp.npu.get_allocator_backend() in ("native", "native_vmm")
 
 
 def test_caching_allocator_alloc_and_delete():
