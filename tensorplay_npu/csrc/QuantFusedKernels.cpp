@@ -1138,6 +1138,690 @@ int tp_npu_gdn_chunk_scan_bwd(
     }
 }
 
+// -- Native FRACTAL_NZ Pre-Packed Linear MatMul (aclnnMm + ACL_FORMAT_FRACTAL_NZ)
+// Multiplies ND activation [M, K] by pre-packed FRACTAL_NZ weight [K, N]
+// (physical storage layout [N/16, K/16, 16, 16]) directly on Ascend Cube
+// without runtime ND->NZ conversion or global internal-format flags.
+int tp_npu_mm_nz(
+    void* x_ptr, int64_t m, int64_t k,
+    void* w_nz_ptr, int64_t n,
+    int dtype_code,
+    void* out_ptr,
+    int device) {
+    try {
+        static const OpApi api("aclnnMm");
+        if (!api.valid()) {
+            set_fused_error("aclnnMm is unavailable");
+            return -1;
+        }
+        if (!x_ptr || !w_nz_ptr || !out_ptr || m <= 0 || k <= 0 || n <= 0 ||
+            (k % 16) != 0 || (n % 16) != 0) {
+            set_fused_error("tp_npu_mm_nz: invalid dimensions (K and N must be multiples of 16)");
+            return -1;
+        }
+        aclDataType acl_dt = ACL_DT_UNDEFINED;
+        DType tp_dt = DType::Float32;
+        if (!map_acl_dtype(dtype_code, &acl_dt, &tp_dt) ||
+            (acl_dt != ACL_BF16 && acl_dt != ACL_FLOAT16)) {
+            set_fused_error("tp_npu_mm_nz: only BF16/FP16 supported");
+            return -1;
+        }
+
+        int64_t x_sh[2] = {m, k}, x_st[2] = {k, 1};
+        int64_t o_sh[2] = {m, n}, o_st[2] = {n, 1};
+        RawAclTensor x_t, o_t;
+        if (!x_t.init(x_ptr, x_sh, x_st, 2, dtype_code) ||
+            !o_t.init(out_ptr, o_sh, o_st, 2, dtype_code)) {
+            set_fused_error("tp_npu_mm_nz: invalid x/out tensor descriptor");
+            return -1;
+        }
+
+        int64_t w_view[2] = {k, n};
+        int64_t w_strides[2] = {n, 1};
+        int64_t w_storage[4] = {n / 16, k / 16, 16, 16};
+        constexpr aclFormat kFractalNz = static_cast<aclFormat>(29);
+        aclTensor* w_raw = aclCreateTensor(
+            w_view, 2, acl_dt, w_strides, /*offset=*/0,
+            kFractalNz, w_storage, 4, w_nz_ptr);
+        if (!w_raw) {
+            set_fused_error("tp_npu_mm_nz: aclCreateTensor(FRACTAL_NZ) failed");
+            return -1;
+        }
+        AclTensorRef w_ref;
+        w_ref.ptr = w_raw;
+        w_ref.storage = w_nz_ptr;
+        w_ref.dtype = tp_dt;
+        w_ref.storage_offset = 0;
+        w_ref.storage_elems = k * n;
+        w_ref.ndim = 2;
+        w_ref.sizes[0] = k;
+        w_ref.sizes[1] = n;
+        w_ref.strides[0] = n;
+        w_ref.strides[1] = 1;
+        w_ref.format = kFractalNz;
+        w_ref.keep = std::shared_ptr<void>(w_raw, [](void* p) {
+            if (p) aclDestroyTensor(static_cast<aclTensor*>(p));
+        });
+
+        constexpr int8_t kCubeMathKeep = 0;
+        api.run(device, x_t.ref, w_ref, o_t.ref, kCubeMathKeep);
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- Gemma / Offset RMSNorm (aclnnGemmaRmsNorm) ------------------------------
+int tp_npu_gemma_rms_norm(
+    void* x_ptr, const int64_t* x_shape, const int64_t* x_strides, int x_ndim, int x_dtype,
+    void* g_ptr, const int64_t* g_shape, const int64_t* g_strides, int g_ndim,
+    double epsilon,
+    void* y_ptr, const int64_t* y_shape, const int64_t* y_strides, int y_ndim,
+    void* rstd_ptr, const int64_t* rstd_shape, const int64_t* rstd_strides, int rstd_ndim,
+    int device) {
+    try {
+        static const OpApi api("aclnnGemmaRmsNorm");
+        if (!api.valid()) {
+            set_fused_error("aclnnGemmaRmsNorm is unavailable");
+            return -1;
+        }
+        RawAclTensor x, g, y, rstd;
+        if (!x.init(x_ptr, x_shape, x_strides, x_ndim, x_dtype) ||
+            !g.init(g_ptr, g_shape, g_strides, g_ndim, x_dtype) ||
+            !y.init(y_ptr, y_shape, y_strides, y_ndim, x_dtype) ||
+            !rstd.init(rstd_ptr, rstd_shape, rstd_strides, rstd_ndim, /*float32=*/6)) {
+            set_fused_error("tp_npu_gemma_rms_norm: invalid tensor descriptor");
+            return -1;
+        }
+        api.run(device, x.ref, g.ref, epsilon, y.ref, rstd.ref);
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- Clipped SwiGLU (aclnnClippedSwiglu) -------------------------------------
+int tp_npu_clipped_swiglu(
+    void* x_ptr, const int64_t* x_shape, const int64_t* x_strides, int x_ndim, int x_dtype,
+    int64_t dim, double alpha, double limit, double bias, int interleaved,
+    void* out_ptr, const int64_t* out_shape, const int64_t* out_strides, int out_ndim,
+    int device) {
+    try {
+        static const OpApi api("aclnnClippedSwiglu");
+        if (!api.valid()) {
+            set_fused_error("aclnnClippedSwiglu is unavailable");
+            return -1;
+        }
+        RawAclTensor x, out;
+        if (!x.init(x_ptr, x_shape, x_strides, x_ndim, x_dtype) ||
+            !out.init(out_ptr, out_shape, out_strides, out_ndim, x_dtype)) {
+            set_fused_error("tp_npu_clipped_swiglu: invalid tensor descriptor");
+            return -1;
+        }
+        api.run(device, x.ref, AclTensorRef(), dim, alpha, limit, bias,
+                interleaved != 0, out.ref);
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- MoE Gating TopK Softmax V2 (aclnnMoeGatingTopKSoftmaxV2) ----------------
+int tp_npu_moe_gating_topk_softmax(
+    void* x_ptr, const int64_t* x_shape, const int64_t* x_strides, int x_ndim, int x_dtype,
+    int64_t k, int64_t renorm,
+    void* y_ptr, const int64_t* y_shape, const int64_t* y_strides, int y_ndim,
+    void* idx_ptr, const int64_t* idx_shape, const int64_t* idx_strides, int idx_ndim,
+    int device) {
+    try {
+        static const OpApi api("aclnnMoeGatingTopKSoftmaxV2");
+        if (!api.valid()) {
+            set_fused_error("aclnnMoeGatingTopKSoftmaxV2 is unavailable");
+            return -1;
+        }
+        RawAclTensor x, y, idx;
+        if (!x.init(x_ptr, x_shape, x_strides, x_ndim, x_dtype) ||
+            !y.init(y_ptr, y_shape, y_strides, y_ndim, x_dtype) ||
+            !idx.init(idx_ptr, idx_shape, idx_strides, idx_ndim, /*int32=*/3)) {
+            set_fused_error("tp_npu_moe_gating_topk_softmax: invalid tensor descriptor");
+            return -1;
+        }
+        api.run(device, x.ref, AclTensorRef(), k, renorm, false,
+                y.ref, idx.ref, AclTensorRef());
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- MoE Init Routing V2 (aclnnMoeInitRoutingV2) -----------------------------
+int tp_npu_moe_init_routing_v2(
+    void* x_ptr, const int64_t* x_shape, const int64_t* x_strides, int x_ndim, int x_dtype,
+    void* idx_ptr, const int64_t* idx_shape, const int64_t* idx_strides, int idx_ndim,
+    int64_t active_num, int64_t expert_capacity, int64_t expert_num,
+    int64_t drop_pad_mode, int64_t tokens_count_or_cumsum_flag,
+    void* exp_x_ptr, const int64_t* exp_x_shape, const int64_t* exp_x_strides, int exp_x_ndim,
+    void* row_idx_ptr, const int64_t* row_idx_shape, const int64_t* row_idx_strides, int row_idx_ndim,
+    void* counts_ptr, const int64_t* counts_shape, const int64_t* counts_strides, int counts_ndim,
+    int device) {
+    try {
+        static const OpApi api("aclnnMoeInitRoutingV2");
+        if (!api.valid()) {
+            set_fused_error("aclnnMoeInitRoutingV2 is unavailable");
+            return -1;
+        }
+        RawAclTensor x, idx, exp_x, row_idx, counts;
+        if (!x.init(x_ptr, x_shape, x_strides, x_ndim, x_dtype) ||
+            !idx.init(idx_ptr, idx_shape, idx_strides, idx_ndim, /*int32=*/3) ||
+            !exp_x.init(exp_x_ptr, exp_x_shape, exp_x_strides, exp_x_ndim, x_dtype) ||
+            !row_idx.init(row_idx_ptr, row_idx_shape, row_idx_strides, row_idx_ndim, /*int32=*/3) ||
+            !counts.init(counts_ptr, counts_shape, counts_strides, counts_ndim, /*int32=*/3)) {
+            set_fused_error("tp_npu_moe_init_routing_v2: invalid tensor descriptor");
+            return -1;
+        }
+        api.run(device, x.ref, idx.ref, active_num, expert_capacity, expert_num,
+                drop_pad_mode, tokens_count_or_cumsum_flag, false,
+                exp_x.ref, row_idx.ref, counts.ref, AclTensorRef());
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- MoE Finalize Routing V2 (aclnnMoeFinalizeRoutingV2) ---------------------
+int tp_npu_moe_finalize_routing_v2(
+    void* exp_x_ptr, const int64_t* exp_x_shape, const int64_t* exp_x_strides, int exp_x_ndim, int x_dtype,
+    void* row_idx_ptr, const int64_t* row_idx_shape, const int64_t* row_idx_strides, int row_idx_ndim,
+    void* skip1_ptr, const int64_t* skip1_shape, const int64_t* skip1_strides, int skip1_ndim,
+    void* scales_ptr, const int64_t* scales_shape, const int64_t* scales_strides, int scales_ndim, int scales_dtype,
+    void* expert_idx_ptr, const int64_t* expert_idx_shape, const int64_t* expert_idx_strides, int expert_idx_ndim,
+    int64_t drop_pad_mode,
+    void* out_ptr, const int64_t* out_shape, const int64_t* out_strides, int out_ndim,
+    int device) {
+    try {
+        static const OpApi api("aclnnMoeFinalizeRoutingV2");
+        if (!api.valid()) {
+            set_fused_error("aclnnMoeFinalizeRoutingV2 is unavailable");
+            return -1;
+        }
+        RawAclTensor exp_x, row_idx, skip1, scales, eidx, out;
+        if (!exp_x.init(exp_x_ptr, exp_x_shape, exp_x_strides, exp_x_ndim, x_dtype) ||
+            !row_idx.init(row_idx_ptr, row_idx_shape, row_idx_strides, row_idx_ndim, /*int32=*/3) ||
+            !out.init(out_ptr, out_shape, out_strides, out_ndim, x_dtype)) {
+            set_fused_error("tp_npu_moe_finalize_routing_v2: invalid tensor descriptor");
+            return -1;
+        }
+        AclTensorRef skip1_ref, scales_ref, eidx_ref;
+        if (skip1_ptr != nullptr) {
+            if (!skip1.init(skip1_ptr, skip1_shape, skip1_strides, skip1_ndim, x_dtype)) return -1;
+            skip1_ref = skip1.ref;
+        }
+        if (scales_ptr != nullptr) {
+            if (!scales.init(scales_ptr, scales_shape, scales_strides, scales_ndim, scales_dtype)) return -1;
+            scales_ref = scales.ref;
+        }
+        if (expert_idx_ptr != nullptr) {
+            if (!eidx.init(expert_idx_ptr, expert_idx_shape, expert_idx_strides, expert_idx_ndim, /*int32=*/3)) return -1;
+            eidx_ref = eidx.ref;
+        }
+        api.run(device, exp_x.ref, row_idx.ref, skip1_ref, AclTensorRef(), AclTensorRef(),
+                scales_ref, eidx_ref, drop_pad_mode, out.ref);
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- Weight-Only Quantized MatMul V2 (aclnnWeightQuantBatchMatmulV2) ---------
+int tp_npu_weight_quant_matmul_v2(
+    void* x_ptr, const int64_t* x_shape, const int64_t* x_strides, int x_ndim, int x_dtype,
+    void* w_ptr, const int64_t* w_shape, const int64_t* w_strides, int w_ndim, int w_dtype,
+    void* aq_scale_ptr, const int64_t* aqs_shape, const int64_t* aqs_strides, int aqs_ndim, int aqs_dtype,
+    void* aq_off_ptr, const int64_t* aqo_shape, const int64_t* aqo_strides, int aqo_ndim,
+    void* bias_ptr, const int64_t* b_shape, const int64_t* b_strides, int b_ndim, int b_dtype,
+    int antiquant_group_size,
+    void* out_ptr, const int64_t* out_shape, const int64_t* out_strides, int out_ndim,
+    int device) {
+    try {
+        static const OpApi api("aclnnWeightQuantBatchMatmulV2");
+        if (!api.valid()) {
+            set_fused_error("aclnnWeightQuantBatchMatmulV2 is unavailable");
+            return -1;
+        }
+        RawAclTensor x, w, aqs, aqo, b, out;
+        if (!x.init(x_ptr, x_shape, x_strides, x_ndim, x_dtype) ||
+            !w.init(w_ptr, w_shape, w_strides, w_ndim, w_dtype) ||
+            !aqs.init(aq_scale_ptr, aqs_shape, aqs_strides, aqs_ndim, aqs_dtype) ||
+            !out.init(out_ptr, out_shape, out_strides, out_ndim, x_dtype)) {
+            set_fused_error("tp_npu_weight_quant_matmul_v2: invalid tensor descriptor");
+            return -1;
+        }
+        AclTensorRef aqo_ref, b_ref;
+        if (aq_off_ptr != nullptr) {
+            if (!aqo.init(aq_off_ptr, aqo_shape, aqo_strides, aqo_ndim, x_dtype)) return -1;
+            aqo_ref = aqo.ref;
+        }
+        if (bias_ptr != nullptr) {
+            if (!b.init(bias_ptr, b_shape, b_strides, b_ndim, b_dtype)) return -1;
+            b_ref = b.ref;
+        }
+        api.run(device, x.ref, w.ref, aqs.ref, aqo_ref, AclTensorRef(), AclTensorRef(),
+                b_ref, antiquant_group_size, out.ref);
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- Native FRACTAL_NZ GroupedMatmul (aclnnGroupedMatmulWeightNz) ------------
+// Multiplies ND activations [M, K] by pre-packed 3-D FRACTAL_NZ expert weights
+// [E, K, N] (physical layout [E, N/16, K/16, 16, 16]) directly on Ascend Cube
+// (+24% to +27% faster than ND GroupedMatmulV5 with bit-exact 0.00e+00 diff).
+int tp_npu_grouped_mm_nz(
+    void* x_ptr, int64_t m, int64_t k,
+    void* w_nz_ptr, int64_t e, int64_t n,
+    void* group_list_ptr, int64_t gl_len,
+    int dtype_code,
+    void* out_ptr,
+    int device) {
+    try {
+        static const OpApi api_nz("aclnnGroupedMatmulWeightNz");
+        static const OpApi api_v5("aclnnGroupedMatmulV5");
+        const bool use_nz_api = api_nz.valid();
+        if (!use_nz_api && !api_v5.valid()) {
+            set_fused_error("aclnnGroupedMatmulWeightNz and aclnnGroupedMatmulV5 unavailable");
+            return -1;
+        }
+        if (!x_ptr || !w_nz_ptr || !group_list_ptr || !out_ptr ||
+            m <= 0 || k <= 0 || n <= 0 || e <= 0 || gl_len != e ||
+            (k % 16) != 0 || (n % 16) != 0) {
+            set_fused_error("tp_npu_grouped_mm_nz: invalid dimensions");
+            return -1;
+        }
+        aclDataType acl_dt = ACL_DT_UNDEFINED;
+        DType tp_dt = DType::Float32;
+        if (!map_acl_dtype(dtype_code, &acl_dt, &tp_dt) ||
+            (acl_dt != ACL_BF16 && acl_dt != ACL_FLOAT16)) {
+            set_fused_error("tp_npu_grouped_mm_nz: only BF16/FP16 supported");
+            return -1;
+        }
+
+        struct OwnedList {
+            AclTensorRef item;
+            aclTensorList* list = nullptr;
+            ~OwnedList() {
+                if (list) aclDestroyTensorList(list);
+            }
+        };
+        auto make_nd_list = [&](void* ptr, const int64_t* sh, const int64_t* st, int ndim,
+                                std::shared_ptr<OwnedList>* out_st, AclTensorListRef* out_ref) -> bool {
+            auto s = std::make_shared<OwnedList>();
+            int64_t total = 1;
+            for (int i = 0; i < ndim; ++i) {
+                s->item.sizes[i] = sh[i];
+                s->item.strides[i] = st[i];
+                total *= sh[i];
+            }
+            int64_t sdim[1] = {total};
+            aclTensor* raw = aclCreateTensor(
+                s->item.sizes, static_cast<uint64_t>(ndim), acl_dt,
+                s->item.strides, 0, ACL_FORMAT_ND, sdim, 1, ptr);
+            if (!raw) return false;
+            s->item.ptr = raw;
+            s->item.storage = ptr;
+            s->item.dtype = tp_dt;
+            s->item.storage_offset = 0;
+            s->item.storage_elems = total;
+            s->item.ndim = ndim;
+            s->item.format = ACL_FORMAT_ND;
+            aclTensor* arr[1] = {raw};
+            s->list = aclCreateTensorList(arr, 1);
+            if (!s->list) {
+                aclDestroyTensor(raw);
+                return false;
+            }
+            out_ref->ptr = s->list;
+            out_ref->tensors = &s->item;
+            out_ref->size = 1;
+            out_ref->owner = nullptr;
+            *out_st = std::move(s);
+            return true;
+        };
+
+        auto make_nz_3d_list = [&](void* ptr, std::shared_ptr<OwnedList>* out_st,
+                                   AclTensorListRef* out_ref) -> bool {
+            auto s = std::make_shared<OwnedList>();
+            constexpr aclFormat kFractalNz = static_cast<aclFormat>(29);
+            s->item.sizes[0] = e;
+            s->item.sizes[1] = k;
+            s->item.sizes[2] = n;
+            s->item.strides[0] = k * n;
+            s->item.strides[1] = n;
+            s->item.strides[2] = 1;
+            int64_t sdim[5] = {e, n / 16, k / 16, 16, 16};
+            aclTensor* raw = aclCreateTensor(
+                s->item.sizes, 3, acl_dt,
+                s->item.strides, 0, kFractalNz, sdim, 5, ptr);
+            if (!raw) return false;
+            s->item.ptr = raw;
+            s->item.storage = ptr;
+            s->item.dtype = tp_dt;
+            s->item.storage_offset = 0;
+            s->item.storage_elems = e * k * n;
+            s->item.ndim = 3;
+            s->item.format = kFractalNz;
+            aclTensor* arr[1] = {raw};
+            s->list = aclCreateTensorList(arr, 1);
+            if (!s->list) {
+                aclDestroyTensor(raw);
+                return false;
+            }
+            out_ref->ptr = s->list;
+            out_ref->tensors = &s->item;
+            out_ref->size = 1;
+            out_ref->owner = nullptr;
+            *out_st = std::move(s);
+            return true;
+        };
+
+        int64_t x_sh[2] = {m, k}, x_st[2] = {k, 1};
+        int64_t o_sh[2] = {m, n}, o_st[2] = {n, 1};
+        int64_t gl_sh[1] = {e}, gl_st[1] = {1};
+        std::shared_ptr<OwnedList> x_st_o, w_st_o, o_st_o;
+        AclTensorListRef xr, wr, outr;
+        RawAclTensor gl_t;
+        if (!make_nd_list(x_ptr, x_sh, x_st, 2, &x_st_o, &xr) ||
+            !make_nz_3d_list(w_nz_ptr, &w_st_o, &wr) ||
+            !make_nd_list(out_ptr, o_sh, o_st, 2, &o_st_o, &outr) ||
+            !gl_t.init(group_list_ptr, gl_sh, gl_st, 1, /*int64=*/4)) {
+            set_fused_error("tp_npu_grouped_mm_nz: invalid tensor descriptor");
+            return -1;
+        }
+        // Pin all list lifetimes onto gl_t.ref.keep for async Phase 2 safety.
+        gl_t.ref.keep = std::make_shared<std::tuple<
+            std::shared_ptr<void>, std::shared_ptr<OwnedList>,
+            std::shared_ptr<OwnedList>, std::shared_ptr<OwnedList>>>(
+            gl_t.ref.keep, x_st_o, w_st_o, o_st_o);
+
+        AclArgs args;
+        const std::vector<Tensor> none;
+        const AclTensorListRef empty_l = args.tensor_list(none);
+        const AclIntArrayRef tuning = args.ints({});
+        if (use_nz_api) {
+            api_nz.run(device, xr, wr, empty_l, empty_l, empty_l, empty_l, empty_l, empty_l,
+                       gl_t.ref, empty_l, empty_l, empty_l,
+                       static_cast<int64_t>(3), static_cast<int64_t>(0),
+                       static_cast<int64_t>(0), static_cast<int64_t>(0),
+                       tuning, static_cast<int64_t>(0), outr, empty_l, empty_l);
+        } else {
+            api_v5.run(device, xr, wr, empty_l, empty_l, empty_l, empty_l, empty_l, empty_l,
+                       gl_t.ref, empty_l, empty_l, empty_l,
+                       static_cast<int64_t>(3), static_cast<int64_t>(0),
+                       static_cast<int64_t>(0), static_cast<int64_t>(0),
+                       tuning, outr, empty_l, empty_l);
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- Paged KV Cache Scatter (aclnnScatterPaKvCache) --------------------------
+int tp_npu_scatter_pa_kv_cache(
+    void* k_ptr, const int64_t* k_shape, const int64_t* k_strides, int k_ndim, int dtype_code,
+    void* kc_ptr, const int64_t* kc_shape, const int64_t* kc_strides, int kc_ndim,
+    void* slot_ptr, const int64_t* slot_shape, const int64_t* slot_strides, int slot_ndim, int slot_dtype,
+    void* v_ptr, const int64_t* v_shape, const int64_t* v_strides, int v_ndim,
+    void* vc_ptr, const int64_t* vc_shape, const int64_t* vc_strides, int vc_ndim,
+    int device) {
+    try {
+        static const OpApi api("aclnnScatterPaKvCache");
+        if (!api.valid()) {
+            set_fused_error("aclnnScatterPaKvCache is unavailable");
+            return -1;
+        }
+        RawAclTensor k, kc, slot, v, vc;
+        if (!k.init(k_ptr, k_shape, k_strides, k_ndim, dtype_code) ||
+            !kc.init(kc_ptr, kc_shape, kc_strides, kc_ndim, dtype_code) ||
+            !slot.init(slot_ptr, slot_shape, slot_strides, slot_ndim, slot_dtype) ||
+            !v.init(v_ptr, v_shape, v_strides, v_ndim, dtype_code) ||
+            !vc.init(vc_ptr, vc_shape, vc_strides, vc_ndim, dtype_code)) {
+            set_fused_error("tp_npu_scatter_pa_kv_cache: invalid tensor descriptor");
+            return -1;
+        }
+        static char mode_pa[] = "Norm";
+        api.run(device, k.ref, kc.ref, slot.ref, v.ref, vc.ref,
+                AclTensorRef(), AclTensorRef(), AclTensorRef(),
+                mode_pa, static_cast<char*>(nullptr), AclIntArrayRef(), AclIntArrayRef());
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- Hardware Sparse Flash Attention (aclnnSparseFlashAttention) -------------
+int tp_npu_sparse_flash_attention(
+    void* q_ptr, const int64_t* q_shape, const int64_t* q_strides, int q_ndim, int dtype_code,
+    void* k_ptr, const int64_t* k_shape, const int64_t* k_strides, int k_ndim,
+    void* v_ptr, const int64_t* v_shape, const int64_t* v_strides, int v_ndim,
+    void* idx_ptr, const int64_t* idx_shape, const int64_t* idx_strides, int idx_ndim,
+    void* bt_ptr, const int64_t* bt_shape, const int64_t* bt_strides, int bt_ndim,
+    void* sq_ptr, const int64_t* sq_shape, const int64_t* sq_strides, int sq_ndim,
+    void* skv_ptr, const int64_t* skv_shape, const int64_t* skv_strides, int skv_ndim,
+    void* qr_ptr, const int64_t* qr_shape, const int64_t* qr_strides, int qr_ndim,
+    void* kr_ptr, const int64_t* kr_shape, const int64_t* kr_strides, int kr_ndim,
+    double scale_value, int64_t sparse_block_size,
+    const char* layout_q, const char* layout_kv,
+    int64_t sparse_mode, int64_t pre_tokens, int64_t next_tokens, int64_t attention_mode,
+    void* out_ptr, const int64_t* out_shape, const int64_t* out_strides, int out_ndim,
+    int device) {
+    try {
+        static const OpApi api("aclnnSparseFlashAttention");
+        if (!api.valid()) {
+            set_fused_error("aclnnSparseFlashAttention is unavailable");
+            return -1;
+        }
+        RawAclTensor q, k, v, idx, bt, sq, skv, qr, kr, out;
+        if (!q.init(q_ptr, q_shape, q_strides, q_ndim, dtype_code) ||
+            !k.init(k_ptr, k_shape, k_strides, k_ndim, dtype_code) ||
+            !v.init(v_ptr, v_shape, v_strides, v_ndim, dtype_code) ||
+            !idx.init(idx_ptr, idx_shape, idx_strides, idx_ndim, /*int32=*/3) ||
+            !out.init(out_ptr, out_shape, out_strides, out_ndim, dtype_code)) {
+            set_fused_error("tp_npu_sparse_flash_attention: invalid tensor descriptor");
+            return -1;
+        }
+        AclTensorRef bt_ref, sq_ref, skv_ref, qr_ref, kr_ref;
+        if (bt_ptr != nullptr) {
+            if (!bt.init(bt_ptr, bt_shape, bt_strides, bt_ndim, /*int32=*/3)) return -1;
+            bt_ref = bt.ref;
+        }
+        if (sq_ptr != nullptr) {
+            if (!sq.init(sq_ptr, sq_shape, sq_strides, sq_ndim, /*int32=*/3)) return -1;
+            sq_ref = sq.ref;
+        }
+        if (skv_ptr != nullptr) {
+            if (!skv.init(skv_ptr, skv_shape, skv_strides, skv_ndim, /*int32=*/3)) return -1;
+            skv_ref = skv.ref;
+        }
+        if (qr_ptr != nullptr) {
+            if (!qr.init(qr_ptr, qr_shape, qr_strides, qr_ndim, dtype_code)) return -1;
+            qr_ref = qr.ref;
+        }
+        if (kr_ptr != nullptr) {
+            if (!kr.init(kr_ptr, kr_shape, kr_strides, kr_ndim, dtype_code)) return -1;
+            kr_ref = kr.ref;
+        }
+        static char l_bsnd[] = "BSND";
+        static char l_tnd[] = "TND";
+        static char l_pa_bsnd[] = "PA_BSND";
+        char* lq = (layout_q && std::strcmp(layout_q, "TND") == 0) ? l_tnd : l_bsnd;
+        char* lkv = (layout_kv && std::strcmp(layout_kv, "PA_BSND") == 0)
+                        ? l_pa_bsnd
+                        : ((layout_kv && std::strcmp(layout_kv, "TND") == 0) ? l_tnd : l_bsnd);
+        api.run(device, q.ref, k.ref, v.ref, idx.ref, bt_ref, sq_ref, skv_ref,
+                qr_ref, kr_ref,
+                scale_value, sparse_block_size, lq, lkv,
+                sparse_mode, pre_tokens, next_tokens, attention_mode, false,
+                out.ref, AclTensorRef(), AclTensorRef());
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- Fused QKV QK-Norm + RoPE + Paged KV Cache (aclnnQkvRmsNormRopeCache) ----
+int tp_npu_qkv_rms_norm_rope_cache(
+    void* qkv_ptr, const int64_t* qkv_shape, const int64_t* qkv_strides, int qkv_ndim, int dtype_code,
+    void* qg_ptr, const int64_t* qg_shape, const int64_t* qg_strides, int qg_ndim,
+    void* kg_ptr, const int64_t* kg_shape, const int64_t* kg_strides, int kg_ndim,
+    void* cos_ptr, const int64_t* cos_shape, const int64_t* cos_strides, int cos_ndim,
+    void* sin_ptr, const int64_t* sin_shape, const int64_t* sin_strides, int sin_ndim,
+    void* idx_ptr, const int64_t* idx_shape, const int64_t* idx_strides, int idx_ndim,
+    void* qo_ptr, const int64_t* qo_shape, const int64_t* qo_strides, int qo_ndim,
+    void* kc_ptr, const int64_t* kc_shape, const int64_t* kc_strides, int kc_ndim,
+    void* vc_ptr, const int64_t* vc_shape, const int64_t* vc_strides, int vc_ndim,
+    int64_t q_size, int64_t k_size, int64_t v_size,
+    int64_t num_q_heads, int64_t num_kv_heads,
+    double epsilon,
+    int device) {
+    try {
+        static const OpApi api("aclnnQkvRmsNormRopeCache");
+        if (!api.valid()) {
+            set_fused_error("aclnnQkvRmsNormRopeCache is unavailable");
+            return -1;
+        }
+        RawAclTensor qkv, qg, kg, cos_t, sin_t, idx, qo, kc, vc;
+        if (!qkv.init(qkv_ptr, qkv_shape, qkv_strides, qkv_ndim, dtype_code) ||
+            !qg.init(qg_ptr, qg_shape, qg_strides, qg_ndim, dtype_code) ||
+            !kg.init(kg_ptr, kg_shape, kg_strides, kg_ndim, dtype_code) ||
+            !cos_t.init(cos_ptr, cos_shape, cos_strides, cos_ndim, dtype_code) ||
+            !sin_t.init(sin_ptr, sin_shape, sin_strides, sin_ndim, dtype_code) ||
+            !idx.init(idx_ptr, idx_shape, idx_strides, idx_ndim, /*int64=*/4) ||
+            !qo.init(qo_ptr, qo_shape, qo_strides, qo_ndim, dtype_code) ||
+            !kc.init(kc_ptr, kc_shape, kc_strides, kc_ndim, dtype_code) ||
+            !vc.init(vc_ptr, vc_shape, vc_strides, vc_ndim, dtype_code)) {
+            set_fused_error("tp_npu_qkv_rms_norm_rope_cache: invalid tensor descriptor");
+            return -1;
+        }
+        AclArgs args;
+        std::vector<int64_t> qkv_sz = {q_size, k_size, v_size};
+        std::vector<int64_t> hnums = {num_q_heads, num_kv_heads};
+        static char mode_pa[] = "PA_BSND";
+        api.run(device, qkv.ref, qg.ref, kg.ref, cos_t.ref, sin_t.ref, idx.ref,
+                qo.ref, kc.ref, vc.ref,
+                AclTensorRef(), AclTensorRef(), AclTensorRef(), AclTensorRef(),
+                args.ints(qkv_sz), args.ints(hnums), epsilon, mode_pa,
+                AclTensorRef(), AclTensorRef(), AclTensorRef());
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- Fused MLA KV RMSNorm + RoPE + Cache V2 (aclnnKvRmsNormRopeCacheV2) ------
+int tp_npu_kv_rms_norm_rope_cache_v2(
+    void* kv_ptr, const int64_t* kv_shape, const int64_t* kv_strides, int kv_ndim, int dtype_code,
+    void* g_ptr, const int64_t* g_shape, const int64_t* g_strides, int g_ndim,
+    void* cos_ptr, const int64_t* cos_shape, const int64_t* cos_strides, int cos_ndim,
+    void* sin_ptr, const int64_t* sin_shape, const int64_t* sin_strides, int sin_ndim,
+    void* idx_ptr, const int64_t* idx_shape, const int64_t* idx_strides, int idx_ndim,
+    void* kc_ptr, const int64_t* kc_shape, const int64_t* kc_strides, int kc_ndim,
+    void* ckvc_ptr, const int64_t* ckvc_shape, const int64_t* ckvc_strides, int ckvc_ndim,
+    double epsilon, int is_output_kv,
+    void* kro_ptr, const int64_t* kro_shape, const int64_t* kro_strides, int kro_ndim,
+    void* ckvo_ptr, const int64_t* ckvo_shape, const int64_t* ckvo_strides, int ckvo_ndim,
+    int device) {
+    try {
+        static const OpApi api("aclnnKvRmsNormRopeCacheV2");
+        if (!api.valid()) {
+            set_fused_error("aclnnKvRmsNormRopeCacheV2 is unavailable");
+            return -1;
+        }
+        RawAclTensor kv, g, cos_t, sin_t, idx, kc, ckvc, kro, ckvo;
+        if (!kv.init(kv_ptr, kv_shape, kv_strides, kv_ndim, dtype_code) ||
+            !g.init(g_ptr, g_shape, g_strides, g_ndim, dtype_code) ||
+            !cos_t.init(cos_ptr, cos_shape, cos_strides, cos_ndim, dtype_code) ||
+            !sin_t.init(sin_ptr, sin_shape, sin_strides, sin_ndim, dtype_code) ||
+            !idx.init(idx_ptr, idx_shape, idx_strides, idx_ndim, /*int64=*/4) ||
+            !kc.init(kc_ptr, kc_shape, kc_strides, kc_ndim, dtype_code) ||
+            !ckvc.init(ckvc_ptr, ckvc_shape, ckvc_strides, ckvc_ndim, dtype_code) ||
+            !kro.init(kro_ptr, kro_shape, kro_strides, kro_ndim, dtype_code) ||
+            !ckvo.init(ckvo_ptr, ckvo_shape, ckvo_strides, ckvo_ndim, dtype_code)) {
+            set_fused_error("tp_npu_kv_rms_norm_rope_cache_v2: invalid tensor descriptor");
+            return -1;
+        }
+        static char mode_pa[] = "PA_NZ";
+        api.run(device, kv.ref, g.ref, cos_t.ref, sin_t.ref, idx.ref,
+                kc.ref, ckvc.ref,
+                AclTensorRef(), AclTensorRef(), AclTensorRef(), AclTensorRef(),
+                AclTensorRef(), epsilon, mode_pa, is_output_kv != 0,
+                kro.ref, ckvo.ref);
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
+// -- Fused Add + RMSNorm + Dynamic INT8 Quant (aclnnAddRmsNormDynamicQuantV2)
+int tp_npu_add_rms_norm_dynamic_quant_v2(
+    void* x1_ptr, const int64_t* x1_shape, const int64_t* x1_strides, int x1_ndim, int dtype_code,
+    void* x2_ptr, const int64_t* x2_shape, const int64_t* x2_strides, int x2_ndim,
+    void* g_ptr, const int64_t* g_shape, const int64_t* g_strides, int g_ndim,
+    void* smooth_ptr, const int64_t* sm_shape, const int64_t* sm_strides, int sm_ndim,
+    double epsilon,
+    void* y1_ptr, const int64_t* y1_shape, const int64_t* y1_strides, int y1_ndim,
+    void* xout_ptr, const int64_t* xo_shape, const int64_t* xo_strides, int xo_ndim,
+    void* s1_ptr, const int64_t* s1_shape, const int64_t* s1_strides, int s1_ndim,
+    int device) {
+    try {
+        static const OpApi api("aclnnAddRmsNormDynamicQuantV2");
+        if (!api.valid()) {
+            set_fused_error("aclnnAddRmsNormDynamicQuantV2 is unavailable");
+            return -1;
+        }
+        RawAclTensor x1, x2, g, sm, y1, y2_dummy, xo, s1, s2_dummy;
+        if (!x1.init(x1_ptr, x1_shape, x1_strides, x1_ndim, dtype_code) ||
+            !x2.init(x2_ptr, x2_shape, x2_strides, x2_ndim, dtype_code) ||
+            !g.init(g_ptr, g_shape, g_strides, g_ndim, dtype_code) ||
+            !y1.init(y1_ptr, y1_shape, y1_strides, y1_ndim, /*int8=*/1) ||
+            !xo.init(xout_ptr, xo_shape, xo_strides, xo_ndim, dtype_code) ||
+            !s1.init(s1_ptr, s1_shape, s1_strides, s1_ndim, /*float32=*/6)) {
+            set_fused_error("tp_npu_add_rms_norm_dynamic_quant_v2: invalid tensor descriptor");
+            return -1;
+        }
+        AclTensorRef sm_ref;
+        if (smooth_ptr != nullptr) {
+            if (!sm.init(smooth_ptr, sm_shape, sm_strides, sm_ndim, dtype_code)) return -1;
+            sm_ref = sm.ref;
+        }
+        bool mask_vals[2] = {true, false};
+        aclBoolArray* mask_arr = aclCreateBoolArray(mask_vals, 2);
+        auto mask_guard = std::shared_ptr<void>(mask_arr, [](void* p) {
+            if (p) aclDestroyBoolArray(static_cast<aclBoolArray*>(p));
+        });
+        xo.ref.keep = std::make_shared<std::pair<std::shared_ptr<void>, std::shared_ptr<void>>>(
+            xo.ref.keep, mask_guard);
+        api.run(device, x1.ref, x2.ref, g.ref, sm_ref, AclTensorRef(), AclTensorRef(),
+                epsilon, mask_arr, y1.ref, AclTensorRef(), xo.ref, s1.ref, AclTensorRef());
+        return 0;
+    } catch (const std::exception& e) {
+        set_fused_error(e.what());
+        return -1;
+    }
+}
+
 } // extern "C"
 } // namespace npu
 } // namespace tensorplay

@@ -8,9 +8,21 @@ set(ASCEND_CANN_PACKAGE_PATH $ENV{ASCEND_HOME_PATH})
 include($ENV{ASCEND_HOME_PATH}/compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake)
 
 # Fused kernels: one device image per operator, launched from the host below.
-ascendc_library(tpk_kernels STATIC kernels/prelu_bwd.cpp)
+ascendc_library(tpk_kernels STATIC
+    kernels/prelu_bwd.cpp
+    kernels/chunked_fused_ce.cpp
+    kernels/mhc_residual.cpp
+    kernels/mhc_residual_bf16.cpp
+    kernels/rope_kv_cache_bf16.cpp
+)
 
-add_library(tp_ascendc SHARED host/prelu_bwd.cpp)
+add_library(tp_ascendc SHARED
+    host/prelu_bwd.cpp
+    host/chunked_fused_ce.cpp
+    host/mhc_residual.cpp
+    host/mhc_residual_bf16.cpp
+    host/rope_kv_cache_bf16.cpp
+)
 target_link_libraries(tp_ascendc PRIVATE tpk_kernels ascendcl)
 # The launch stubs are generated into the build tree, one directory per library.
 target_include_directories(tp_ascendc PRIVATE ${CMAKE_BINARY_DIR}/include/tpk_kernels)

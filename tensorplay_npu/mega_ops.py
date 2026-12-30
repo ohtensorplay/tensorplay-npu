@@ -82,6 +82,34 @@ def _npu_rms_norm(
     return tp.rms_norm(x, shape, weight=weight, eps=eps)
 
 
+def _npu_fused_add_rms_norm(
+    x: tp.Tensor,
+    residual: tp.Tensor,
+    weight: tp.Tensor | None = None,
+    eps: float = 1e-6,
+) -> tuple[tp.Tensor, tp.Tensor]:
+    """Single-kernel CANN ``aclnnAddRmsNorm`` eliminating extra residual HBM round-trip."""
+    if (
+        weight is not None
+        and _is_npu_tensor(x)
+        and _is_npu_tensor(residual)
+        and _is_npu_tensor(weight)
+        and x.dtype == residual.dtype
+        and x.dtype == weight.dtype
+        and x.shape == residual.shape
+    ):
+        npu_ns = getattr(getattr(tp, "ops", None), "npu", None)
+        add_rms = getattr(npu_ns, "add_rms_norm", None) if npu_ns is not None else None
+        if callable(add_rms):
+            try:
+                y, _rstd, xout = add_rms(x, residual, weight, float(eps))
+                return y, xout
+            except Exception:
+                pass
+    updated = x + residual
+    return _npu_rms_norm(updated, weight=weight, eps=eps), updated
+
+
 def _npu_fused_rope(
     query: tp.Tensor,
     key: tp.Tensor,
@@ -91,7 +119,30 @@ def _npu_fused_rope(
     position_offset: int = 0,
     interleaved: bool = False,
 ) -> tuple[tp.Tensor, tp.Tensor]:
-    if not interleaved or (
+    from tensorplay.ops.mega import _default_fused_rope, _prepare_neox_cos_sin
+
+    if not interleaved:
+        if (
+            _is_npu_tensor(query)
+            and _is_npu_tensor(key)
+            and query.dim() == 4
+            and key.dim() == 4
+            and query.shape[0] == key.shape[0]
+            and query.shape[2] == key.shape[2]
+            and query.shape[3] == key.shape[3]
+            and query.dtype == key.dtype
+        ):
+            prepared = _prepare_neox_cos_sin(query, cos, sin, position_offset)
+            if prepared is not None:
+                c3, s3 = prepared
+                try:
+                    return (
+                        tp._C._fused_rope_neox(query, c3, s3),
+                        tp._C._fused_rope_neox(key, c3, s3),
+                    )
+                except Exception:
+                    pass
+    elif (
         _is_npu_tensor(query)
         and cos.dim() in (1, 2)
         and int(cos.shape[-1]) * 2 == int(query.shape[-1])
@@ -100,7 +151,6 @@ def _npu_fused_rope(
             return tp.fused_rope(query, key, cos, sin, position_offset)
         except Exception:
             pass
-    from tensorplay.ops.mega import _default_fused_rope
 
     return _default_fused_rope(
         query,
@@ -141,14 +191,548 @@ def _npu_grouped_mm(
     mat2: tp.Tensor,
     offs: tp.Tensor | None = None,
 ) -> tp.Tensor:
-    if offs is not None:
-        try:
-            return tp.grouped_mm(input, mat2, offs)
-        except Exception:
-            pass
-    from tensorplay.ops.mega import _default_grouped_mm
+    """SwiftGMM-style shape-aware grouped matmul for Ascend NPU.
+
+    Uses the shared Layer 0 ``GroupedMMTilingCache`` to route low-token decode
+    regimes (memory-bandwidth bound) to compact per-active-expert GEMV/mm
+    dispatch while routing dense prefill/training regimes to native
+    ``aclnnGroupedMatmulV5`` (``tp.grouped_mm``).
+    """
+    from tensorplay.ops.mega import (
+        _compact_grouped_gemv_mm,
+        _default_grouped_mm,
+        grouped_mm_tiling_cache,
+    )
+
+    if isinstance(mat2, _NpuFractalNzExpertWeight) and _is_npu_tensor(input):
+        from . import distributed as _dist
+
+        x_in = input if input.is_contiguous() else input.contiguous()
+        m_rows = int(x_in.shape[0])
+        if m_rows == 0:
+            return tp.empty((0, mat2.out_features), dtype=x_in.dtype, device=x_in.device)
+        if x_in.dtype == mat2.dtype and int(x_in.shape[-1]) == mat2.in_features:
+            gl = (
+                offs
+                if offs.dtype == tp.int64 and offs.is_contiguous()
+                else offs.to(tp.int64).contiguous()
+            )
+            out = tp.empty((m_rows, mat2.out_features), dtype=x_in.dtype, device=x_in.device)
+            lib = _dist._bindings()
+            rc = int(
+                lib.tp_npu_grouped_mm_nz(
+                    _dist._handle(x_in),
+                    m_rows,
+                    mat2.in_features,
+                    _dist._handle(mat2.nz),
+                    mat2.num_experts,
+                    mat2.out_features,
+                    _dist._handle(gl),
+                    int(gl.shape[0]),
+                    mat2.dtype_code,
+                    _dist._handle(out),
+                    mat2.device_index,
+                )
+            )
+            if rc == 0:
+                return out
+
+    if offs is None:
+        return tp.matmul(input, mat2)
+
+    num_experts = int(mat2.shape[0]) if mat2.dim() >= 3 else int(offs.shape[0])
+    total_tokens = int(input.shape[0]) if input.dim() >= 2 else 0
+    k_dim = int(input.shape[-1]) if input.dim() >= 1 else 0
+    n_dim = int(mat2.shape[-1]) if mat2.dim() >= 1 else 0
+    plan = grouped_mm_tiling_cache().select_plan(
+        "npu", num_experts, total_tokens, k_dim, n_dim, input.dtype
+    )
+    if plan["mode"] == "empty":
+        return tp.empty((0, n_dim), dtype=input.dtype, device=input.device)
+
+    # Real Ascend A3 benchmarks show native aclnnGroupedMatmulV5 skips empty
+    # experts in device microcode (~0.077 ms vs 0.95 ms Python loop), so prefer
+    # native tp.grouped_mm first and fall back to compact GEMV only when native
+    # fails or TP_NPU_SWIFTGMM_COMPACT_LOOP=1 is explicitly requested.
+    if (
+        plan["mode"] == "gemv"
+        and os.environ.get("TP_NPU_SWIFTGMM_COMPACT_LOOP", "0") == "1"
+        and not _is_capturing()
+    ):
+        return _compact_grouped_gemv_mm(input, mat2, offs)
+
+    try:
+        return tp.grouped_mm(input, mat2, offs)
+    except Exception:
+        pass
 
     return _default_grouped_mm(input, mat2, offs)
+
+
+def _npu_grouped_sparse_attention(
+    query: tp.Tensor,
+    key_cache: tp.Tensor,
+    value_cache: tp.Tensor,
+    selected_pages: tp.Tensor,
+    page_mask: tp.Tensor | None = None,
+    *,
+    scale: float | None = None,
+    group_size: int = 8,
+) -> tp.Tensor:
+    """Grouped SFA on Ascend NPU: deduplicates KV pages per query group for MTE2 coalescing."""
+    from tensorplay.ops.mega import _default_grouped_sparse_attention
+
+    npu_group = int(os.environ.get("TP_NPU_GROUPED_SFA_GROUP_SIZE", str(group_size)))
+    return _default_grouped_sparse_attention(
+        query,
+        key_cache,
+        value_cache,
+        selected_pages,
+        page_mask,
+        scale=scale,
+        group_size=max(1, npu_group),
+    )
+
+
+_ASCENDC_LIB: Any = False
+_ASCENDC_LOCK = threading.Lock()
+
+
+def _get_ascendc_lib() -> Any:
+    """Lazily load ``libtp_ascendc.so`` if built alongside ``tensorplay_npu``."""
+    global _ASCENDC_LIB
+    if _ASCENDC_LIB is not False:
+        return _ASCENDC_LIB
+    with _ASCENDC_LOCK:
+        if _ASCENDC_LIB is not False:
+            return _ASCENDC_LIB
+        candidates: list[str] = []
+        env_path = os.environ.get("TENSORPLAY_NPU_ASCENDC_LIB", "").strip()
+        if env_path:
+            candidates.append(env_path)
+        pkg_dir = os.path.dirname(os.path.abspath(__file__))
+        candidates.append(os.path.join(pkg_dir, "lib", "libtp_ascendc.so"))
+        candidates.append("libtp_ascendc.so")
+        loaded = None
+        for path in candidates:
+            if path != "libtp_ascendc.so" and not os.path.isfile(path):
+                continue
+            try:
+                lib = ctypes.CDLL(path)
+                for fn_name in (
+                    "tp_mhc_residual_fused_launch",
+                    "tp_mhc_residual_bf16_fused_launch",
+                    "tp_chunked_fused_ce_online_launch",
+                ):
+                    fn = getattr(lib, fn_name, None)
+                    if fn is not None:
+                        fn.argtypes = [
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_void_p,
+                            ctypes.c_uint,
+                            ctypes.c_uint,
+                            ctypes.c_uint,
+                        ]
+                        fn.restype = ctypes.c_int
+                rope_fn = getattr(lib, "tp_rope_kv_cache_bf16_launch", None)
+                if rope_fn is not None:
+                    rope_fn.argtypes = [
+                        ctypes.c_void_p,  # stream
+                        ctypes.c_void_p,  # q_in
+                        ctypes.c_void_p,  # k_in
+                        ctypes.c_void_p,  # v_in
+                        ctypes.c_void_p,  # positions
+                        ctypes.c_void_p,  # slot_mapping
+                        ctypes.c_void_p,  # cos_cache
+                        ctypes.c_void_p,  # sin_cache
+                        ctypes.c_void_p,  # active
+                        ctypes.c_void_p,  # k_cache
+                        ctypes.c_void_p,  # v_cache
+                        ctypes.c_void_p,  # q_out
+                        ctypes.c_uint,    # tokens
+                        ctypes.c_uint,    # num_q_heads
+                        ctypes.c_uint,    # num_kv_heads
+                        ctypes.c_uint,    # head_dim
+                        ctypes.c_uint,    # q_row_stride
+                        ctypes.c_uint,    # k_row_stride
+                        ctypes.c_uint,    # v_row_stride
+                        ctypes.c_uint,    # has_active
+                    ]
+                    rope_fn.restype = ctypes.c_int
+                loaded = lib
+                break
+            except OSError:
+                continue
+        _ASCENDC_LIB = loaded
+        return loaded
+
+
+def _current_npu_stream_ptr(dev_idx: int) -> int:
+    try:
+        from . import runtime
+
+        st = runtime.current_stream(dev_idx)
+        return int(getattr(st, "npu_stream", getattr(st, "_handle", 0)))
+    except Exception:
+        return 0
+
+
+def _npu_mhc_residual(
+    streams: tp.Tensor,
+    branch_out: tp.Tensor,
+    h_res: tp.Tensor,
+    h_post: tp.Tensor,
+    *,
+    sinkhorn_iters: int = 0,
+    eps: float = 1e-6,
+) -> tp.Tensor:
+    """mHC multi-branch residual update on Ascend NPU.
+
+    Uses the 48-core UB-cached AscendC fused kernel (``libtp_ascendc.so``) for
+    FP32 and BF16 no-grad / inference passes (2x+ faster than composite ops),
+    and transparently falls back to differentiable Layer 0 ``_default_mhc_residual``
+    during autograd training or when ``libtp_ascendc.so`` is absent.
+    """
+    from tensorplay.ops.mega import _default_mhc_residual, _sinkhorn_knopp
+
+    if (
+        _is_npu_tensor(streams)
+        and _is_npu_tensor(branch_out)
+        and _is_npu_tensor(h_res)
+        and _is_npu_tensor(h_post)
+        and streams.dtype in (tp.float32, tp.bfloat16)
+        and branch_out.dtype == streams.dtype
+        and streams.dim() >= 2
+        and h_res.dim() == 2
+        and h_post.dim() == 1
+        and not tp.is_grad_enabled()
+        and not streams.requires_grad
+        and not branch_out.requires_grad
+        and not h_res.requires_grad
+        and not h_post.requires_grad
+        and os.environ.get("TP_NPU_ASCENDC_MHC", "1") != "0"
+    ):
+        lib = _get_ascendc_lib()
+        fn_name = (
+            "tp_mhc_residual_bf16_fused_launch"
+            if streams.dtype == tp.bfloat16
+            else "tp_mhc_residual_fused_launch"
+        )
+        launch_fn = getattr(lib, fn_name, None) if lib is not None else None
+        if launch_fn is not None:
+            orig_shape = tuple(streams.shape)
+            num_streams = int(orig_shape[-2])
+            hidden = int(orig_shape[-1])
+            tokens = int(streams.numel()) // max(num_streams * hidden, 1)
+            if tokens > 0 and num_streams > 0 and hidden > 0 and int(h_res.shape[0]) == num_streams:
+                s_c = streams.reshape(tokens, num_streams, hidden).contiguous()
+                b_c = branch_out.reshape(tokens, hidden).contiguous()
+                hr_c = (
+                    _sinkhorn_knopp(h_res, sinkhorn_iters, eps=eps).contiguous()
+                    if sinkhorn_iters > 0
+                    else h_res.to(tp.float32).contiguous()
+                )
+                hp_c = h_post.to(tp.float32).contiguous()
+                out_c = tp.empty_like(s_c)
+                stream_ptr = _current_npu_stream_ptr(_npu_dev_index(streams))
+                if stream_ptr != 0:
+                    rc = int(
+                        launch_fn(
+                            ctypes.c_void_p(stream_ptr),
+                            ctypes.c_void_p(s_c.data_ptr()),
+                            ctypes.c_void_p(b_c.data_ptr()),
+                            ctypes.c_void_p(hr_c.data_ptr()),
+                            ctypes.c_void_p(hp_c.data_ptr()),
+                            ctypes.c_void_p(out_c.data_ptr()),
+                            tokens,
+                            num_streams,
+                            hidden,
+                        )
+                    )
+                    if rc == 0:
+                        return out_c.reshape(orig_shape)
+
+    return _default_mhc_residual(
+        streams,
+        branch_out,
+        h_res,
+        h_post,
+        sinkhorn_iters=sinkhorn_iters,
+        eps=eps,
+    )
+
+
+_FIA_V5_CACHE: tuple[Any, bool] | None = None
+
+
+def _get_fia_v5_lib() -> Any | None:
+    global _FIA_V5_CACHE
+    if _FIA_V5_CACHE is not None:
+        lib, ok = _FIA_V5_CACHE
+        return lib if ok else None
+    from . import distributed as _dist
+
+    lib = _dist._bindings()
+    ok = bool(lib.tp_npu_paged_attention_fia_v5_available() != 0)
+    _FIA_V5_CACHE = (lib, ok)
+    return lib if ok else None
+
+
+def _npu_rope_and_cache_write(
+    query: tp.Tensor,
+    key: tp.Tensor,
+    value: tp.Tensor,
+    positions: tp.Tensor,
+    slot_mapping: tp.Tensor,
+    cos_cache: tp.Tensor,
+    sin_cache: tp.Tensor,
+    key_cache: tp.Tensor,
+    value_cache: tp.Tensor,
+    active: tp.Tensor | None = None,
+) -> tp.Tensor:
+    """Single-kernel 48-core AscendC NeoX RoPE + paged KV cache scatter."""
+    if (
+        _is_npu_tensor(query)
+        and _is_npu_tensor(key)
+        and _is_npu_tensor(value)
+        and query.dtype == tp.bfloat16
+        and key.dtype == tp.bfloat16
+        and value.dtype == tp.bfloat16
+        and key_cache.dtype == tp.bfloat16
+        and value_cache.dtype == tp.bfloat16
+        and cos_cache.dtype == tp.float32
+        and sin_cache.dtype == tp.float32
+        and query.dim() == 3
+        and key.dim() == 3
+        and value.dim() == 3
+        and key_cache.is_contiguous()
+        and value_cache.is_contiguous()
+        and os.environ.get("TP_NPU_ASCENDC_ROPE_KV", "1") != "0"
+    ):
+        tokens, num_q_heads, head_dim = (int(d) for d in query.shape)
+        num_kv_heads = int(key.shape[1])
+        if (
+            tokens > 0
+            and head_dim > 0
+            and head_dim <= 512
+            and (head_dim % 32) == 0
+            and int(key.shape[0]) == tokens
+            and int(value.shape[0]) == tokens
+            and int(key.shape[2]) == head_dim
+            and int(value.shape[1]) == num_kv_heads
+            and int(value.shape[2]) == head_dim
+            and int(cos_cache.shape[-1]) == head_dim // 2
+            and int(sin_cache.shape[-1]) == head_dim // 2
+        ):
+            lib = _get_ascendc_lib()
+            launch_fn = (
+                getattr(lib, "tp_rope_kv_cache_bf16_launch", None)
+                if lib is not None
+                else None
+            )
+            if launch_fn is not None:
+                # Accept strided fused-QKV slices directly without contiguous copies
+                # whenever each token row's [H, D] block is contiguous.
+                def _row_view(t: tp.Tensor, h: int) -> tuple[tp.Tensor, int]:
+                    st = t.stride()
+                    if st[2] == 1 and (h == 1 or st[1] == head_dim) and (tokens == 1 or (st[0] % 16) == 0):
+                        return t, int(st[0])
+                    tc = t.contiguous()
+                    return tc, h * head_dim
+
+                q_in, q_stride = _row_view(query, num_q_heads)
+                k_in, k_stride = _row_view(key, num_kv_heads)
+                v_in, v_stride = _row_view(value, num_kv_heads)
+                pos_c = (
+                    positions
+                    if positions.dtype == tp.int64 and positions.is_contiguous()
+                    else positions.to(tp.int64).contiguous()
+                )
+                slot_c = (
+                    slot_mapping
+                    if slot_mapping.dtype == tp.int64 and slot_mapping.is_contiguous()
+                    else slot_mapping.to(tp.int64).contiguous()
+                )
+                cos_c = cos_cache if cos_cache.is_contiguous() else cos_cache.contiguous()
+                sin_c = sin_cache if sin_cache.is_contiguous() else sin_cache.contiguous()
+                has_active = 0
+                act_ptr = 0
+                act_c = None
+                if active is not None:
+                    act_c = (
+                        active
+                        if active.dtype in (tp.bool, tp.uint8) and active.is_contiguous()
+                        else active.to(tp.uint8).contiguous()
+                    )
+                    has_active = 1
+                    act_ptr = act_c.data_ptr()
+
+                q_out = tp.empty((tokens, num_q_heads, head_dim), dtype=tp.bfloat16, device=query.device)
+                stream_ptr = _current_npu_stream_ptr(_npu_dev_index(query))
+                if stream_ptr != 0:
+                    rc = int(
+                        launch_fn(
+                            ctypes.c_void_p(stream_ptr),
+                            ctypes.c_void_p(q_in.data_ptr()),
+                            ctypes.c_void_p(k_in.data_ptr()),
+                            ctypes.c_void_p(v_in.data_ptr()),
+                            ctypes.c_void_p(pos_c.data_ptr()),
+                            ctypes.c_void_p(slot_c.data_ptr()),
+                            ctypes.c_void_p(cos_c.data_ptr()),
+                            ctypes.c_void_p(sin_c.data_ptr()),
+                            ctypes.c_void_p(act_ptr),
+                            ctypes.c_void_p(key_cache.data_ptr()),
+                            ctypes.c_void_p(value_cache.data_ptr()),
+                            ctypes.c_void_p(q_out.data_ptr()),
+                            tokens,
+                            num_q_heads,
+                            num_kv_heads,
+                            head_dim,
+                            q_stride,
+                            k_stride,
+                            v_stride,
+                            has_active,
+                        )
+                    )
+                    if rc == 0:
+                        return q_out
+
+    from tensorplay.ops.mega import _default_rope_and_cache_write
+
+    return _default_rope_and_cache_write(
+        query,
+        key,
+        value,
+        positions,
+        slot_mapping,
+        cos_cache,
+        sin_cache,
+        key_cache,
+        value_cache,
+        active,
+    )
+
+
+class _NpuFractalNzWeight:
+    """Pre-packed FRACTAL_NZ [N/16, K/16, 16, 16] weight for direct Cube aclnnMm."""
+
+    __slots__ = ("nz", "out_features", "in_features", "dtype_code", "device_index", "dtype")
+
+    def __init__(self, weight: tp.Tensor) -> None:
+        from . import distributed as _dist
+
+        n, k = int(weight.shape[0]), int(weight.shape[1])
+        # Direct [N, K] -> [N/16, K/16, 16_k, 16_n] FRACTAL_NZ of W^T [K, N].
+        self.nz = (
+            weight.detach()
+            .view(n // 16, 16, k // 16, 16)
+            .permute(0, 2, 3, 1)
+            .contiguous()
+        )
+        self.out_features = n
+        self.in_features = k
+        self.dtype = weight.dtype
+        self.dtype_code = _dist._dtype_code(self.nz)
+        self.device_index = _npu_dev_index(self.nz)
+
+
+class _NpuFractalNzExpertWeight:
+    """Pre-packed 3-D FRACTAL_NZ [E, N/16, K/16, 16, 16] MoE expert weight."""
+
+    __slots__ = (
+        "nz",
+        "num_experts",
+        "in_features",
+        "out_features",
+        "shape",
+        "dtype",
+        "dtype_code",
+        "device_index",
+    )
+
+    def __init__(self, weight_enk: tp.Tensor) -> None:
+        from . import distributed as _dist
+
+        e, n, k = (int(d) for d in weight_enk.shape)
+        # Direct [E, N, K] -> [E, N/16, K/16, 16_k, 16_n] FRACTAL_NZ of W^T [E, K, N].
+        self.nz = (
+            weight_enk.detach()
+            .view(e, n // 16, 16, k // 16, 16)
+            .permute(0, 1, 3, 4, 2)
+            .contiguous()
+        )
+        self.num_experts = e
+        self.in_features = k
+        self.out_features = n
+        self.shape = (e, k, n)
+        self.dtype = weight_enk.dtype
+        self.dtype_code = _dist._dtype_code(self.nz)
+        self.device_index = _npu_dev_index(self.nz)
+
+
+def _npu_pack_linear_weight(weight: tp.Tensor) -> Any:
+    """Pack a 2-D [N, K] or 3-D MoE [E, N, K] BF16/FP16 weight into native FRACTAL_NZ."""
+    if (
+        _is_npu_tensor(weight)
+        and weight.dtype in (tp.bfloat16, tp.float16)
+        and os.environ.get("TP_NPU_FRACTAL_NZ", "1") != "0"
+    ):
+        if (
+            weight.dim() == 2
+            and int(weight.shape[0]) > 0
+            and int(weight.shape[1]) > 0
+            and (int(weight.shape[0]) % 16) == 0
+            and (int(weight.shape[1]) % 16) == 0
+            and int(weight.shape[0]) <= 65536
+        ):
+            return _NpuFractalNzWeight(weight)
+        if (
+            weight.dim() == 3
+            and int(weight.shape[0]) > 0
+            and int(weight.shape[1]) > 0
+            and int(weight.shape[2]) > 0
+            and (int(weight.shape[1]) % 16) == 0
+            and (int(weight.shape[2]) % 16) == 0
+        ):
+            return _NpuFractalNzExpertWeight(weight)
+    return weight
+
+
+def _npu_packed_linear(
+    input: tp.Tensor,
+    packed_weight: Any,
+    bias: tp.Tensor | None = None,
+) -> tp.Tensor:
+    if isinstance(packed_weight, _NpuFractalNzWeight) and _is_npu_tensor(input):
+        from . import distributed as _dist
+
+        x = input if input.is_contiguous() else input.contiguous()
+        k = packed_weight.in_features
+        n = packed_weight.out_features
+        if x.dtype == packed_weight.dtype and int(x.shape[-1]) == k and x.numel() > 0:
+            m = int(x.numel()) // k
+            out_2d = tp.empty((m, n), dtype=x.dtype, device=x.device)
+            lib = _dist._bindings()
+            rc = int(
+                lib.tp_npu_mm_nz(
+                    _dist._handle(x),
+                    m,
+                    k,
+                    _dist._handle(packed_weight.nz),
+                    n,
+                    packed_weight.dtype_code,
+                    _dist._handle(out_2d),
+                    packed_weight.device_index,
+                )
+            )
+            if rc == 0:
+                out = out_2d if x.dim() == 2 else out_2d.view(*x.shape[:-1], n)
+                return out if bias is None else out + bias
+    return F.linear(input, packed_weight, bias)
 
 
 def _try_paged_attention_fia_v5(
@@ -160,8 +744,13 @@ def _try_paged_attention_fia_v5(
     *,
     attn_scale: float,
     causal: bool,
+    input_layout: bytes = b"BNSD",
+    seqused_k_host: Any = None,
 ) -> tp.Tensor | None:
-    batch, num_heads, q_len, head_dim = (int(d) for d in q4.shape)
+    if input_layout == b"BSND":
+        batch, q_len, num_heads, head_dim = (int(d) for d in q4.shape)
+    else:
+        batch, num_heads, q_len, head_dim = (int(d) for d in q4.shape)
     block_size = int(key_cache.shape[1])
     num_kv_heads = int(key_cache.shape[2])
     v_dim = int(value_cache.shape[3])
@@ -179,18 +768,22 @@ def _try_paged_attention_fia_v5(
         or num_kv_heads <= 0
         or (num_heads % num_kv_heads) != 0
         or (causal and q_len > 1)
-        or _is_capturing()
     ):
         return None
-    from . import distributed as _dist
-
-    lib = _dist._bindings()
-    if lib.tp_npu_paged_attention_fia_v5_available() == 0:
+    lib = _get_fia_v5_lib()
+    if lib is None:
         return None
 
-    seq_kv_vals = [int(v) for v in seqused_k.to("cpu").reshape(-1).tolist()]
+    if seqused_k_host is not None:
+        seq_kv_vals = [int(v) for v in seqused_k_host]
+    else:
+        if _is_capturing():
+            return None
+        seq_kv_vals = [int(v) for v in seqused_k.to("cpu").reshape(-1).tolist()]
     if len(seq_kv_vals) != batch or any(v <= 0 for v in seq_kv_vals):
         return None
+
+    from . import distributed as _dist
 
     dev = _npu_dev_index(q4)
     q_in = q4 if q4.is_contiguous() else q4.contiguous()
@@ -224,7 +817,7 @@ def _try_paged_attention_fia_v5(
         None, 0,
         num_heads, num_kv_heads, float(attn_scale),
         block_size, 0, 2147483647, 2147483647,
-        0, b"BNSD",
+        0, input_layout,
         _dist._handle(out), o_sh, o_st, out.dim(),
         dev,
     )
@@ -244,29 +837,51 @@ def _npu_paged_attention(
     causal: bool = True,
     window_size: tuple[int, int] = (-1, -1),
     softcap: float = 0.0,
+    seqused_k_host: Any = None,
 ) -> tp.Tensor:
     """Single-kernel CANN 9.2 FIA V5 paged attention with zero-sync vectorized fallback."""
     squeeze_q = query.dim() == 3
+    # Decode fast path (3-D [B, H, D] -> zero-copy BSND [B, 1, H, D])
+    if softcap == 0.0 and window_size == (-1, -1):
+        if squeeze_q:
+            head_dim = int(query.shape[2])
+            attn_scale = (1.0 / math.sqrt(head_dim)) if scale is None else float(scale)
+            fia_out = _try_paged_attention_fia_v5(
+                query.unsqueeze(1),
+                key_cache,
+                value_cache,
+                block_table,
+                seqused_k,
+                attn_scale=attn_scale,
+                causal=causal,
+                input_layout=b"BSND",
+                seqused_k_host=seqused_k_host,
+            )
+            if fia_out is not None:
+                return fia_out.squeeze(1)
+        else:
+            head_dim = int(query.shape[3])
+            attn_scale = (1.0 / math.sqrt(head_dim)) if scale is None else float(scale)
+            fia_out = _try_paged_attention_fia_v5(
+                query,
+                key_cache,
+                value_cache,
+                block_table,
+                seqused_k,
+                attn_scale=attn_scale,
+                causal=causal,
+                input_layout=b"BNSD",
+                seqused_k_host=seqused_k_host,
+            )
+            if fia_out is not None:
+                return fia_out
+
     q4 = query.unsqueeze(2) if squeeze_q else query
     batch, num_heads, q_len, head_dim = (int(d) for d in q4.shape)
     block_size = int(key_cache.shape[1])
     num_kv_heads = int(key_cache.shape[2])
     v_dim = int(value_cache.shape[3])
     attn_scale = (1.0 / math.sqrt(head_dim)) if scale is None else float(scale)
-
-    # Fast Path 1: single-kernel CANN 9.2 aclnnFusedInferAttentionScoreV5 paged attention.
-    if softcap == 0.0 and window_size == (-1, -1):
-        fia_out = _try_paged_attention_fia_v5(
-            q4,
-            key_cache,
-            value_cache,
-            block_table,
-            seqused_k,
-            attn_scale=attn_scale,
-            causal=causal,
-        )
-        if fia_out is not None:
-            return fia_out.squeeze(2) if squeeze_q else fia_out
 
     if not _is_npu_tensor(q4):
         from tensorplay.ops.mega import _default_paged_attention
@@ -510,6 +1125,505 @@ def _npu_varlen_flash_attn(
     )
 
 
+def _npu_offset_rms_norm(
+    x: tp.Tensor,
+    weight: tp.Tensor,
+    eps: float = 1e-6,
+) -> tp.Tensor:
+    """Single-kernel CANN ``aclnnGemmaRmsNorm`` (``rms_norm(x) * (1 + weight)``)."""
+    if (
+        _is_npu_tensor(x)
+        and _is_npu_tensor(weight)
+        and x.dtype in (tp.float16, tp.bfloat16, tp.float32)
+        and weight.dtype == x.dtype
+        and weight.dim() == 1
+        and int(weight.shape[0]) == int(x.shape[-1])
+        and x.numel() > 0
+    ):
+        from . import distributed as _dist
+
+        x_in = x if x.is_contiguous() else x.contiguous()
+        w_in = weight if weight.is_contiguous() else weight.contiguous()
+        y_out = tp.empty_like(x_in)
+        rstd_shape = tuple(x_in.shape[:-1]) + (1,)
+        rstd_out = tp.empty(rstd_shape, dtype=tp.float32, device=x_in.device)
+        lib = _dist._bindings()
+        rc = int(
+            lib.tp_npu_gemma_rms_norm(
+                _dist._handle(x_in), _dist._i64_array(x_in.shape), _dist._i64_array(x_in.stride()), x_in.dim(), _dist._dtype_code(x_in),
+                _dist._handle(w_in), _dist._i64_array(w_in.shape), _dist._i64_array(w_in.stride()), w_in.dim(),
+                float(eps),
+                _dist._handle(y_out), _dist._i64_array(y_out.shape), _dist._i64_array(y_out.stride()), y_out.dim(),
+                _dist._handle(rstd_out), _dist._i64_array(rstd_out.shape), _dist._i64_array(rstd_out.stride()), rstd_out.dim(),
+                _npu_dev_index(x_in),
+            )
+        )
+        if rc == 0:
+            return y_out
+    return tp.rms_norm(x, (int(x.shape[-1]),), weight=weight + 1.0, eps=eps)
+
+
+def _npu_clipped_swiglu(
+    x: tp.Tensor,
+    *,
+    alpha: float = 1.702,
+    limit: float = 7.0,
+    bias: float = 1.0,
+    interleaved: bool = False,
+) -> tp.Tensor:
+    """Single-kernel CANN ``aclnnClippedSwiglu``."""
+    if (
+        _is_npu_tensor(x)
+        and x.dtype in (tp.float16, tp.bfloat16, tp.float32)
+        and x.dim() >= 1
+        and (int(x.shape[-1]) % 2) == 0
+        and x.numel() > 0
+    ):
+        from . import distributed as _dist
+
+        x_in = x if x.is_contiguous() else x.contiguous()
+        out_shape = tuple(x_in.shape[:-1]) + (int(x_in.shape[-1]) // 2,)
+        out = tp.empty(out_shape, dtype=x_in.dtype, device=x_in.device)
+        lib = _dist._bindings()
+        rc = int(
+            lib.tp_npu_clipped_swiglu(
+                _dist._handle(x_in), _dist._i64_array(x_in.shape), _dist._i64_array(x_in.stride()), x_in.dim(), _dist._dtype_code(x_in),
+                -1, float(alpha), float(limit), float(bias), 1 if interleaved else 0,
+                _dist._handle(out), _dist._i64_array(out.shape), _dist._i64_array(out.stride()), out.dim(),
+                _npu_dev_index(x_in),
+            )
+        )
+        if rc == 0:
+            return out
+    from tensorplay.ops.mega import _default_clipped_swiglu
+
+    return _default_clipped_swiglu(
+        x, alpha=alpha, limit=limit, bias=bias, interleaved=interleaved
+    )
+
+
+def _npu_moe_gating_topk_softmax(
+    router_logits: tp.Tensor,
+    top_k: int,
+    *,
+    renorm: bool = True,
+) -> tuple[tp.Tensor, tp.Tensor]:
+    """Single-kernel CANN ``aclnnMoeGatingTopKSoftmaxV2``."""
+    if (
+        _is_npu_tensor(router_logits)
+        and router_logits.dim() == 2
+        and router_logits.dtype in (tp.float16, tp.bfloat16, tp.float32)
+        and router_logits.numel() > 0
+        and 0 < int(top_k) <= int(router_logits.shape[-1])
+    ):
+        from . import distributed as _dist
+
+        x_in = router_logits if router_logits.is_contiguous() else router_logits.contiguous()
+        t_len = int(x_in.shape[0])
+        k = int(top_k)
+        y_out = tp.empty((t_len, k), dtype=x_in.dtype, device=x_in.device)
+        idx_out = tp.empty((t_len, k), dtype=tp.int32, device=x_in.device)
+        lib = _dist._bindings()
+        rc = int(
+            lib.tp_npu_moe_gating_topk_softmax(
+                _dist._handle(x_in), _dist._i64_array(x_in.shape), _dist._i64_array(x_in.stride()), x_in.dim(), _dist._dtype_code(x_in),
+                k, 1 if renorm else 0,
+                _dist._handle(y_out), _dist._i64_array(y_out.shape), _dist._i64_array(y_out.stride()), y_out.dim(),
+                _dist._handle(idx_out), _dist._i64_array(idx_out.shape), _dist._i64_array(idx_out.stride()), idx_out.dim(),
+                _npu_dev_index(x_in),
+            )
+        )
+        if rc == 0:
+            return y_out, idx_out
+    from tensorplay.ops.mega import _default_moe_gating_topk_softmax
+
+    return _default_moe_gating_topk_softmax(router_logits, top_k, renorm=renorm)
+
+
+def _npu_moe_init_routing(
+    hidden: tp.Tensor,
+    topk_ids: tp.Tensor,
+    num_experts: int,
+) -> tuple[tp.Tensor, tp.Tensor, tp.Tensor]:
+    """Single-kernel CANN ``aclnnMoeInitRoutingV2`` (token permute + cumsum group_list)."""
+    if (
+        _is_npu_tensor(hidden)
+        and _is_npu_tensor(topk_ids)
+        and hidden.dim() == 2
+        and topk_ids.dim() == 2
+        and hidden.dtype in (tp.float16, tp.bfloat16, tp.float32)
+        and int(hidden.shape[0]) == int(topk_ids.shape[0])
+        and hidden.numel() > 0
+    ):
+        from . import distributed as _dist
+
+        x_in = hidden if hidden.is_contiguous() else hidden.contiguous()
+        idx_in = (
+            topk_ids
+            if topk_ids.dtype == tp.int32 and topk_ids.is_contiguous()
+            else topk_ids.to(tp.int32).contiguous()
+        )
+        t_len, h_dim = int(x_in.shape[0]), int(x_in.shape[1])
+        top_k = int(idx_in.shape[1])
+        route_count = t_len * top_k
+        e_num = int(num_experts)
+        exp_x = tp.empty((route_count, h_dim), dtype=x_in.dtype, device=x_in.device)
+        row_idx = tp.empty((route_count,), dtype=tp.int32, device=x_in.device)
+        counts = tp.empty((e_num,), dtype=tp.int32, device=x_in.device)
+        lib = _dist._bindings()
+        rc = int(
+            lib.tp_npu_moe_init_routing_v2(
+                _dist._handle(x_in), _dist._i64_array(x_in.shape), _dist._i64_array(x_in.stride()), x_in.dim(), _dist._dtype_code(x_in),
+                _dist._handle(idx_in), _dist._i64_array(idx_in.shape), _dist._i64_array(idx_in.stride()), idx_in.dim(),
+                route_count, 0, e_num, 0, 1,  # drop_pad=0, flag=1 (cumsum)
+                _dist._handle(exp_x), _dist._i64_array(exp_x.shape), _dist._i64_array(exp_x.stride()), exp_x.dim(),
+                _dist._handle(row_idx), _dist._i64_array(row_idx.shape), _dist._i64_array(row_idx.stride()), row_idx.dim(),
+                _dist._handle(counts), _dist._i64_array(counts.shape), _dist._i64_array(counts.stride()), counts.dim(),
+                _npu_dev_index(x_in),
+            )
+        )
+        if rc == 0:
+            return exp_x, row_idx, counts
+    from tensorplay.ops.mega import _default_moe_init_routing
+
+    return _default_moe_init_routing(hidden, topk_ids, num_experts)
+
+
+def _npu_moe_finalize_routing(
+    expanded_x: tp.Tensor,
+    expanded_row_idx: tp.Tensor,
+    topk_weights: tp.Tensor,
+    topk_ids: tp.Tensor,
+    *,
+    skip1: tp.Tensor | None = None,
+) -> tp.Tensor:
+    """Single-kernel CANN ``aclnnMoeFinalizeRoutingV2`` (unpermute + weighted combine)."""
+    if (
+        _is_npu_tensor(expanded_x)
+        and _is_npu_tensor(expanded_row_idx)
+        and _is_npu_tensor(topk_weights)
+        and _is_npu_tensor(topk_ids)
+        and expanded_x.dim() == 2
+        and expanded_x.dtype in (tp.float16, tp.bfloat16, tp.float32)
+        and expanded_x.numel() > 0
+    ):
+        from . import distributed as _dist
+
+        ex_in = expanded_x if expanded_x.is_contiguous() else expanded_x.contiguous()
+        ridx = (
+            expanded_row_idx
+            if expanded_row_idx.dtype == tp.int32 and expanded_row_idx.is_contiguous()
+            else expanded_row_idx.to(tp.int32).contiguous()
+        )
+        sc_in = (
+            topk_weights
+            if topk_weights.dtype == tp.float32 and topk_weights.is_contiguous()
+            else topk_weights.to(tp.float32).contiguous()
+        )
+        eidx = (
+            topk_ids
+            if topk_ids.dtype == tp.int32 and topk_ids.is_contiguous()
+            else topk_ids.to(tp.int32).contiguous()
+        )
+        t_len = int(sc_in.shape[0])
+        h_dim = int(ex_in.shape[1])
+        out = tp.empty((t_len, h_dim), dtype=ex_in.dtype, device=ex_in.device)
+        s1_ptr = None
+        s1_sh = s1_st = None
+        s1_ndim = 0
+        if skip1 is not None and _is_npu_tensor(skip1):
+            s1_c = skip1 if skip1.is_contiguous() and skip1.dtype == ex_in.dtype else skip1.to(ex_in.dtype).contiguous()
+            s1_ptr = _dist._handle(s1_c)
+            s1_sh, s1_st, s1_ndim = _dist._i64_array(s1_c.shape), _dist._i64_array(s1_c.stride()), s1_c.dim()
+        lib = _dist._bindings()
+        rc = int(
+            lib.tp_npu_moe_finalize_routing_v2(
+                _dist._handle(ex_in), _dist._i64_array(ex_in.shape), _dist._i64_array(ex_in.stride()), ex_in.dim(), _dist._dtype_code(ex_in),
+                _dist._handle(ridx), _dist._i64_array(ridx.shape), _dist._i64_array(ridx.stride()), ridx.dim(),
+                s1_ptr, s1_sh, s1_st, s1_ndim,
+                _dist._handle(sc_in), _dist._i64_array(sc_in.shape), _dist._i64_array(sc_in.stride()), sc_in.dim(), _dist._dtype_code(sc_in),
+                _dist._handle(eidx), _dist._i64_array(eidx.shape), _dist._i64_array(eidx.stride()), eidx.dim(),
+                2,  # drop_pad_mode=2 matches MoeInitRoutingV2 expanded_row_idx
+                _dist._handle(out), _dist._i64_array(out.shape), _dist._i64_array(out.stride()), out.dim(),
+                _npu_dev_index(ex_in),
+            )
+        )
+        if rc == 0:
+            return out
+    from tensorplay.ops.mega import _default_moe_finalize_routing
+
+    return _default_moe_finalize_routing(
+        expanded_x, expanded_row_idx, topk_weights, topk_ids, skip1=skip1
+    )
+
+
+def _npu_matmul_all_reduce(
+    x: tp.Tensor,
+    weight: tp.Tensor,
+    *,
+    bias: tp.Tensor | None = None,
+    group_name: str = "",
+    reduce_fn: Any = None,
+) -> tp.Tensor:
+    """MC2 hardware-overlapped ``aclnnMatmulAllReduce`` with transparent fallback."""
+    if (
+        group_name
+        and _is_npu_tensor(x)
+        and _is_npu_tensor(weight)
+        and x.dtype in (tp.float16, tp.bfloat16)
+        and weight.dtype == x.dtype
+        and weight.dim() == 2
+        and x.numel() > 0
+    ):
+        try:
+            from . import distributed as _dist
+
+            lib = _dist._bindings()
+            if lib.tp_npu_matmul_all_reduce_available() == 1:
+                x2d = x.reshape(-1, int(x.shape[-1]))
+                x1_c = x2d if x2d.is_contiguous() else x2d.contiguous()
+                # Accept either standard [N, K] weight or pre-transposed [K, N].
+                if int(weight.shape[0]) == int(x1_c.shape[-1]) and int(weight.shape[1]) != int(x1_c.shape[-1]):
+                    x2_c = weight if weight.is_contiguous() else weight.contiguous()
+                    out_n = int(x2_c.shape[1])
+                else:
+                    x2_c = weight.t().contiguous()
+                    out_n = int(weight.shape[0])
+                out2d = tp.empty((int(x1_c.shape[0]), out_n), dtype=x1_c.dtype, device=x1_c.device)
+                b_ptr = ctypes.c_void_p(0)
+                b_sh = b_st = None
+                b_nd = 0
+                if bias is not None:
+                    b_c = bias if bias.is_contiguous() else bias.contiguous()
+                    b_ptr = _dist._handle(b_c)
+                    b_sh, b_st, b_nd = _dist._i64_array(b_c.shape), _dist._i64_array(b_c.stride()), int(b_c.dim())
+                rc = int(
+                    lib.tp_npu_matmul_all_reduce(
+                        _dist._handle(x1_c), _dist._i64_array(x1_c.shape), _dist._i64_array(x1_c.stride()), int(x1_c.dim()), _dist._dtype_code(x1_c),
+                        _dist._handle(x2_c), _dist._i64_array(x2_c.shape), _dist._i64_array(x2_c.stride()), int(x2_c.dim()),
+                        b_ptr, b_sh, b_st, b_nd,
+                        _dist._handle(out2d), _dist._i64_array(out2d.shape), _dist._i64_array(out2d.stride()), int(out2d.dim()),
+                        group_name.encode("utf-8"),
+                        b"sum",
+                        0,
+                        1,
+                        _npu_dev_index(x1_c),
+                    )
+                )
+                if rc == 0:
+                    return out2d if x.dim() == 2 else out2d.view(*x.shape[:-1], out_n)
+        except Exception:
+            pass
+    from tensorplay.ops.mega import _default_matmul_all_reduce
+
+    return _default_matmul_all_reduce(
+        x, weight, bias=bias, group_name=group_name, reduce_fn=reduce_fn
+    )
+
+
+def _npu_fused_qkv_norm_rope_cache_write(
+    qkv: tp.Tensor,
+    q_norm_weight: tp.Tensor,
+    k_norm_weight: tp.Tensor,
+    eps: float,
+    positions: tp.Tensor,
+    slot_mapping: tp.Tensor,
+    cos_cache: tp.Tensor,
+    sin_cache: tp.Tensor,
+    key_cache: tp.Tensor,
+    value_cache: tp.Tensor,
+    active: tp.Tensor | None = None,
+    *,
+    num_query_heads: int,
+    num_kv_heads: int,
+) -> tp.Tensor:
+    """Single-kernel CANN ``aclnnQkvRmsNormRopeCache`` with AscendC RoPE+KV fallback."""
+    head_dim = int(q_norm_weight.numel())
+    q_size = num_query_heads * head_dim
+    kv_size = num_kv_heads * head_dim
+    if (
+        _is_npu_tensor(qkv)
+        and active is None
+        and qkv.dtype in (tp.float16, tp.bfloat16)
+        and q_norm_weight.dtype == qkv.dtype
+        and k_norm_weight.dtype == qkv.dtype
+        and key_cache.dtype == qkv.dtype
+        and value_cache.dtype == qkv.dtype
+        and qkv.dim() == 2
+        and int(qkv.shape[-1]) == q_size + 2 * kv_size
+        and qkv.numel() > 0
+        and os.environ.get("TP_NPU_QKV_NORM_ROPE_CACHE", "1") != "0"
+    ):
+        from . import distributed as _dist
+
+        t_len = int(qkv.shape[0])
+        qkv_in = qkv.view(t_len, 1, q_size + 2 * kv_size).contiguous()
+        pos_i64 = positions if positions.dtype == tp.int64 else positions.long()
+        cos_h = cos_cache.index_select(0, pos_i64).to(qkv.dtype)
+        sin_h = sin_cache.index_select(0, pos_i64).to(qkv.dtype)
+        cos_f = tp.cat((cos_h, cos_h), dim=-1).view(t_len, 1, 1, head_dim).contiguous()
+        sin_f = tp.cat((sin_h, sin_h), dim=-1).view(t_len, 1, 1, head_dim).contiguous()
+        idx_i64 = (
+            slot_mapping
+            if slot_mapping.dtype == tp.int64 and slot_mapping.is_contiguous()
+            else slot_mapping.to(tp.int64).contiguous()
+        )
+        q_out = tp.empty((t_len, 1, num_query_heads, head_dim), dtype=qkv.dtype, device=qkv.device)
+        qg_c = q_norm_weight if q_norm_weight.is_contiguous() else q_norm_weight.contiguous()
+        kg_c = k_norm_weight if k_norm_weight.is_contiguous() else k_norm_weight.contiguous()
+        lib = _dist._bindings()
+        rc = int(
+            lib.tp_npu_qkv_rms_norm_rope_cache(
+                _dist._handle(qkv_in), _dist._i64_array(qkv_in.shape), _dist._i64_array(qkv_in.stride()), qkv_in.dim(), _dist._dtype_code(qkv_in),
+                _dist._handle(qg_c), _dist._i64_array(qg_c.shape), _dist._i64_array(qg_c.stride()), qg_c.dim(),
+                _dist._handle(kg_c), _dist._i64_array(kg_c.shape), _dist._i64_array(kg_c.stride()), kg_c.dim(),
+                _dist._handle(cos_f), _dist._i64_array(cos_f.shape), _dist._i64_array(cos_f.stride()), cos_f.dim(),
+                _dist._handle(sin_f), _dist._i64_array(sin_f.shape), _dist._i64_array(sin_f.stride()), sin_f.dim(),
+                _dist._handle(idx_i64), _dist._i64_array(idx_i64.shape), _dist._i64_array(idx_i64.stride()), idx_i64.dim(),
+                _dist._handle(q_out), _dist._i64_array(q_out.shape), _dist._i64_array(q_out.stride()), q_out.dim(),
+                _dist._handle(key_cache), _dist._i64_array(key_cache.shape), _dist._i64_array(key_cache.stride()), key_cache.dim(),
+                _dist._handle(value_cache), _dist._i64_array(value_cache.shape), _dist._i64_array(value_cache.stride()), value_cache.dim(),
+                q_size, kv_size, kv_size, num_query_heads, num_kv_heads,
+                float(eps), _npu_dev_index(qkv_in),
+            )
+        )
+        if rc == 0:
+            return q_out.squeeze(1)
+
+    # Fast fallback: CANN aclnnRmsNorm on Q & K + single-kernel AscendC RoPE+KV!
+    q, k, v = qkv.split((q_size, kv_size, kv_size), dim=-1)
+    q = _npu_rms_norm(q.view(-1, num_query_heads, head_dim), q_norm_weight, eps)
+    k = _npu_rms_norm(k.view(-1, num_kv_heads, head_dim), k_norm_weight, eps)
+    return _npu_rope_and_cache_write(
+        q,
+        k,
+        v.view(-1, num_kv_heads, head_dim),
+        positions,
+        slot_mapping,
+        cos_cache,
+        sin_cache,
+        key_cache,
+        value_cache,
+        active,
+    )
+
+
+def _npu_kv_rms_norm_rope_cache(
+    kv: tp.Tensor,
+    gamma: tp.Tensor,
+    cos: tp.Tensor,
+    sin: tp.Tensor,
+    slot_mapping: tp.Tensor,
+    k_rope_cache: tp.Tensor,
+    ckv_cache: tp.Tensor,
+    eps: float = 1e-6,
+) -> tuple[tp.Tensor, tp.Tensor]:
+    """Single-kernel CANN ``aclnnKvRmsNormRopeCacheV2`` for MLA KV compression."""
+    if (
+        _is_npu_tensor(kv)
+        and kv.dtype in (tp.float16, tp.bfloat16)
+        and gamma.dtype == kv.dtype
+        and kv.dim() == 4
+        and kv.numel() > 0
+    ):
+        from . import distributed as _dist
+
+        kv_in = kv if kv.is_contiguous() else kv.contiguous()
+        g_in = gamma if gamma.is_contiguous() else gamma.contiguous()
+        cos_in = cos.to(kv.dtype).contiguous()
+        sin_in = sin.to(kv.dtype).contiguous()
+        idx_in = (
+            slot_mapping
+            if slot_mapping.dtype == tp.int64 and slot_mapping.is_contiguous()
+            else slot_mapping.to(tp.int64).contiguous()
+        )
+        kv_lora = int(g_in.numel())
+        rope_dim = int(kv_in.shape[-1]) - kv_lora
+        b, s, n = int(kv_in.shape[0]), int(kv_in.shape[1]), int(kv_in.shape[2])
+        kro = tp.empty((b, s, n, rope_dim), dtype=kv_in.dtype, device=kv_in.device)
+        ckvo = tp.empty((b, s, n, kv_lora), dtype=kv_in.dtype, device=kv_in.device)
+        lib = _dist._bindings()
+        rc = int(
+            lib.tp_npu_kv_rms_norm_rope_cache_v2(
+                _dist._handle(kv_in), _dist._i64_array(kv_in.shape), _dist._i64_array(kv_in.stride()), kv_in.dim(), _dist._dtype_code(kv_in),
+                _dist._handle(g_in), _dist._i64_array(g_in.shape), _dist._i64_array(g_in.stride()), g_in.dim(),
+                _dist._handle(cos_in), _dist._i64_array(cos_in.shape), _dist._i64_array(cos_in.stride()), cos_in.dim(),
+                _dist._handle(sin_in), _dist._i64_array(sin_in.shape), _dist._i64_array(sin_in.stride()), sin_in.dim(),
+                _dist._handle(idx_in), _dist._i64_array(idx_in.shape), _dist._i64_array(idx_in.stride()), idx_in.dim(),
+                _dist._handle(k_rope_cache), _dist._i64_array(k_rope_cache.shape), _dist._i64_array(k_rope_cache.stride()), k_rope_cache.dim(),
+                _dist._handle(ckv_cache), _dist._i64_array(ckv_cache.shape), _dist._i64_array(ckv_cache.stride()), ckv_cache.dim(),
+                float(eps), 1,
+                _dist._handle(kro), _dist._i64_array(kro.shape), _dist._i64_array(kro.stride()), kro.dim(),
+                _dist._handle(ckvo), _dist._i64_array(ckvo.shape), _dist._i64_array(ckvo.stride()), ckvo.dim(),
+                _npu_dev_index(kv_in),
+            )
+        )
+        if rc == 0:
+            return kro, ckvo
+    from tensorplay.ops.mega import _default_kv_rms_norm_rope_cache
+
+    return _default_kv_rms_norm_rope_cache(
+        kv, gamma, cos, sin, slot_mapping, k_rope_cache, ckv_cache, eps
+    )
+
+
+def _npu_fused_add_rms_norm_dynamic_quant(
+    x: tp.Tensor,
+    residual: tp.Tensor,
+    weight: tp.Tensor,
+    eps: float = 1e-6,
+    *,
+    smooth_scale: tp.Tensor | None = None,
+) -> tuple[tp.Tensor, tp.Tensor, tp.Tensor]:
+    """Single-kernel CANN ``aclnnAddRmsNormDynamicQuantV2`` for W8A8 serving."""
+    if (
+        _is_npu_tensor(x)
+        and _is_npu_tensor(residual)
+        and _is_npu_tensor(weight)
+        and x.dtype in (tp.float16, tp.bfloat16)
+        and residual.dtype == x.dtype
+        and weight.dtype == x.dtype
+        and x.shape == residual.shape
+        and x.dim() >= 2
+        and x.numel() > 0
+    ):
+        from . import distributed as _dist
+
+        x1 = x if x.is_contiguous() else x.contiguous()
+        x2 = residual if residual.is_contiguous() else residual.contiguous()
+        g = weight if weight.is_contiguous() else weight.contiguous()
+        sm_ptr = sm_sh = sm_st = None
+        sm_nd = 0
+        if smooth_scale is not None:
+            sm_c = smooth_scale.to(x1.dtype).contiguous()
+            sm_ptr = _dist._handle(sm_c)
+            sm_sh, sm_st, sm_nd = _dist._i64_array(sm_c.shape), _dist._i64_array(sm_c.stride()), sm_c.dim()
+        y1 = tp.empty(x1.shape, dtype=tp.int8, device=x1.device)
+        x_out = tp.empty_like(x1)
+        scale1 = tp.empty(tuple(x1.shape[:-1]), dtype=tp.float32, device=x1.device)
+        lib = _dist._bindings()
+        rc = int(
+            lib.tp_npu_add_rms_norm_dynamic_quant_v2(
+                _dist._handle(x1), _dist._i64_array(x1.shape), _dist._i64_array(x1.stride()), x1.dim(), _dist._dtype_code(x1),
+                _dist._handle(x2), _dist._i64_array(x2.shape), _dist._i64_array(x2.stride()), x2.dim(),
+                _dist._handle(g), _dist._i64_array(g.shape), _dist._i64_array(g.stride()), g.dim(),
+                sm_ptr, sm_sh, sm_st, sm_nd,
+                float(eps),
+                _dist._handle(y1), _dist._i64_array(y1.shape), _dist._i64_array(y1.stride()), y1.dim(),
+                _dist._handle(x_out), _dist._i64_array(x_out.shape), _dist._i64_array(x_out.stride()), x_out.dim(),
+                _dist._handle(scale1), _dist._i64_array(scale1.shape), _dist._i64_array(scale1.stride()), scale1.dim(),
+                _npu_dev_index(x1),
+            )
+        )
+        if rc == 0:
+            return y1, scale1, x_out
+    from tensorplay.ops.mega import _default_fused_add_rms_norm_dynamic_quant
+
+    return _default_fused_add_rms_norm_dynamic_quant(
+        x, residual, weight, eps, smooth_scale=smooth_scale
+    )
+
+
 def _npu_w4a16_mm(
     x: tp.Tensor,
     qweight: tp.Tensor,
@@ -522,6 +1636,53 @@ def _npu_w4a16_mm(
 ) -> tp.Tensor:
     if _is_npu_tensor(x) and _is_npu_tensor(qweight):
         compute_dtype = out_dtype if out_dtype is not None else x.dtype
+        # Fast Path 1: Native CANN aclnnWeightQuantBatchMatmulV2 for INT8 [K, N] weights.
+        if (
+            qweight.dtype == tp.int8
+            and qweight.dim() == 2
+            and compute_dtype in (tp.float16, tp.bfloat16)
+            and int(x.shape[-1]) == int(qweight.shape[0])
+            and x.numel() > 0
+        ):
+            try:
+                from . import distributed as _dist
+
+                x2d = x.to(compute_dtype).reshape(-1, int(x.shape[-1])).contiguous()
+                w_in = qweight if qweight.is_contiguous() else qweight.contiguous()
+                n_out = int(w_in.shape[1])
+                k_in = int(w_in.shape[0])
+                aqs = scales.to(compute_dtype).contiguous()
+                aqo_ptr = aqo_sh = aqo_st = None
+                aqo_ndim = 0
+                if zeros is not None:
+                    aqo_c = zeros.to(compute_dtype).contiguous()
+                    aqo_ptr = _dist._handle(aqo_c)
+                    aqo_sh, aqo_st, aqo_ndim = _dist._i64_array(aqo_c.shape), _dist._i64_array(aqo_c.stride()), aqo_c.dim()
+                b_ptr = b_sh = b_st = None
+                b_ndim = b_dt = 0
+                if bias is not None:
+                    b_c = bias.to(compute_dtype).contiguous()
+                    b_ptr = _dist._handle(b_c)
+                    b_sh, b_st, b_ndim, b_dt = _dist._i64_array(b_c.shape), _dist._i64_array(b_c.stride()), b_c.dim(), _dist._dtype_code(b_c)
+                out2d = tp.empty((int(x2d.shape[0]), n_out), dtype=compute_dtype, device=x2d.device)
+                gs = int(group_size) if (aqs.dim() == 2 and int(aqs.shape[0]) == k_in // max(int(group_size), 1)) else 0
+                lib = _dist._bindings()
+                rc = int(
+                    lib.tp_npu_weight_quant_matmul_v2(
+                        _dist._handle(x2d), _dist._i64_array(x2d.shape), _dist._i64_array(x2d.stride()), x2d.dim(), _dist._dtype_code(x2d),
+                        _dist._handle(w_in), _dist._i64_array(w_in.shape), _dist._i64_array(w_in.stride()), w_in.dim(), _dist._dtype_code(w_in),
+                        _dist._handle(aqs), _dist._i64_array(aqs.shape), _dist._i64_array(aqs.stride()), aqs.dim(), _dist._dtype_code(aqs),
+                        aqo_ptr, aqo_sh, aqo_st, aqo_ndim,
+                        b_ptr, b_sh, b_st, b_ndim, b_dt,
+                        gs,
+                        _dist._handle(out2d), _dist._i64_array(out2d.shape), _dist._i64_array(out2d.stride()), out2d.dim(),
+                        _npu_dev_index(x2d),
+                    )
+                )
+                if rc == 0:
+                    return out2d if x.dim() == 2 else out2d.view(*x.shape[:-1], n_out)
+            except Exception:
+                pass
         n_out = int(qweight.shape[0])
         if qweight.dtype == tp.uint8:
             # Native device bitwise unpack via aclnnRightShift / aclnnBitwiseAnd.
@@ -720,6 +1881,7 @@ def _npu_fused_ce(
     reduction: str = "mean",
     ignore_index: int = -100,
     label_smoothing: float = 0.0,
+    vocab_chunk: int | None = None,
 ) -> tp.Tensor:
     if linear_weight is None:
         native = _try_native_cross_entropy_loss(
@@ -733,7 +1895,32 @@ def _npu_fused_ce(
         if native is not None:
             return native
 
-    from tensorplay.ops.mega import _default_fused_ce
+    from tensorplay.ops.mega import _chunked_linear_cross_entropy, _default_fused_ce
+
+    # On Ascend Cube/Vector separated architecture, stream huge vocabularies
+    # in chunks when explicitly requested or when full logits would exceed ~2 GB
+    # FP32 (>= 512M elements, e.g. N>=2048 x V=248320), trading one extra Cube
+    # recompute pass for 4x-8x lower peak HBM without slowing small-batch runs.
+    if linear_weight is not None and weight is None:
+        vocab_size = int(linear_weight.shape[0])
+        n_rows = int(input_or_logits.numel()) // max(int(input_or_logits.shape[-1]), 1)
+        env_chunk = os.environ.get("TP_NPU_FUSED_CE_VOCAB_CHUNK", "")
+        chunk_sz = vocab_chunk
+        if chunk_sz is None and env_chunk.isdigit() and int(env_chunk) > 0:
+            chunk_sz = int(env_chunk)
+        if chunk_sz is None and (n_rows * vocab_size) >= 512_000_000:
+            chunk_sz = 32768
+        if chunk_sz is not None and chunk_sz > 0:
+            return _chunked_linear_cross_entropy(
+                input_or_logits,
+                linear_weight,
+                target,
+                linear_bias=linear_bias,
+                reduction=reduction,
+                ignore_index=ignore_index,
+                label_smoothing=label_smoothing,
+                vocab_chunk=chunk_sz,
+            )
 
     return _default_fused_ce(
         input_or_logits,
@@ -744,6 +1931,7 @@ def _npu_fused_ce(
         reduction=reduction,
         ignore_index=ignore_index,
         label_smoothing=label_smoothing,
+        vocab_chunk=vocab_chunk,
     )
 
 
@@ -1940,6 +3128,7 @@ _OP_TABLE: dict[str, Any] = {
     "paged_attention": _npu_paged_attention,
     "varlen_flash_attn": _npu_varlen_flash_attn,
     "rms_norm": _npu_rms_norm,
+    "fused_add_rms_norm": _npu_fused_add_rms_norm,
     "fused_rope": _npu_fused_rope,
     "swiglu": _npu_swiglu,
     "grouped_mm": _npu_grouped_mm,
@@ -1950,6 +3139,20 @@ _OP_TABLE: dict[str, Any] = {
     "deform_conv2d": _npu_deform_conv2d,
     "pinned_host_alloc": _npu_pinned_host_alloc,
     "dequantize_nf4": _npu_dequantize_nf4,
+    "grouped_sparse_attention": _npu_grouped_sparse_attention,
+    "mhc_residual": _npu_mhc_residual,
+    "rope_and_cache_write": _npu_rope_and_cache_write,
+    "pack_linear_weight": _npu_pack_linear_weight,
+    "packed_linear": _npu_packed_linear,
+    "offset_rms_norm": _npu_offset_rms_norm,
+    "clipped_swiglu": _npu_clipped_swiglu,
+    "moe_gating_topk_softmax": _npu_moe_gating_topk_softmax,
+    "moe_init_routing": _npu_moe_init_routing,
+    "moe_finalize_routing": _npu_moe_finalize_routing,
+    "matmul_all_reduce": _npu_matmul_all_reduce,
+    "fused_qkv_norm_rope_cache_write": _npu_fused_qkv_norm_rope_cache_write,
+    "kv_rms_norm_rope_cache": _npu_kv_rms_norm_rope_cache,
+    "fused_add_rms_norm_dynamic_quant": _npu_fused_add_rms_norm_dynamic_quant,
 }
 
 

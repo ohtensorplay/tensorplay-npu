@@ -59,10 +59,16 @@ const OpApi& any_api() {
 
 // -- where ------------------------------------------------------------------
 
+bool is_native_select_dtype(DType dtype) {
+    return is_native_float(dtype) || dtype == DType::Int64 || dtype == DType::Int32 ||
+           dtype == DType::Int16 || dtype == DType::Int8 || dtype == DType::UInt8 ||
+           dtype == DType::Bool;
+}
+
 Tensor where_self_kernel(const Tensor& condition, const Tensor& self, const Tensor& other) {
     const bool native = device_operand(condition) && condition.dtype() == DType::Bool &&
                         device_operand(self) && device_operand(other) &&
-                        is_native_float(self.dtype()) && self.dtype() == other.dtype() &&
+                        is_native_select_dtype(self.dtype()) && self.dtype() == other.dtype() &&
                         where_api().valid();
     if (!native) {
         return cpu_fallback::Kernel<"where.self", sig::where__self>::call(condition, self, other);
@@ -93,7 +99,7 @@ Tensor scalar_on_device(const Scalar& value, DType dtype, int index) {
 Tensor where_scalar_self_kernel(const Tensor& condition, const Scalar& self,
                                 const Tensor& other) {
     if (!device_operand(condition) || condition.dtype() != DType::Bool ||
-        !device_operand(other) || !is_native_float(other.dtype())) {
+        !device_operand(other) || !is_native_select_dtype(other.dtype())) {
         return cpu_fallback::Kernel<"where.ScalarSelf", sig::where__ScalarSelf>::call(
             condition, self, other);
     }
@@ -104,7 +110,7 @@ Tensor where_scalar_self_kernel(const Tensor& condition, const Scalar& self,
 Tensor where_scalar_other_kernel(const Tensor& condition, const Tensor& self,
                                  const Scalar& other) {
     if (!device_operand(condition) || condition.dtype() != DType::Bool ||
-        !device_operand(self) || !is_native_float(self.dtype())) {
+        !device_operand(self) || !is_native_select_dtype(self.dtype())) {
         return cpu_fallback::Kernel<"where.ScalarOther", sig::where__ScalarOther>::call(
             condition, self, other);
     }
@@ -131,7 +137,7 @@ Tensor where_scalar_scalar_kernel(const Tensor& condition, const Scalar& self,
     }
     const DType common = where_scalar_common_dtype(self, other);
     if (!device_operand(condition) || condition.dtype() != DType::Bool ||
-        !is_native_float(common)) {
+        !is_native_select_dtype(common)) {
         return cpu_fallback::Kernel<"where.Scalar", sig::where__Scalar>::call(
             condition, self, other);
     }
@@ -512,7 +518,7 @@ Tensor& logical_xor__kernel(Tensor& self, const Tensor& other) {
 // The library writes in place only, so the out-of-place form starts from a copy
 // of the operand and the writing form works on the operand itself.
 bool masked_scatter_operands(const Tensor& self, const Tensor& mask, const Tensor& source) {
-    return device_operand(self) && is_native_float(self.dtype()) && mask.dtype() == DType::Bool &&
+    return device_operand(self) && is_native_select_dtype(self.dtype()) && mask.dtype() == DType::Bool &&
            device_operand(mask) && device_operand(source) && source.dtype() == self.dtype() &&
            broadcast_shapes(self.sizes().vec(), mask.sizes().vec()) == self.sizes().vec();
 }

@@ -24,6 +24,7 @@ from typing import Any, List, Optional, Sequence
 from . import _library
 
 __all__ = [
+    "FlashCommOverlapper",
     "all_gather_into_tensor",
     "all_gather_matmul",
     "all_to_all_single",
@@ -267,6 +268,172 @@ def _bindings():
             ptr, ptr,                       # tmp_s_lo, tmp_s_f32
             i64, i64, i64, i64, i64,        # nc, bh, c_len, dk, dv
             cint, cint,                     # mat_dtype_code, device
+        ],
+    )
+    declare(
+        "tp_npu_mm_nz",
+        [
+            ptr, i64, i64,                  # x, m, k
+            ptr, i64,                       # w_nz, n
+            cint,                           # dtype_code
+            ptr,                            # out
+            cint,                           # device
+        ],
+    )
+    declare(
+        "tp_npu_gemma_rms_norm",
+        [
+            ptr, i64p, i64p, cint, cint,    # x
+            ptr, i64p, i64p, cint,          # gamma
+            ctypes.c_double,                # epsilon
+            ptr, i64p, i64p, cint,          # y
+            ptr, i64p, i64p, cint,          # rstd
+            cint,                           # device
+        ],
+    )
+    declare(
+        "tp_npu_clipped_swiglu",
+        [
+            ptr, i64p, i64p, cint, cint,    # x
+            i64, ctypes.c_double, ctypes.c_double, ctypes.c_double, cint,  # dim, alpha, limit, bias, interleaved
+            ptr, i64p, i64p, cint,          # out
+            cint,                           # device
+        ],
+    )
+    declare(
+        "tp_npu_moe_gating_topk_softmax",
+        [
+            ptr, i64p, i64p, cint, cint,    # x
+            i64, i64,                       # k, renorm
+            ptr, i64p, i64p, cint,          # y
+            ptr, i64p, i64p, cint,          # expert_idx
+            cint,                           # device
+        ],
+    )
+    declare(
+        "tp_npu_moe_init_routing_v2",
+        [
+            ptr, i64p, i64p, cint, cint,    # x
+            ptr, i64p, i64p, cint,          # expert_idx
+            i64, i64, i64, i64, i64,        # active_num, expert_capacity, expert_num, drop_pad, flag
+            ptr, i64p, i64p, cint,          # expanded_x
+            ptr, i64p, i64p, cint,          # expanded_row_idx
+            ptr, i64p, i64p, cint,          # expert_tokens_count_or_cumsum
+            cint,                           # device
+        ],
+    )
+    declare(
+        "tp_npu_moe_finalize_routing_v2",
+        [
+            ptr, i64p, i64p, cint, cint,    # expanded_x
+            ptr, i64p, i64p, cint,          # expanded_row_idx
+            ptr, i64p, i64p, cint,          # skip1 (optional)
+            ptr, i64p, i64p, cint, cint,    # scales (optional)
+            ptr, i64p, i64p, cint,          # expert_idx (optional)
+            i64,                            # drop_pad_mode
+            ptr, i64p, i64p, cint,          # out
+            cint,                           # device
+        ],
+    )
+    declare(
+        "tp_npu_weight_quant_matmul_v2",
+        [
+            ptr, i64p, i64p, cint, cint,    # x
+            ptr, i64p, i64p, cint, cint,    # weight
+            ptr, i64p, i64p, cint, cint,    # antiquant_scale
+            ptr, i64p, i64p, cint,          # antiquant_offset (optional)
+            ptr, i64p, i64p, cint, cint,    # bias (optional)
+            cint,                           # antiquant_group_size
+            ptr, i64p, i64p, cint,          # out
+            cint,                           # device
+        ],
+    )
+    declare(
+        "tp_npu_grouped_mm_nz",
+        [
+            ptr, i64, i64,                  # x, m, k
+            ptr, i64, i64,                  # w_nz, e, n
+            ptr, i64,                       # group_list (int64), gl_len
+            cint,                           # dtype_code
+            ptr,                            # out
+            cint,                           # device
+        ],
+    )
+    declare(
+        "tp_npu_scatter_pa_kv_cache",
+        [
+            ptr, i64p, i64p, cint, cint,    # k
+            ptr, i64p, i64p, cint,          # kc
+            ptr, i64p, i64p, cint, cint,    # slot_mapping
+            ptr, i64p, i64p, cint,          # v
+            ptr, i64p, i64p, cint,          # vc
+            cint,                           # device
+        ],
+    )
+    declare(
+        "tp_npu_sparse_flash_attention",
+        [
+            ptr, i64p, i64p, cint, cint,    # q
+            ptr, i64p, i64p, cint,          # k
+            ptr, i64p, i64p, cint,          # v
+            ptr, i64p, i64p, cint,          # sparse_indices
+            ptr, i64p, i64p, cint,          # block_table (optional)
+            ptr, i64p, i64p, cint,          # actual_seq_q (optional)
+            ptr, i64p, i64p, cint,          # actual_seq_kv (optional)
+            ptr, i64p, i64p, cint,          # query_rope (optional)
+            ptr, i64p, i64p, cint,          # key_rope (optional)
+            ctypes.c_double, i64,           # scale, sparse_block_size
+            cstr, cstr,                     # layout_q, layout_kv
+            i64, i64, i64, i64,             # sparse_mode, pre, next, attn_mode
+            ptr, i64p, i64p, cint,          # out
+            cint,                           # device
+        ],
+    )
+    declare(
+        "tp_npu_qkv_rms_norm_rope_cache",
+        [
+            ptr, i64p, i64p, cint, cint,    # qkv
+            ptr, i64p, i64p, cint,          # q_gamma
+            ptr, i64p, i64p, cint,          # k_gamma
+            ptr, i64p, i64p, cint,          # cos
+            ptr, i64p, i64p, cint,          # sin
+            ptr, i64p, i64p, cint,          # index
+            ptr, i64p, i64p, cint,          # q_out
+            ptr, i64p, i64p, cint,          # k_cache
+            ptr, i64p, i64p, cint,          # v_cache
+            i64, i64, i64, i64, i64,        # q_size, k_size, v_size, nq, nkv
+            ctypes.c_double,                # epsilon
+            cint,                           # device
+        ],
+    )
+    declare(
+        "tp_npu_kv_rms_norm_rope_cache_v2",
+        [
+            ptr, i64p, i64p, cint, cint,    # kv
+            ptr, i64p, i64p, cint,          # gamma
+            ptr, i64p, i64p, cint,          # cos
+            ptr, i64p, i64p, cint,          # sin
+            ptr, i64p, i64p, cint,          # index
+            ptr, i64p, i64p, cint,          # k_cache
+            ptr, i64p, i64p, cint,          # ckv_cache
+            ctypes.c_double, cint,          # epsilon, is_output_kv
+            ptr, i64p, i64p, cint,          # k_rope_out
+            ptr, i64p, i64p, cint,          # ckv_out
+            cint,                           # device
+        ],
+    )
+    declare(
+        "tp_npu_add_rms_norm_dynamic_quant_v2",
+        [
+            ptr, i64p, i64p, cint, cint,    # x1
+            ptr, i64p, i64p, cint,          # x2
+            ptr, i64p, i64p, cint,          # gamma
+            ptr, i64p, i64p, cint,          # smooth (optional)
+            ctypes.c_double,                # epsilon
+            ptr, i64p, i64p, cint,          # y1_int8
+            ptr, i64p, i64p, cint,          # x_out
+            ptr, i64p, i64p, cint,          # scale1_f32
+            cint,                           # device
         ],
     )
     declare("tp_npu_fused_last_error", [], cstr)
@@ -1448,6 +1615,159 @@ def _register_frontier_ops() -> None:
                 dev,
             )
         )
+        return out
+
+
+class FlashCommOverlapper:
+    """FlashComm-style DuoStream compute-communication overlapper for Ascend HCCL.
+
+    Splits a linear projection + collective (``AllReduce`` or ``ReduceScatter``)
+    into ``num_chunks`` micro-chunks along the leading batch/token dimension so
+    chunk ``i``'s async collective runs on HCCL's dedicated comm stream while
+    chunk ``i + 1``'s Cube GEMM executes concurrently on the compute stream.
+    Automatically delegates to native CANN 9.2 MC2 fused ops when available.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_chunks: int = 2,
+        min_tokens_for_split: int = 128,
+        prefer_mc2: bool = True,
+    ) -> None:
+        if num_chunks < 1:
+            raise ValueError("num_chunks must be >= 1")
+        self.num_chunks = int(num_chunks)
+        self.min_tokens_for_split = int(min_tokens_for_split)
+        self.prefer_mc2 = bool(prefer_mc2)
+
+    def matmul_all_reduce_overlap(
+        self,
+        x: Any,
+        weight: Any,
+        *,
+        bias: Any = None,
+        group: Any = None,
+    ) -> Any:
+        import tensorplay as tp
+        import tensorplay.distributed as dist
+
+        if (
+            self.prefer_mc2
+            and group is not None
+            and getattr(x, "device", None) is not None
+            and x.device.type == "npu"
+            and not _MC2_MM_AR_UNSUPPORTED
+        ):
+            try:
+                return matmul_all_reduce(x, weight, bias=bias, group=group)
+            except Exception:
+                pass
+
+        world = dist.get_world_size(group) if (dist.is_available() and dist.is_initialized()) else 1
+        orig_shape = tuple(x.shape)
+        flat = x.reshape(-1, int(orig_shape[-1]))
+        total_rows = int(flat.shape[0])
+
+        if world <= 1:
+            out = tp.matmul(flat, weight)
+            if bias is not None:
+                out = out + bias
+            return out.reshape(*orig_shape[:-1], int(out.shape[-1]))
+
+        chunks = self.num_chunks if total_rows >= self.min_tokens_for_split else 1
+        if chunks <= 1:
+            out = tp.matmul(flat, weight)
+            dist.all_reduce(out, group=group)
+            if bias is not None:
+                out = out + bias
+            return out.reshape(*orig_shape[:-1], int(out.shape[-1]))
+
+        step = (total_rows + chunks - 1) // chunks
+        out_chunks: list[Any] = []
+        pending_work = None
+        for r0 in range(0, total_rows, step):
+            r1 = min(total_rows, r0 + step)
+            y_c = tp.matmul(flat[r0:r1], weight).contiguous()
+            if pending_work is not None:
+                pending_work.wait()
+            pending_work = dist.all_reduce(y_c, group=group, async_op=True)
+            out_chunks.append(y_c)
+        if pending_work is not None:
+            pending_work.wait()
+        out = tp.cat(out_chunks, dim=0)
+        if bias is not None:
+            out = out + bias
+        return out.reshape(*orig_shape[:-1], int(out.shape[-1]))
+
+    def matmul_reduce_scatter_overlap(
+        self,
+        x: Any,
+        weight: Any,
+        *,
+        bias: Any = None,
+        group: Any = None,
+    ) -> Any:
+        import tensorplay as tp
+        import tensorplay.distributed as dist
+
+        if (
+            self.prefer_mc2
+            and group is not None
+            and getattr(x, "device", None) is not None
+            and x.device.type == "npu"
+            and not _MC2_MM_RS_UNSUPPORTED
+        ):
+            try:
+                return matmul_reduce_scatter(x, weight, bias=bias, group=group)
+            except Exception:
+                pass
+
+        world = dist.get_world_size(group) if (dist.is_available() and dist.is_initialized()) else 1
+        orig_shape = tuple(x.shape)
+        flat = x.reshape(-1, int(orig_shape[-1]))
+        total_rows = int(flat.shape[0])
+        out_dim = int(weight.shape[-1])
+
+        if world <= 1:
+            out = tp.matmul(flat, weight)
+            if bias is not None:
+                out = out + bias
+            return out.reshape(*orig_shape[:-1], out_dim)
+
+        if total_rows % world != 0:
+            raise ValueError(
+                f"matmul_reduce_scatter_overlap requires leading rows ({total_rows}) "
+                f"divisible by world size ({world})"
+            )
+        rows_per_rank = total_rows // world
+        chunks = self.num_chunks if (total_rows >= self.min_tokens_for_split and rows_per_rank % self.num_chunks == 0) else 1
+        if chunks <= 1:
+            y = tp.matmul(flat, weight).contiguous()
+            out = tp.empty((rows_per_rank, out_dim), dtype=y.dtype, device=y.device)
+            dist.reduce_scatter_tensor(out, y, group=group)
+            if bias is not None:
+                out = out + bias
+            return out
+
+        chunk_in_rows = total_rows // chunks
+        chunk_out_rows = rows_per_rank // chunks
+        out_chunks: list[Any] = []
+        pending_work = None
+        for c in range(chunks):
+            r0 = c * chunk_in_rows
+            r1 = r0 + chunk_in_rows
+            y_c = tp.matmul(flat[r0:r1], weight).contiguous()
+            o_c = tp.empty((chunk_out_rows, out_dim), dtype=y_c.dtype, device=y_c.device)
+            if pending_work is not None:
+                pending_work.wait()
+            pending_work = dist.reduce_scatter_tensor(o_c, y_c, group=group, async_op=True)
+            out_chunks.append(o_c)
+        if pending_work is not None:
+            pending_work.wait()
+        out = tp.cat(out_chunks, dim=0)
+        if bias is not None:
+            out = out + bias
         return out
 
 

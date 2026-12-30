@@ -25,15 +25,21 @@ try:
 except OSError as exc:  # pragma: no cover - depends on the toolkit
     print(f"cannot load {path}: {exc}")
     raise SystemExit(1)
+expected = (
+    "tp_prelu_bwd_launch",
+    "tp_chunked_fused_ce_online_launch",
+    "tp_mhc_residual_fused_launch",
+    "tp_mhc_residual_bf16_fused_launch",
+)
 missing = [
     symbol
-    for symbol in ("tp_prelu_bwd_launch",)
+    for symbol in expected
     if not hasattr(handle, symbol)
 ]
 if missing:
     print(f"{path} does not export {', '.join(missing)}")
     raise SystemExit(1)
-print(f"{path} exports {len(('tp_prelu_bwd_launch',))} fused entry point(s)")
+print(f"{path} exports {len(expected)} fused entry point(s)")
 PY
 }
 

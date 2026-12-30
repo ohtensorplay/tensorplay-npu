@@ -705,10 +705,16 @@ Tensor gcd_kernel(const Tensor& self, const Tensor& other) {
 // ``take`` reads a flattened operand at the element offsets in ``index``; the
 // result has the index's shape.  The flattening is the operator's business,
 // so the operand is handed over as-is.
+bool is_native_index_value_dtype(DType dtype) {
+    return is_native_float(dtype) || dtype == DType::Int64 || dtype == DType::Int32 ||
+           dtype == DType::Int16 || dtype == DType::Int8 || dtype == DType::UInt8 ||
+           dtype == DType::Bool;
+}
+
 Tensor take_kernel(const Tensor& self, const Tensor& index) {
     static const OpApi api("aclnnTake");
     const bool native = on_device(self) && on_device(index) && is_index_dtype(index.dtype()) &&
-                        is_native_float(self.dtype()) && api.valid();
+                        is_native_index_value_dtype(self.dtype()) && api.valid();
     if (!native) {
         return cpu_fallback::Kernel<"take", sig::take>::call(self, index);
     }
@@ -728,7 +734,7 @@ Tensor take_kernel(const Tensor& self, const Tensor& index) {
 bool index_copy_operands(const Tensor& self, const Tensor& index, const Tensor& source) {
     return on_device(self) && on_device(index) && on_device(source) &&
            is_index_dtype(index.dtype()) && index.dim() == 1 &&
-           self.dtype() == source.dtype() && is_native_float(self.dtype()) &&
+           self.dtype() == source.dtype() && is_native_index_value_dtype(self.dtype()) &&
            self.dim() >= 1 && self.dim() <= kMaxAclDims && source.dim() == self.dim();
 }
 

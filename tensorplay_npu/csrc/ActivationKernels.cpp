@@ -65,6 +65,70 @@ void* ascendc_kernel_library() {
 
 using PreluBackwardLaunch = int (*)(void*, const void*, const void*, const void*, void*, void*,
                                     unsigned, unsigned, unsigned);
+using ChunkedCeOnlineLaunch = int (*)(void*, const void*, const void*, void*, void*, void*,
+                                      unsigned, unsigned, unsigned);
+using MhcResidualFusedLaunch = int (*)(void*, const void*, const void*, const void*, const void*,
+                                       void*, unsigned, unsigned, unsigned);
+using RopeKvCacheBf16Launch = int (*)(void*, const void*, const void*, const void*, const void*,
+                                      const void*, const void*, const void*, const void*, void*,
+                                      void*, void*, unsigned, unsigned, unsigned, unsigned,
+                                      unsigned, unsigned, unsigned, unsigned);
+
+extern "C" int tp_npu_ascendc_chunked_ce_online(void* stream, const void* logits_chunk,
+                                                const void* targets, void* running_max,
+                                                void* running_sumexp, void* target_logit,
+                                                unsigned rows, unsigned chunk_v,
+                                                unsigned vocab_offset) {
+    void* handle = ascendc_kernel_library();
+    if (handle == nullptr) return -1;
+    static ChunkedCeOnlineLaunch launch =
+        reinterpret_cast<ChunkedCeOnlineLaunch>(dlsym(handle, "tp_chunked_fused_ce_online_launch"));
+    if (launch == nullptr) return -1;
+    return launch(stream, logits_chunk, targets, running_max, running_sumexp, target_logit, rows,
+                  chunk_v, vocab_offset);
+}
+
+extern "C" int tp_npu_ascendc_mhc_residual(void* stream, const void* streams,
+                                           const void* branch_out, const void* h_res,
+                                           const void* h_post, void* out, unsigned tokens,
+                                           unsigned num_streams, unsigned hidden) {
+    void* handle = ascendc_kernel_library();
+    if (handle == nullptr) return -1;
+    static MhcResidualFusedLaunch launch =
+        reinterpret_cast<MhcResidualFusedLaunch>(dlsym(handle, "tp_mhc_residual_fused_launch"));
+    if (launch == nullptr) return -1;
+    return launch(stream, streams, branch_out, h_res, h_post, out, tokens, num_streams, hidden);
+}
+
+extern "C" int tp_npu_ascendc_mhc_residual_bf16(void* stream, const void* streams,
+                                                const void* branch_out, const void* h_res,
+                                                const void* h_post, void* out, unsigned tokens,
+                                                unsigned num_streams, unsigned hidden) {
+    void* handle = ascendc_kernel_library();
+    if (handle == nullptr) return -1;
+    static MhcResidualFusedLaunch launch =
+        reinterpret_cast<MhcResidualFusedLaunch>(
+            dlsym(handle, "tp_mhc_residual_bf16_fused_launch"));
+    if (launch == nullptr) return -1;
+    return launch(stream, streams, branch_out, h_res, h_post, out, tokens, num_streams, hidden);
+}
+
+extern "C" int tp_npu_ascendc_rope_kv_cache_bf16(
+    void* stream, const void* q_in, const void* k_in, const void* v_in,
+    const void* positions, const void* slot_mapping,
+    const void* cos_cache, const void* sin_cache, const void* active,
+    void* k_cache, void* v_cache, void* q_out,
+    unsigned tokens, unsigned num_q_heads, unsigned num_kv_heads, unsigned head_dim,
+    unsigned q_row_stride, unsigned k_row_stride, unsigned v_row_stride, unsigned has_active) {
+    void* handle = ascendc_kernel_library();
+    if (handle == nullptr) return -1;
+    static RopeKvCacheBf16Launch launch =
+        reinterpret_cast<RopeKvCacheBf16Launch>(dlsym(handle, "tp_rope_kv_cache_bf16_launch"));
+    if (launch == nullptr) return -1;
+    return launch(stream, q_in, k_in, v_in, positions, slot_mapping, cos_cache, sin_cache,
+                  active, k_cache, v_cache, q_out, tokens, num_q_heads, num_kv_heads, head_dim,
+                  q_row_stride, k_row_stride, v_row_stride, has_active);
+}
 
 // Both PReLU gradients in one launch.  The fused kernel walks the channels of
 // a dense NCHW operand, so it applies when the slope broadcasts along that one
