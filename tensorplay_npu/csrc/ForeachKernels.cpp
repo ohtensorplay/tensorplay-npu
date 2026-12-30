@@ -105,175 +105,308 @@ TensorList fresh_results(const TensorList& self) {
     return out;
 }
 
+// CANN aclnnForeach* kernels cap the tensor-list length (e.g. 50 tensors for
+// ForeachMulScalarList -> EZ0014 on 62-parameter ResNet-18).  Chunk any larger
+// list so every launch stays within [2, kMaxForeachChunk] when total >= 2.
+constexpr size_t kMaxForeachChunk = 48;
+
+template <typename Fn>
+void run_foreach_chunked(size_t total, Fn fn) {
+    size_t offset = 0;
+    while (offset < total) {
+        const size_t rem = total - offset;
+        const size_t step =
+            rem <= kMaxForeachChunk
+                ? rem
+                : (rem - kMaxForeachChunk == 1 ? kMaxForeachChunk - 1 : kMaxForeachChunk);
+        fn(offset, step);
+        offset += step;
+    }
+}
+
+template <typename T>
+std::vector<T> slice_vec(const std::vector<T>& v, size_t offset, size_t count) {
+    return std::vector<T>(v.begin() + static_cast<std::ptrdiff_t>(offset),
+                          v.begin() + static_cast<std::ptrdiff_t>(offset + count));
+}
+
 // out = api(x)
 TensorList fused_unary(const OpApi& api, const TensorList& self) {
     TensorList out = fresh_results(self);
-    AclArgs args;
-    const AclTensorListRef xr = args.tensor_list(self);
-    const AclTensorListRef results = args.tensor_list(out);
-    api.run(index_of(self.front().device()), xr, results);
+    const int dev = index_of(self.front().device());
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList xc = slice_vec(self, off, n);
+        const TensorList oc = slice_vec(out, off, n);
+        AclArgs args;
+        const AclTensorListRef xr = args.tensor_list(xc);
+        const AclTensorListRef results = args.tensor_list(oc);
+        api.run(dev, xr, results);
+    });
     return out;
 }
 
 // x = api(x, out=x)
 void fused_unary_(const OpApi& api, TensorList self) {
-    AclArgs args;
-    const AclTensorListRef xr = args.tensor_list(self);
-    api.run(index_of(self.front().device()), xr, xr);
+    const int dev = index_of(self.front().device());
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList xc = slice_vec(self, off, n);
+        AclArgs args;
+        const AclTensorListRef xr = args.tensor_list(xc);
+        api.run(dev, xr, xr);
+    });
 }
 
 // out = api(x, scalar)
 TensorList fused_scalar(const OpApi& api, const TensorList& self, const Scalar& value) {
     TensorList out = fresh_results(self);
-    AclArgs args;
-    const AclTensorListRef xr = args.tensor_list(self);
-    const AclScalarRef vr = args.scalar(value, self.front().dtype());
-    const AclTensorListRef results = args.tensor_list(out);
-    api.run(index_of(self.front().device()), xr, vr, results);
+    const int dev = index_of(self.front().device());
+    const DType dt = self.front().dtype();
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList xc = slice_vec(self, off, n);
+        const TensorList oc = slice_vec(out, off, n);
+        AclArgs args;
+        const AclTensorListRef xr = args.tensor_list(xc);
+        const AclScalarRef vr = args.scalar(value, dt);
+        const AclTensorListRef results = args.tensor_list(oc);
+        api.run(dev, xr, vr, results);
+    });
     return out;
 }
 
 // x = api(x, scalar, out=x)
 void fused_scalar_(const OpApi& api, TensorList self, const Scalar& value) {
-    AclArgs args;
-    const AclTensorListRef xr = args.tensor_list(self);
-    const AclScalarRef vr = args.scalar(value, self.front().dtype());
-    api.run(index_of(self.front().device()), xr, vr, xr);
+    const int dev = index_of(self.front().device());
+    const DType dt = self.front().dtype();
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList xc = slice_vec(self, off, n);
+        AclArgs args;
+        const AclTensorListRef xr = args.tensor_list(xc);
+        const AclScalarRef vr = args.scalar(value, dt);
+        api.run(dev, xr, vr, xr);
+    });
 }
 
 // out = api(x, scalars)
 TensorList fused_scalar_list(const OpApi& api, const TensorList& self,
                              const std::vector<Scalar>& values) {
     TensorList out = fresh_results(self);
-    AclArgs args;
-    const AclTensorListRef xr = args.tensor_list(self);
-    const AclScalarListRef vr = args.scalar_list(values, self.front().dtype());
-    const AclTensorListRef results = args.tensor_list(out);
-    api.run(index_of(self.front().device()), xr, vr, results);
+    const int dev = index_of(self.front().device());
+    const DType dt = self.front().dtype();
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList xc = slice_vec(self, off, n);
+        const std::vector<Scalar> vc = slice_vec(values, off, n);
+        const TensorList oc = slice_vec(out, off, n);
+        AclArgs args;
+        const AclTensorListRef xr = args.tensor_list(xc);
+        const AclScalarListRef vr = args.scalar_list(vc, dt);
+        const AclTensorListRef results = args.tensor_list(oc);
+        api.run(dev, xr, vr, results);
+    });
     return out;
 }
 
 // x = api(x, scalars, out=x)
 void fused_scalar_list_(const OpApi& api, TensorList self, const std::vector<Scalar>& values) {
-    AclArgs args;
-    const AclTensorListRef xr = args.tensor_list(self);
-    const AclScalarListRef vr = args.scalar_list(values, self.front().dtype());
-    api.run(index_of(self.front().device()), xr, vr, xr);
+    const int dev = index_of(self.front().device());
+    const DType dt = self.front().dtype();
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList xc = slice_vec(self, off, n);
+        const std::vector<Scalar> vc = slice_vec(values, off, n);
+        AclArgs args;
+        const AclTensorListRef xr = args.tensor_list(xc);
+        const AclScalarListRef vr = args.scalar_list(vc, dt);
+        api.run(dev, xr, vr, xr);
+    });
 }
 
 // out = api(x, other)
 TensorList fused_binary(const OpApi& api, const TensorList& self, const TensorList& other) {
     TensorList out = fresh_results(self);
-    AclArgs args;
-    const AclTensorListRef xr = args.tensor_list(self);
-    const AclTensorListRef yr = args.tensor_list(other);
-    const AclTensorListRef results = args.tensor_list(out);
-    api.run(index_of(self.front().device()), xr, yr, results);
+    const int dev = index_of(self.front().device());
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList xc = slice_vec(self, off, n);
+        const TensorList yc = slice_vec(other, off, n);
+        const TensorList oc = slice_vec(out, off, n);
+        AclArgs args;
+        const AclTensorListRef xr = args.tensor_list(xc);
+        const AclTensorListRef yr = args.tensor_list(yc);
+        const AclTensorListRef results = args.tensor_list(oc);
+        api.run(dev, xr, yr, results);
+    });
     return out;
 }
 
 // x = api(x, other, out=x)
 void fused_binary_(const OpApi& api, TensorList self, const TensorList& other) {
-    AclArgs args;
-    const AclTensorListRef xr = args.tensor_list(self);
-    const AclTensorListRef yr = args.tensor_list(other);
-    api.run(index_of(self.front().device()), xr, yr, xr);
+    const int dev = index_of(self.front().device());
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList xc = slice_vec(self, off, n);
+        const TensorList yc = slice_vec(other, off, n);
+        AclArgs args;
+        const AclTensorListRef xr = args.tensor_list(xc);
+        const AclTensorListRef yr = args.tensor_list(yc);
+        api.run(dev, xr, yr, xr);
+    });
 }
 
 // out = api(x, other, alpha)  -- alpha the scalar form of add/sub/lerp
 TensorList fused_binary_scalar(const OpApi& api, const TensorList& self, const TensorList& other,
                                const Scalar& value) {
     TensorList out = fresh_results(self);
-    AclArgs args;
-    const AclTensorListRef xr = args.tensor_list(self);
-    const AclTensorListRef yr = args.tensor_list(other);
-    const AclScalarRef vr = args.scalar(value, self.front().dtype());
-    const AclTensorListRef results = args.tensor_list(out);
-    api.run(index_of(self.front().device()), xr, yr, vr, results);
+    const int dev = index_of(self.front().device());
+    const DType dt = self.front().dtype();
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList xc = slice_vec(self, off, n);
+        const TensorList yc = slice_vec(other, off, n);
+        const TensorList oc = slice_vec(out, off, n);
+        AclArgs args;
+        const AclTensorListRef xr = args.tensor_list(xc);
+        const AclTensorListRef yr = args.tensor_list(yc);
+        const AclScalarRef vr = args.scalar(value, dt);
+        const AclTensorListRef results = args.tensor_list(oc);
+        api.run(dev, xr, yr, vr, results);
+    });
     return out;
 }
 
 // x = api(x, other, alpha, out=x)
 void fused_binary_scalar_(const OpApi& api, TensorList self, const TensorList& other,
                           const Scalar& value) {
-    AclArgs args;
-    const AclTensorListRef xr = args.tensor_list(self);
-    const AclTensorListRef yr = args.tensor_list(other);
-    const AclScalarRef vr = args.scalar(value, self.front().dtype());
-    api.run(index_of(self.front().device()), xr, yr, vr, xr);
+    const int dev = index_of(self.front().device());
+    const DType dt = self.front().dtype();
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList xc = slice_vec(self, off, n);
+        const TensorList yc = slice_vec(other, off, n);
+        AclArgs args;
+        const AclTensorListRef xr = args.tensor_list(xc);
+        const AclTensorListRef yr = args.tensor_list(yc);
+        const AclScalarRef vr = args.scalar(value, dt);
+        api.run(dev, xr, yr, vr, xr);
+    });
 }
 
 // out = api(x1, x2, x3)
 TensorList fused_ternary(const OpApi& api, const TensorList& self, const TensorList& t1,
                          const TensorList& t2) {
     TensorList out = fresh_results(self);
-    AclArgs args;
-    const AclTensorListRef x1 = args.tensor_list(self);
-    const AclTensorListRef x2 = args.tensor_list(t1);
-    const AclTensorListRef x3 = args.tensor_list(t2);
-    const AclTensorListRef results = args.tensor_list(out);
-    api.run(index_of(self.front().device()), x1, x2, x3, results);
+    const int dev = index_of(self.front().device());
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList c1 = slice_vec(self, off, n);
+        const TensorList c2 = slice_vec(t1, off, n);
+        const TensorList c3 = slice_vec(t2, off, n);
+        const TensorList oc = slice_vec(out, off, n);
+        AclArgs args;
+        const AclTensorListRef x1 = args.tensor_list(c1);
+        const AclTensorListRef x2 = args.tensor_list(c2);
+        const AclTensorListRef x3 = args.tensor_list(c3);
+        const AclTensorListRef results = args.tensor_list(oc);
+        api.run(dev, x1, x2, x3, results);
+    });
     return out;
 }
 
 // x = api(x1, x2, x3, out=x1)
 void fused_ternary_(const OpApi& api, TensorList self, const TensorList& t1,
                     const TensorList& t2) {
-    AclArgs args;
-    const AclTensorListRef x1 = args.tensor_list(self);
-    const AclTensorListRef x2 = args.tensor_list(t1);
-    const AclTensorListRef x3 = args.tensor_list(t2);
-    api.run(index_of(self.front().device()), x1, x2, x3, x1);
+    const int dev = index_of(self.front().device());
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList c1 = slice_vec(self, off, n);
+        const TensorList c2 = slice_vec(t1, off, n);
+        const TensorList c3 = slice_vec(t2, off, n);
+        AclArgs args;
+        const AclTensorListRef x1 = args.tensor_list(c1);
+        const AclTensorListRef x2 = args.tensor_list(c2);
+        const AclTensorListRef x3 = args.tensor_list(c3);
+        api.run(dev, x1, x2, x3, x1);
+    });
 }
 
 // out = api(x1, x2, x3, scalar)
 TensorList fused_ternary_scalar(const OpApi& api, const TensorList& self, const TensorList& t1,
                                 const TensorList& t2, const Scalar& value) {
     TensorList out = fresh_results(self);
-    AclArgs args;
-    const AclTensorListRef x1 = args.tensor_list(self);
-    const AclTensorListRef x2 = args.tensor_list(t1);
-    const AclTensorListRef x3 = args.tensor_list(t2);
-    const AclScalarRef vr = args.scalar(value, self.front().dtype());
-    const AclTensorListRef results = args.tensor_list(out);
-    api.run(index_of(self.front().device()), x1, x2, x3, vr, results);
+    const int dev = index_of(self.front().device());
+    const DType dt = self.front().dtype();
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList c1 = slice_vec(self, off, n);
+        const TensorList c2 = slice_vec(t1, off, n);
+        const TensorList c3 = slice_vec(t2, off, n);
+        const TensorList oc = slice_vec(out, off, n);
+        AclArgs args;
+        const AclTensorListRef x1 = args.tensor_list(c1);
+        const AclTensorListRef x2 = args.tensor_list(c2);
+        const AclTensorListRef x3 = args.tensor_list(c3);
+        const AclScalarRef vr = args.scalar(value, dt);
+        const AclTensorListRef results = args.tensor_list(oc);
+        api.run(dev, x1, x2, x3, vr, results);
+    });
     return out;
 }
 
 // x = api(x1, x2, x3, scalar, out=x1)
 void fused_ternary_scalar_(const OpApi& api, TensorList self, const TensorList& t1,
                            const TensorList& t2, const Scalar& value) {
-    AclArgs args;
-    const AclTensorListRef x1 = args.tensor_list(self);
-    const AclTensorListRef x2 = args.tensor_list(t1);
-    const AclTensorListRef x3 = args.tensor_list(t2);
-    const AclScalarRef vr = args.scalar(value, self.front().dtype());
-    api.run(index_of(self.front().device()), x1, x2, x3, vr, x1);
+    const int dev = index_of(self.front().device());
+    const DType dt = self.front().dtype();
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList c1 = slice_vec(self, off, n);
+        const TensorList c2 = slice_vec(t1, off, n);
+        const TensorList c3 = slice_vec(t2, off, n);
+        AclArgs args;
+        const AclTensorListRef x1 = args.tensor_list(c1);
+        const AclTensorListRef x2 = args.tensor_list(c2);
+        const AclTensorListRef x3 = args.tensor_list(c3);
+        const AclScalarRef vr = args.scalar(value, dt);
+        api.run(dev, x1, x2, x3, vr, x1);
+    });
 }
 
 // out = api(x1, x2, x3, coefficients)  -- coefficients a device tensor
 TensorList fused_ternary_tensor(const OpApi& api, const TensorList& self, const TensorList& t1,
                                 const TensorList& t2, const Tensor& coefficients) {
     TensorList out = fresh_results(self);
-    AclArgs args;
-    const AclTensorListRef x1 = args.tensor_list(self);
-    const AclTensorListRef x2 = args.tensor_list(t1);
-    const AclTensorListRef x3 = args.tensor_list(t2);
-    const AclTensorRef vr = args.tensor(coefficients);
-    const AclTensorListRef results = args.tensor_list(out);
-    api.run(index_of(self.front().device()), x1, x2, x3, vr, results);
+    const int dev = index_of(self.front().device());
+    const bool slice_coeff =
+        coefficients.dim() == 1 && static_cast<size_t>(coefficients.size(0)) == self.size();
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList c1 = slice_vec(self, off, n);
+        const TensorList c2 = slice_vec(t1, off, n);
+        const TensorList c3 = slice_vec(t2, off, n);
+        const TensorList oc = slice_vec(out, off, n);
+        const Tensor coeff =
+            slice_coeff ? coefficients.narrow(0, static_cast<int64_t>(off), static_cast<int64_t>(n))
+                        : coefficients;
+        AclArgs args;
+        const AclTensorListRef x1 = args.tensor_list(c1);
+        const AclTensorListRef x2 = args.tensor_list(c2);
+        const AclTensorListRef x3 = args.tensor_list(c3);
+        const AclTensorRef vr = args.tensor(coeff);
+        const AclTensorListRef results = args.tensor_list(oc);
+        api.run(dev, x1, x2, x3, vr, results);
+    });
     return out;
 }
 
 // x = api(x1, x2, x3, coefficients, out=x1)
 void fused_ternary_tensor_(const OpApi& api, TensorList self, const TensorList& t1,
                            const TensorList& t2, const Tensor& coefficients) {
-    AclArgs args;
-    const AclTensorListRef x1 = args.tensor_list(self);
-    const AclTensorListRef x2 = args.tensor_list(t1);
-    const AclTensorListRef x3 = args.tensor_list(t2);
-    const AclTensorRef vr = args.tensor(coefficients);
-    api.run(index_of(self.front().device()), x1, x2, x3, vr, x1);
+    const int dev = index_of(self.front().device());
+    const bool slice_coeff =
+        coefficients.dim() == 1 && static_cast<size_t>(coefficients.size(0)) == self.size();
+    run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+        const TensorList c1 = slice_vec(self, off, n);
+        const TensorList c2 = slice_vec(t1, off, n);
+        const TensorList c3 = slice_vec(t2, off, n);
+        const Tensor coeff =
+            slice_coeff ? coefficients.narrow(0, static_cast<int64_t>(off), static_cast<int64_t>(n))
+                        : coefficients;
+        AclArgs args;
+        const AclTensorListRef x1 = args.tensor_list(c1);
+        const AclTensorListRef x2 = args.tensor_list(c2);
+        const AclTensorListRef x3 = args.tensor_list(c3);
+        const AclTensorRef vr = args.tensor(coeff);
+        api.run(dev, x1, x2, x3, vr, x1);
+    });
 }
 
 // -- mixed-precision non-finite check and unscale -----------------------------
@@ -790,9 +923,13 @@ void foreach_neg_(TensorList self) {
 void foreach_zero_(TensorList self) {
     static const OpApi api("aclnnForeachZeroInplace");
     if (fused_list_ok(self) && api.valid()) {
-        AclArgs args;
-        const AclTensorListRef xr = args.tensor_list(self);
-        api.run(index_of(self.front().device()), xr);
+        const int dev = index_of(self.front().device());
+        run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+            const TensorList xc = slice_vec(self, off, n);
+            AclArgs args;
+            const AclTensorListRef xr = args.tensor_list(xc);
+            api.run(dev, xr);
+        });
         return;
     }
     each_inplace(self, [](Tensor& t) { t.zero_(); });
@@ -1071,11 +1208,17 @@ TensorList foreach_pow_scalar_tensor(const Scalar& self, const TensorList& expon
     static const OpApi api("aclnnForeachPowScalarAndTensor");
     if (fused_list_ok(exponent) && api.valid()) {
         TensorList out = fresh_results(exponent);
-        AclArgs args;
-        const AclScalarRef vr = args.scalar(self, exponent.front().dtype());
-        const AclTensorListRef xr = args.tensor_list(exponent);
-        const AclTensorListRef results = args.tensor_list(out);
-        api.run(index_of(exponent.front().device()), vr, xr, results);
+        const int dev = index_of(exponent.front().device());
+        const DType dt = exponent.front().dtype();
+        run_foreach_chunked(exponent.size(), [&](size_t off, size_t n) {
+            const TensorList xc = slice_vec(exponent, off, n);
+            const TensorList oc = slice_vec(out, off, n);
+            AclArgs args;
+            const AclScalarRef vr = args.scalar(self, dt);
+            const AclTensorListRef xr = args.tensor_list(xc);
+            const AclTensorListRef results = args.tensor_list(oc);
+            api.run(dev, vr, xr, results);
+        });
         return out;
     }
     return map_list(exponent, [&](const Tensor& value) {
@@ -1221,10 +1364,15 @@ void foreach_copy_(TensorList self, const TensorList& src, bool non_blocking) {
     // refuse keep the per-tensor loop.
     static const OpApi api("aclnnForeachCopy");
     if (fused_lists_ok(self, src) && api.valid()) {
-        AclArgs args;
-        const AclTensorListRef sr = args.tensor_list(src);
-        const AclTensorListRef dr = args.tensor_list(self);
-        api.run(index_of(self.front().device()), sr, dr);
+        const int dev = index_of(self.front().device());
+        run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+            const TensorList sc = slice_vec(src, off, n);
+            const TensorList dc = slice_vec(self, off, n);
+            AclArgs args;
+            const AclTensorListRef sr = args.tensor_list(sc);
+            const AclTensorListRef dr = args.tensor_list(dc);
+            api.run(dev, sr, dr);
+        });
         return;
     }
     zip_inplace(std::move(self), src, [&](Tensor& dst, const Tensor& s) {

@@ -1127,30 +1127,6 @@ DType clamp_scalar_dtype(const Tensor& self, const std::optional<Scalar>& min,
     return dtype;
 }
 
-Tensor clamp_kernel(const Tensor& self, const std::optional<Scalar>& min,
-                    const std::optional<Scalar>& max) {
-    static const OpApi api("aclnnClamp");
-    if (!clampable(self) || !api.valid() ||
-        (min.has_value() && min->isComplex()) || (max.has_value() && max->isComplex())) {
-        return cpu_fallback::Kernel<"clamp", sig::clamp>::call(self, min, max);
-    }
-    if (!min.has_value() && !max.has_value()) {
-        return self.clone();
-    }
-    const int index = index_of(self.device());
-    const DType dtype = clamp_scalar_dtype(self, min, max);
-    Tensor out = empty_on(self.sizes().vec(), dtype, index);
-    if (out.numel() == 0) return out;
-    const Tensor x = compute_operand(self, dtype);
-    AclArgs args;
-    const AclTensorRef xr = args.tensor(x);
-    const AclMaybeScalarRef lo = args.maybe_scalar(min, dtype);
-    const AclMaybeScalarRef hi = args.maybe_scalar(max, dtype);
-    const AclTensorRef outr = args.tensor(out);
-    api.run(index, xr, lo, hi, outr);
-    return out;
-}
-
 Tensor clamp_min_kernel(const Tensor& self, const Scalar& min) {
     static const OpApi api("aclnnClampMin");
     if (!clampable(self) || !api.valid() || min.isComplex()) {
@@ -1184,6 +1160,35 @@ Tensor clamp_max_kernel(const Tensor& self, const Scalar& max) {
     const AclScalarRef hi = args.scalar(max, dtype);
     const AclTensorRef outr = args.tensor(out);
     api.run(index, xr, hi, outr);
+    return out;
+}
+
+Tensor clamp_kernel(const Tensor& self, const std::optional<Scalar>& min,
+                    const std::optional<Scalar>& max) {
+    // Route single-bound clamps to dedicated aclnnClampMin / aclnnClampMax:
+    // CANN 9.1.0 aclnnClamp caches optional-null scalar plans across calls and
+    // can silently apply a max bound as a min bound after an earlier min-only call.
+    if (min.has_value() && !max.has_value()) return clamp_min_kernel(self, *min);
+    if (!min.has_value() && max.has_value()) return clamp_max_kernel(self, *max);
+    static const OpApi api("aclnnClamp");
+    if (!clampable(self) || !api.valid() ||
+        (min.has_value() && min->isComplex()) || (max.has_value() && max->isComplex())) {
+        return cpu_fallback::Kernel<"clamp", sig::clamp>::call(self, min, max);
+    }
+    if (!min.has_value() && !max.has_value()) {
+        return self.clone();
+    }
+    const int index = index_of(self.device());
+    const DType dtype = clamp_scalar_dtype(self, min, max);
+    Tensor out = empty_on(self.sizes().vec(), dtype, index);
+    if (out.numel() == 0) return out;
+    const Tensor x = compute_operand(self, dtype);
+    AclArgs args;
+    const AclTensorRef xr = args.tensor(x);
+    const AclMaybeScalarRef lo = args.maybe_scalar(min, dtype);
+    const AclMaybeScalarRef hi = args.maybe_scalar(max, dtype);
+    const AclTensorRef outr = args.tensor(out);
+    api.run(index, xr, lo, hi, outr);
     return out;
 }
 
@@ -1226,9 +1231,11 @@ Tensor clamp_max_tensor_kernel(const Tensor& self, const Tensor& max) {
 
 Tensor clamp_tensor_kernel(const Tensor& self, const std::optional<Tensor>& min,
                            const std::optional<Tensor>& max) {
-    static const OpApi api("aclnnClampTensor");
     const bool has_min = min.has_value() && min->defined();
     const bool has_max = max.has_value() && max->defined();
+    if (has_min && !has_max) return clamp_min_tensor_kernel(self, *min);
+    if (!has_min && has_max) return clamp_max_tensor_kernel(self, *max);
+    static const OpApi api("aclnnClampTensor");
     if (clampable(self) && !has_min && !has_max) {
         return self.clone();
     }
@@ -1297,30 +1304,6 @@ Tensor clamp_backward_kernel(const Tensor& grad_output, const Tensor& self,
     return out.device().is_privateuse1() ? out : host();
 }
 
-// A writing clamp keeps its result in the operand when the operand is packed;
-// otherwise the result is computed and copied back over it.
-Tensor& clamp__kernel(Tensor& self, const std::optional<Scalar>& min,
-                      const std::optional<Scalar>& max) {
-    static const OpApi api("aclnnClamp");
-    if (!clampable(self) || !api.valid() ||
-        (min.has_value() && min->isComplex()) || (max.has_value() && max->isComplex()) ||
-        clamp_scalar_dtype(self, min, max) != self.dtype()) {
-        return cpu_fallback::Kernel<"clamp_", sig::clamp_>::call(self, min, max);
-    }
-    if (!min.has_value() && !max.has_value()) return self;
-    if (self.numel() == 0) return self;
-    if (self.is_contiguous()) {
-        AclArgs args;
-        const AclTensorRef selfr = args.tensor(self);
-        const AclMaybeScalarRef lo = args.maybe_scalar(min, self.dtype());
-        const AclMaybeScalarRef hi = args.maybe_scalar(max, self.dtype());
-        api.run(index_of(self.device()), selfr, lo, hi, selfr);
-        return self;
-    }
-    strided_copy(self, clamp_kernel(self, min, max));
-    return self;
-}
-
 Tensor& clamp_min__kernel(Tensor& self, const Scalar& min) {
     static const OpApi api("aclnnClampMin");
     if (!clampable(self) || !api.valid() || min.isComplex() ||
@@ -1354,6 +1337,32 @@ Tensor& clamp_max__kernel(Tensor& self, const Scalar& max) {
         return self;
     }
     strided_copy(self, clamp_max_kernel(self, max));
+    return self;
+}
+
+// A writing clamp keeps its result in the operand when the operand is packed;
+// otherwise the result is computed and copied back over it.
+Tensor& clamp__kernel(Tensor& self, const std::optional<Scalar>& min,
+                      const std::optional<Scalar>& max) {
+    if (min.has_value() && !max.has_value()) return clamp_min__kernel(self, *min);
+    if (!min.has_value() && max.has_value()) return clamp_max__kernel(self, *max);
+    static const OpApi api("aclnnClamp");
+    if (!clampable(self) || !api.valid() ||
+        (min.has_value() && min->isComplex()) || (max.has_value() && max->isComplex()) ||
+        clamp_scalar_dtype(self, min, max) != self.dtype()) {
+        return cpu_fallback::Kernel<"clamp_", sig::clamp_>::call(self, min, max);
+    }
+    if (!min.has_value() && !max.has_value()) return self;
+    if (self.numel() == 0) return self;
+    if (self.is_contiguous()) {
+        AclArgs args;
+        const AclTensorRef selfr = args.tensor(self);
+        const AclMaybeScalarRef lo = args.maybe_scalar(min, self.dtype());
+        const AclMaybeScalarRef hi = args.maybe_scalar(max, self.dtype());
+        api.run(index_of(self.device()), selfr, lo, hi, selfr);
+        return self;
+    }
+    strided_copy(self, clamp_kernel(self, min, max));
     return self;
 }
 

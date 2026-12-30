@@ -929,9 +929,65 @@ Tensor stft_backward_kernel(const Tensor& grad_output, const Tensor& self, int64
     return ops::reflection_pad1d_backward(grad, selfc, {pad, pad});
 }
 
+// -- complex component views & conjugation ----------------------------------
+
+Tensor real_kernel(const Tensor& self) {
+    if (!isComplexType(self.dtype())) {
+        return self.as_strided(self.sizes().vec(), self.strides(), self.storage_offset());
+    }
+    return split_complex(self).first;
+}
+
+Tensor imag_kernel(const Tensor& self) {
+    TP_CHECK(isComplexType(self.dtype()), "imag is only supported for complex tensors");
+    return split_complex(self).second;
+}
+
+Tensor complex_kernel(const Tensor& real, const Tensor& imag) {
+    TP_CHECK(!isComplexType(real.dtype()) && !isComplexType(imag.dtype()),
+             "complex expects real float tensors");
+    TP_CHECK(real.dtype() == imag.dtype(),
+             "complex expects real and imag tensors to have the same dtype");
+    return join_complex(real, imag);
+}
+
+Tensor conj_physical_kernel(const Tensor& self) {
+    if (!isComplexType(self.dtype())) return self.clone();
+    auto parts = split_complex(self);
+    return join_complex(parts.first, ops::neg(parts.second));
+}
+
+Tensor& conj_physical__kernel(Tensor& self) {
+    if (isComplexType(self.dtype())) {
+        Tensor pairs = ops::view_as_real(self);
+        Tensor im = ops::squeeze(ops::narrow(pairs, -1, 1, 1), -1);
+        im.neg_();
+    }
+    return self;
+}
+
+Tensor conj_kernel(const Tensor& self) {
+    if (!isComplexType(self.dtype())) {
+        return self.as_strided(self.sizes().vec(), self.strides(), self.storage_offset());
+    }
+    return conj_physical_kernel(self);
+}
+
+Tensor adjoint_kernel(const Tensor& self) {
+    Tensor t = self.dim() <= 1 ? self : self.transpose(-2, -1);
+    return conj_kernel(t);
+}
+
 }  // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUSpectralKernels) {
+    m.impl("real", static_cast<sig::real*>(&real_kernel));
+    m.impl("imag", static_cast<sig::imag*>(&imag_kernel));
+    m.impl("complex", static_cast<sig::complex*>(&complex_kernel));
+    m.impl("conj", static_cast<sig::conj*>(&conj_kernel));
+    m.impl("conj_physical", static_cast<sig::conj_physical*>(&conj_physical_kernel));
+    m.impl("conj_physical_", static_cast<sig::conj_physical_*>(&conj_physical__kernel));
+    m.impl("adjoint", static_cast<sig::adjoint*>(&adjoint_kernel));
     m.impl("fft_rfft", static_cast<sig::fft_rfft*>(&fft_rfft_kernel));
     m.impl("fft_fft", static_cast<sig::fft_fft*>(&fft_fft_kernel));
     m.impl("fft_ifft", static_cast<sig::fft_ifft*>(&fft_ifft_kernel));
