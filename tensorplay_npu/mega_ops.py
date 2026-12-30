@@ -14,7 +14,6 @@ without vendor-specific branches in Layer 1.
 from __future__ import annotations
 
 import ctypes
-import inspect
 import math
 import os
 import sys
@@ -199,17 +198,11 @@ def _npu_grouped_mm(
     dispatch while routing dense prefill/training regimes to native
     ``aclnnGroupedMatmulV5`` (``tp.grouped_mm``).
     """
-    try:
-        from tensorplay.ops.mega import (
-            _compact_grouped_gemv_mm,
-            _default_grouped_mm,
-            grouped_mm_tiling_cache,
-        )
-    except ImportError:
-        from tensorplay.ops.mega import _default_grouped_mm
-
-        _compact_grouped_gemv_mm = None
-        grouped_mm_tiling_cache = None
+    from tensorplay.ops.mega import (
+        _compact_grouped_gemv_mm,
+        _default_grouped_mm,
+        grouped_mm_tiling_cache,
+    )
 
     if isinstance(mat2, _NpuFractalNzExpertWeight) and _is_npu_tensor(input):
         from . import distributed as _dist
@@ -251,24 +244,22 @@ def _npu_grouped_mm(
     total_tokens = int(input.shape[0]) if input.dim() >= 2 else 0
     k_dim = int(input.shape[-1]) if input.dim() >= 1 else 0
     n_dim = int(mat2.shape[-1]) if mat2.dim() >= 1 else 0
-    if grouped_mm_tiling_cache is not None:
-        plan = grouped_mm_tiling_cache().select_plan(
-            "npu", num_experts, total_tokens, k_dim, n_dim, input.dtype
-        )
-        if plan["mode"] == "empty":
-            return tp.empty((0, n_dim), dtype=input.dtype, device=input.device)
+    plan = grouped_mm_tiling_cache().select_plan(
+        "npu", num_experts, total_tokens, k_dim, n_dim, input.dtype
+    )
+    if plan["mode"] == "empty":
+        return tp.empty((0, n_dim), dtype=input.dtype, device=input.device)
 
-        # Real Ascend A3 benchmarks show native aclnnGroupedMatmulV5 skips empty
-        # experts in device microcode (~0.077 ms vs 0.95 ms Python loop), so
-        # prefer native tp.grouped_mm first and fall back to compact GEMV only
-        # when native fails or TP_NPU_SWIFTGMM_COMPACT_LOOP=1 is requested.
-        if (
-            plan["mode"] == "gemv"
-            and _compact_grouped_gemv_mm is not None
-            and os.environ.get("TP_NPU_SWIFTGMM_COMPACT_LOOP", "0") == "1"
-            and not _is_capturing()
-        ):
-            return _compact_grouped_gemv_mm(input, mat2, offs)
+    # Real Ascend A3 benchmarks show native aclnnGroupedMatmulV5 skips empty
+    # experts in device microcode (~0.077 ms vs 0.95 ms Python loop), so prefer
+    # native tp.grouped_mm first and fall back to compact GEMV only when native
+    # fails or TP_NPU_SWIFTGMM_COMPACT_LOOP=1 is explicitly requested.
+    if (
+        plan["mode"] == "gemv"
+        and os.environ.get("TP_NPU_SWIFTGMM_COMPACT_LOOP", "0") == "1"
+        and not _is_capturing()
+    ):
+        return _compact_grouped_gemv_mm(input, mat2, offs)
 
     try:
         return tp.grouped_mm(input, mat2, offs)
@@ -1947,12 +1938,7 @@ def _npu_fused_ce(
         if native is not None:
             return native
 
-    from tensorplay.ops.mega import _default_fused_ce
-
-    try:
-        from tensorplay.ops.mega import _chunked_linear_cross_entropy
-    except ImportError:
-        _chunked_linear_cross_entropy = None
+    from tensorplay.ops.mega import _chunked_linear_cross_entropy, _default_fused_ce
 
     # On Ascend Cube/Vector separated architecture, stream huge vocabularies
     # in chunks when explicitly requested or when full logits would exceed ~2 GB
@@ -1967,11 +1953,7 @@ def _npu_fused_ce(
             chunk_sz = int(env_chunk)
         if chunk_sz is None and (n_rows * vocab_size) >= 512_000_000:
             chunk_sz = 32768
-        if (
-            chunk_sz is not None
-            and chunk_sz > 0
-            and _chunked_linear_cross_entropy is not None
-        ):
+        if chunk_sz is not None and chunk_sz > 0:
             return _chunked_linear_cross_entropy(
                 input_or_logits,
                 linear_weight,
@@ -1983,17 +1965,17 @@ def _npu_fused_ce(
                 vocab_chunk=chunk_sz,
             )
 
-    ce_kwargs: dict[str, Any] = dict(
+    return _default_fused_ce(
+        input_or_logits,
+        target,
         linear_weight=linear_weight,
         linear_bias=linear_bias,
         weight=weight,
         reduction=reduction,
         ignore_index=ignore_index,
         label_smoothing=label_smoothing,
+        vocab_chunk=vocab_chunk,
     )
-    if "vocab_chunk" in inspect.signature(_default_fused_ce).parameters:
-        ce_kwargs["vocab_chunk"] = vocab_chunk
-    return _default_fused_ce(input_or_logits, target, **ce_kwargs)
 
 
 def _npu_fused_adamw(
