@@ -118,6 +118,14 @@ std::deque<RopeTableEntry>& rope_table_cache() {
     return *cache;
 }
 
+inline std::optional<uint32_t> try_tensor_version(const Tensor& t) {
+    try {
+        return t._version();
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 // Build interleaved full-width cos/sin tables [1, 1, rows, D] from TensorPlay's
 // half-width tables [D/2] or [max_pos, D/2]:
 //   cos_full[..., 2t] = cos_full[..., 2t+1] = cos[..., t]
@@ -130,9 +138,12 @@ std::pair<Tensor, Tensor> prepare_interleaved_tables(
     const void* si = sin.unsafeGetTensorImpl().get();
     const void* cp = bytes_of(cos);
     const void* sp = bytes_of(sin);
-    const uint32_t cv = cos._version();
-    const uint32_t sv = sin._version();
-    {
+    const auto cv_opt = try_tensor_version(cos);
+    const auto sv_opt = try_tensor_version(sin);
+    const bool cacheable = cv_opt.has_value() && sv_opt.has_value();
+    if (cacheable) {
+        const uint32_t cv = *cv_opt;
+        const uint32_t sv = *sv_opt;
         std::lock_guard<std::mutex> guard(rope_table_mutex());
         for (const auto& e : rope_table_cache()) {
             if (e.device == dev && !e.half_mode && e.cos_impl == ci && e.sin_impl == si &&
@@ -158,12 +169,12 @@ std::pair<Tensor, Tensor> prepare_interleaved_tables(
     if (!c_full.is_contiguous()) c_full = contiguous_on_device(c_full);
     if (!s_full.is_contiguous()) s_full = contiguous_on_device(s_full);
 
-    {
+    if (cacheable) {
         std::lock_guard<std::mutex> guard(rope_table_mutex());
         auto& cache = rope_table_cache();
         if (cache.size() >= kMaxRopeTableCache) cache.pop_front();
         cache.push_back(RopeTableEntry{
-            dev, ci, si, cp, sp, cv, sv, tokens, head_dim, position_offset, negate_sin,
+            dev, ci, si, cp, sp, *cv_opt, *sv_opt, tokens, head_dim, position_offset, negate_sin,
             /*half_mode=*/false, cos.dtype(), c_full, s_full});
     }
     return {std::move(c_full), std::move(s_full)};
@@ -361,10 +372,13 @@ std::optional<Tensor> rope_neox_native(const Tensor& input, const Tensor& cos,
     const void* si = sin.unsafeGetTensorImpl().get();
     const void* cp = bytes_of(cos);
     const void* sp = bytes_of(sin);
-    const uint32_t cv = cos._version();
-    const uint32_t sv = sin._version();
+    const auto cv_opt = try_tensor_version(cos);
+    const auto sv_opt = try_tensor_version(sin);
+    const bool cacheable = cv_opt.has_value() && sv_opt.has_value();
     bool hit = false;
-    {
+    if (cacheable) {
+        const uint32_t cv = *cv_opt;
+        const uint32_t sv = *sv_opt;
         std::lock_guard<std::mutex> guard(rope_table_mutex());
         for (const auto& e : rope_table_cache()) {
             if (e.device == index && e.half_mode && e.cos_impl == ci && e.sin_impl == si &&
@@ -386,12 +400,14 @@ std::optional<Tensor> rope_neox_native(const Tensor& input, const Tensor& cos,
         s_full = Tensor::cat({s, s}, -1).unsqueeze(1);
         if (!c_full.is_contiguous()) c_full = contiguous_on_device(c_full);
         if (!s_full.is_contiguous()) s_full = contiguous_on_device(s_full);
-        std::lock_guard<std::mutex> guard(rope_table_mutex());
-        auto& cache = rope_table_cache();
-        if (cache.size() >= kMaxRopeTableCache) cache.pop_front();
-        cache.push_back(RopeTableEntry{
-            index, ci, si, cp, sp, cv, sv, S, D, /*offset=*/0, negate_sin,
-            /*half_mode=*/true, input.dtype(), c_full, s_full});
+        if (cacheable) {
+            std::lock_guard<std::mutex> guard(rope_table_mutex());
+            auto& cache = rope_table_cache();
+            if (cache.size() >= kMaxRopeTableCache) cache.pop_front();
+            cache.push_back(RopeTableEntry{
+                index, ci, si, cp, sp, *cv_opt, *sv_opt, S, D, /*offset=*/0, negate_sin,
+                /*half_mode=*/true, input.dtype(), c_full, s_full});
+        }
     }
     Tensor out = empty_on(x.sizes().vec(), x.dtype(), index);
     AclArgs args;

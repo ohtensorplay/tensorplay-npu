@@ -385,18 +385,30 @@ void sdpa_flash_cache_save(FlashSavedEntry entry) {
     q.push_back(std::move(entry));
 }
 
+inline std::optional<uint32_t> try_flash_version(const Tensor& t) {
+    try {
+        return t._version();
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 std::optional<FlashSavedEntry> sdpa_flash_cache_pop(
     const Tensor& query, const Tensor& key, const Tensor& value,
     const std::optional<Tensor>& attn_mask, bool is_causal, double scale) {
+    const auto qv_opt = try_flash_version(query);
+    const auto kv_opt = try_flash_version(key);
+    const auto vv_opt = try_flash_version(value);
+    if (!qv_opt || !kv_opt || !vv_opt) return std::nullopt;
     const void* qi = query.unsafeGetTensorImpl().get();
     const void* ki = key.unsafeGetTensorImpl().get();
     const void* vi = value.unsafeGetTensorImpl().get();
     const void* qp = bytes_of(query);
     const void* kp = bytes_of(key);
     const void* vp = bytes_of(value);
-    const uint32_t qv = query._version();
-    const uint32_t kv = key._version();
-    const uint32_t vv = value._version();
+    const uint32_t qv = *qv_opt;
+    const uint32_t kv = *kv_opt;
+    const uint32_t vv = *vv_opt;
     const bool has_mask = attn_mask.has_value() && attn_mask->defined();
     const void* mp = has_mask ? bytes_of(*attn_mask) : nullptr;
 
@@ -716,20 +728,25 @@ std::optional<Tensor> sdpa_flash(const Tensor& query, const Tensor& key, const T
         entry.q_ptr = bytes_of(query);
         entry.k_ptr = bytes_of(key);
         entry.v_ptr = bytes_of(value);
-        entry.q_ver = query._version();
-        entry.k_ver = key._version();
-        entry.v_ver = value._version();
-        entry.is_causal = is_causal;
-        entry.has_mask = has_mask;
-        entry.mask_ptr = has_mask ? bytes_of(*attn_mask) : nullptr;
-        entry.scale = weight;
-        entry.sparse_mode = is_causal ? 2 : (has_mask ? 1 : 0);
-        entry.next_tokens = is_causal ? 0 : 2147483647;
-        entry.bsnd_layout = use_bsnd;
-        entry.out = res->out;
-        entry.softmax_max = res->softmax_max;
-        entry.softmax_sum = res->softmax_sum;
-        sdpa_flash_cache_save(std::move(entry));
+        const auto qv_opt = try_flash_version(query);
+        const auto kv_opt = try_flash_version(key);
+        const auto vv_opt = try_flash_version(value);
+        if (qv_opt && kv_opt && vv_opt) {
+            entry.q_ver = *qv_opt;
+            entry.k_ver = *kv_opt;
+            entry.v_ver = *vv_opt;
+            entry.is_causal = is_causal;
+            entry.has_mask = has_mask;
+            entry.mask_ptr = has_mask ? bytes_of(*attn_mask) : nullptr;
+            entry.scale = weight;
+            entry.sparse_mode = is_causal ? 2 : (has_mask ? 1 : 0);
+            entry.next_tokens = is_causal ? 0 : 2147483647;
+            entry.bsnd_layout = use_bsnd;
+            entry.out = res->out;
+            entry.softmax_max = res->softmax_max;
+            entry.softmax_sum = res->softmax_sum;
+            sdpa_flash_cache_save(std::move(entry));
+        }
     }
     return res->out;
 }

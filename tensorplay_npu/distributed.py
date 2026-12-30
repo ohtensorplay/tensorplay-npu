@@ -580,10 +580,10 @@ class _HcclProcessGroup:
         self._device = int(runtime.current_device())
         info_bytes = int(lib.tp_npu_hccl_root_info_bytes())
         key = f"hccl_root_info:{getattr(self._pg, 'group_name', 'default')}"
-        from tensorplay.distributed import distributed_core as dc
-
         store = getattr(self._pg, "store", None)
         if store is None:
+            from tensorplay.distributed import distributed_core as dc
+
             store = dc._current_store()
         if rank == 0:
             buf = (ctypes.c_char * info_bytes)()
@@ -630,8 +630,18 @@ class _HcclProcessGroup:
                 pass
 
     def _begin_comm(self) -> int:
-        """Order the dedicated comm stream after the caller's current stream."""
+        """Order the dedicated comm stream after the caller's current stream.
+
+        When the caller's current stream is actively capturing an ACLGraph,
+        launch directly on the capturing stream so HCCL (with
+        ``HCCL_OP_EXPANSION_MODE=AIV``) captures cleanly in one stream.
+        """
         lib = _library()
+        if lib.tp_npu_is_current_stream_capturing(self._device):
+            lib.tp_npu_flush_launches(self._device)
+            self._capturing_comm = True
+            return int(lib.tp_npu_current_stream(self._device))
+        self._capturing_comm = False
         # event_record flushes any pending async OpApi launches on the current stream.
         lib.tp_npu_event_record(self._pre_event, self._device)
         lib.tp_npu_stream_wait_event(self._comm_stream, self._pre_event, self._device)
@@ -641,6 +651,18 @@ class _HcclProcessGroup:
         self, done=None, keep_alive: list[Any] | None = None, host_sync: bool = False
     ) -> _HcclWork:
         """Record completion event on the comm stream and return async work handle."""
+        if getattr(self, "_capturing_comm", False):
+            self._capturing_comm = False
+            if done is not None:
+                done()
+            return _HcclWork(
+                self._device,
+                0,
+                pg_impl=self,
+                done=None,
+                keep_alive=keep_alive,
+                host_sync=False,
+            )
         lib = _library()
         done_ev = self._acquire_event()
         lib.tp_npu_event_record_on_stream(done_ev, self._device, self._comm_stream)
