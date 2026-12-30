@@ -237,7 +237,7 @@ def _fold_npu_add_rms_norm(graph_module: Any) -> int:
     """
 
     import operator
-    import tensorplay as tp
+
     from tensorplay.ops import mega
 
     graph = getattr(graph_module, "graph", None)
@@ -321,9 +321,11 @@ def _fold_npu_transformer_patterns(
     """
 
     import operator
+
     import tensorplay as tp
     import tensorplay.nn.functional as F
     from tensorplay.ops import mega
+
     from .fused_ops import fused_swiglu_2in
 
     if is_backward or (

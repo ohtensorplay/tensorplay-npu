@@ -295,7 +295,11 @@ def _bindings():
         "tp_npu_clipped_swiglu",
         [
             ptr, i64p, i64p, cint, cint,    # x
-            i64, ctypes.c_double, ctypes.c_double, ctypes.c_double, cint,  # dim, alpha, limit, bias, interleaved
+            i64,
+            ctypes.c_double,
+            ctypes.c_double,
+            ctypes.c_double,
+            cint,  # dim, alpha, limit, bias, interleaved
             ptr, i64p, i64p, cint,          # out
             cint,                           # device
         ],
@@ -315,7 +319,11 @@ def _bindings():
         [
             ptr, i64p, i64p, cint, cint,    # x
             ptr, i64p, i64p, cint,          # expert_idx
-            i64, i64, i64, i64, i64,        # active_num, expert_capacity, expert_num, drop_pad, flag
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,  # active_num, expert_capacity, expert_num, drop_pad, flag
             ptr, i64p, i64p, cint,          # expanded_x
             ptr, i64p, i64p, cint,          # expanded_row_idx
             ptr, i64p, i64p, cint,          # expert_tokens_count_or_cumsum
@@ -468,6 +476,16 @@ def _dtype_code(tensor) -> int:
     if name not in _DTYPE_CODES:
         raise TypeError(f"HCCL does not support {name} tensors")
     return _DTYPE_CODES[name]
+
+
+def _tensor_args(tensor) -> tuple[Any, ...]:
+    """Return ``(data handle, shape, stride, ndim)`` ctypes arguments."""
+    return (
+        _handle(tensor),
+        _i64_array(tensor.shape),
+        _i64_array(tensor.stride()),
+        int(tensor.dim()),
+    )
 
 
 def _reduce_code(op) -> tuple[int, float | None]:
@@ -1763,7 +1781,13 @@ class FlashCommOverlapper:
                 f"divisible by world size ({world})"
             )
         rows_per_rank = total_rows // world
-        chunks = self.num_chunks if (total_rows >= self.min_tokens_for_split and rows_per_rank % self.num_chunks == 0) else 1
+        if (
+            total_rows >= self.min_tokens_for_split
+            and rows_per_rank % self.num_chunks == 0
+        ):
+            chunks = self.num_chunks
+        else:
+            chunks = 1
         if chunks <= 1:
             y = tp.matmul(flat, weight).contiguous()
             out = tp.empty((rows_per_rank, out_dim), dtype=y.dtype, device=y.device)

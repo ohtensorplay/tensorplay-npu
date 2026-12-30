@@ -893,13 +893,14 @@ def memory_summary(device=None, abbreviated: bool = False) -> str:
     free_b, total_b = mem_get_info(idx)
     backend = get_allocator_backend()
     lines = [
-        f"|===========================================================================|",
+        "|===========================================================================|",
         f"|          TensorPlay NPU Memory Summary (npu:{idx}, backend={backend})          |",
-        f"|---------------------------------------------------------------------------|",
-        f"|  Device: {get_device_name(idx)} | HBM Free: {_format_size(free_b)} / {_format_size(total_b)}",
-        f"|---------------------------------------------------------------------------|",
-        f"| Metric                     | Current       | Peak          | Alloc / Free |",
-        f"|----------------------------|---------------|---------------|--------------|",
+        "|---------------------------------------------------------------------------|",
+        f"|  Device: {get_device_name(idx)} | HBM Free: "
+        f"{_format_size(free_b)} / {_format_size(total_b)}",
+        "|---------------------------------------------------------------------------|",
+        "| Metric                     | Current       | Peak          | Alloc / Free |",
+        "|----------------------------|---------------|---------------|--------------|",
     ]
     families = (
         ("allocated_bytes", "Allocated memory"),
@@ -923,7 +924,7 @@ def memory_summary(device=None, abbreviated: bool = False) -> str:
         f"| Alloc retries / OOMs       | {stats['num_alloc_retries']} / {stats['num_ooms']}"
     )
     lines.append(
-        f"|===========================================================================|"
+        "|===========================================================================|"
     )
     return "\n".join(lines)
 

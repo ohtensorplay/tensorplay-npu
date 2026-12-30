@@ -14,6 +14,7 @@ without vendor-specific branches in Layer 1.
 from __future__ import annotations
 
 import ctypes
+import inspect
 import math
 import os
 import sys
@@ -198,11 +199,17 @@ def _npu_grouped_mm(
     dispatch while routing dense prefill/training regimes to native
     ``aclnnGroupedMatmulV5`` (``tp.grouped_mm``).
     """
-    from tensorplay.ops.mega import (
-        _compact_grouped_gemv_mm,
-        _default_grouped_mm,
-        grouped_mm_tiling_cache,
-    )
+    try:
+        from tensorplay.ops.mega import (
+            _compact_grouped_gemv_mm,
+            _default_grouped_mm,
+            grouped_mm_tiling_cache,
+        )
+    except ImportError:
+        from tensorplay.ops.mega import _default_grouped_mm
+
+        _compact_grouped_gemv_mm = None
+        grouped_mm_tiling_cache = None
 
     if isinstance(mat2, _NpuFractalNzExpertWeight) and _is_npu_tensor(input):
         from . import distributed as _dist
@@ -244,22 +251,24 @@ def _npu_grouped_mm(
     total_tokens = int(input.shape[0]) if input.dim() >= 2 else 0
     k_dim = int(input.shape[-1]) if input.dim() >= 1 else 0
     n_dim = int(mat2.shape[-1]) if mat2.dim() >= 1 else 0
-    plan = grouped_mm_tiling_cache().select_plan(
-        "npu", num_experts, total_tokens, k_dim, n_dim, input.dtype
-    )
-    if plan["mode"] == "empty":
-        return tp.empty((0, n_dim), dtype=input.dtype, device=input.device)
+    if grouped_mm_tiling_cache is not None:
+        plan = grouped_mm_tiling_cache().select_plan(
+            "npu", num_experts, total_tokens, k_dim, n_dim, input.dtype
+        )
+        if plan["mode"] == "empty":
+            return tp.empty((0, n_dim), dtype=input.dtype, device=input.device)
 
-    # Real Ascend A3 benchmarks show native aclnnGroupedMatmulV5 skips empty
-    # experts in device microcode (~0.077 ms vs 0.95 ms Python loop), so prefer
-    # native tp.grouped_mm first and fall back to compact GEMV only when native
-    # fails or TP_NPU_SWIFTGMM_COMPACT_LOOP=1 is explicitly requested.
-    if (
-        plan["mode"] == "gemv"
-        and os.environ.get("TP_NPU_SWIFTGMM_COMPACT_LOOP", "0") == "1"
-        and not _is_capturing()
-    ):
-        return _compact_grouped_gemv_mm(input, mat2, offs)
+        # Real Ascend A3 benchmarks show native aclnnGroupedMatmulV5 skips empty
+        # experts in device microcode (~0.077 ms vs 0.95 ms Python loop), so
+        # prefer native tp.grouped_mm first and fall back to compact GEMV only
+        # when native fails or TP_NPU_SWIFTGMM_COMPACT_LOOP=1 is requested.
+        if (
+            plan["mode"] == "gemv"
+            and _compact_grouped_gemv_mm is not None
+            and os.environ.get("TP_NPU_SWIFTGMM_COMPACT_LOOP", "0") == "1"
+            and not _is_capturing()
+        ):
+            return _compact_grouped_gemv_mm(input, mat2, offs)
 
     try:
         return tp.grouped_mm(input, mat2, offs)
@@ -539,7 +548,11 @@ def _npu_rope_and_cache_write(
                 # whenever each token row's [H, D] block is contiguous.
                 def _row_view(t: tp.Tensor, h: int) -> tuple[tp.Tensor, int]:
                     st = t.stride()
-                    if st[2] == 1 and (h == 1 or st[1] == head_dim) and (tokens == 1 or (st[0] % 16) == 0):
+                    if (
+                        st[2] == 1
+                        and (h == 1 or st[1] == head_dim)
+                        and (tokens == 1 or (st[0] % 16) == 0)
+                    ):
                         return t, int(st[0])
                     tc = t.contiguous()
                     return tc, h * head_dim
@@ -571,7 +584,11 @@ def _npu_rope_and_cache_write(
                     has_active = 1
                     act_ptr = act_c.data_ptr()
 
-                q_out = tp.empty((tokens, num_q_heads, head_dim), dtype=tp.bfloat16, device=query.device)
+                q_out = tp.empty(
+                    (tokens, num_q_heads, head_dim),
+                    dtype=tp.bfloat16,
+                    device=query.device,
+                )
                 stream_ptr = _current_npu_stream_ptr(_npu_dev_index(query))
                 if stream_ptr != 0:
                     rc = int(
@@ -1150,11 +1167,11 @@ def _npu_offset_rms_norm(
         lib = _dist._bindings()
         rc = int(
             lib.tp_npu_gemma_rms_norm(
-                _dist._handle(x_in), _dist._i64_array(x_in.shape), _dist._i64_array(x_in.stride()), x_in.dim(), _dist._dtype_code(x_in),
-                _dist._handle(w_in), _dist._i64_array(w_in.shape), _dist._i64_array(w_in.stride()), w_in.dim(),
+                *_dist._tensor_args(x_in), _dist._dtype_code(x_in),
+                *_dist._tensor_args(w_in),
                 float(eps),
-                _dist._handle(y_out), _dist._i64_array(y_out.shape), _dist._i64_array(y_out.stride()), y_out.dim(),
-                _dist._handle(rstd_out), _dist._i64_array(rstd_out.shape), _dist._i64_array(rstd_out.stride()), rstd_out.dim(),
+                *_dist._tensor_args(y_out),
+                *_dist._tensor_args(rstd_out),
                 _npu_dev_index(x_in),
             )
         )
@@ -1187,9 +1204,9 @@ def _npu_clipped_swiglu(
         lib = _dist._bindings()
         rc = int(
             lib.tp_npu_clipped_swiglu(
-                _dist._handle(x_in), _dist._i64_array(x_in.shape), _dist._i64_array(x_in.stride()), x_in.dim(), _dist._dtype_code(x_in),
+                *_dist._tensor_args(x_in), _dist._dtype_code(x_in),
                 -1, float(alpha), float(limit), float(bias), 1 if interleaved else 0,
-                _dist._handle(out), _dist._i64_array(out.shape), _dist._i64_array(out.stride()), out.dim(),
+                *_dist._tensor_args(out),
                 _npu_dev_index(x_in),
             )
         )
@@ -1226,10 +1243,10 @@ def _npu_moe_gating_topk_softmax(
         lib = _dist._bindings()
         rc = int(
             lib.tp_npu_moe_gating_topk_softmax(
-                _dist._handle(x_in), _dist._i64_array(x_in.shape), _dist._i64_array(x_in.stride()), x_in.dim(), _dist._dtype_code(x_in),
+                *_dist._tensor_args(x_in), _dist._dtype_code(x_in),
                 k, 1 if renorm else 0,
-                _dist._handle(y_out), _dist._i64_array(y_out.shape), _dist._i64_array(y_out.stride()), y_out.dim(),
-                _dist._handle(idx_out), _dist._i64_array(idx_out.shape), _dist._i64_array(idx_out.stride()), idx_out.dim(),
+                *_dist._tensor_args(y_out),
+                *_dist._tensor_args(idx_out),
                 _npu_dev_index(x_in),
             )
         )
@@ -1273,12 +1290,12 @@ def _npu_moe_init_routing(
         lib = _dist._bindings()
         rc = int(
             lib.tp_npu_moe_init_routing_v2(
-                _dist._handle(x_in), _dist._i64_array(x_in.shape), _dist._i64_array(x_in.stride()), x_in.dim(), _dist._dtype_code(x_in),
-                _dist._handle(idx_in), _dist._i64_array(idx_in.shape), _dist._i64_array(idx_in.stride()), idx_in.dim(),
+                *_dist._tensor_args(x_in), _dist._dtype_code(x_in),
+                *_dist._tensor_args(idx_in),
                 route_count, 0, e_num, 0, 1,  # drop_pad=0, flag=1 (cumsum)
-                _dist._handle(exp_x), _dist._i64_array(exp_x.shape), _dist._i64_array(exp_x.stride()), exp_x.dim(),
-                _dist._handle(row_idx), _dist._i64_array(row_idx.shape), _dist._i64_array(row_idx.stride()), row_idx.dim(),
-                _dist._handle(counts), _dist._i64_array(counts.shape), _dist._i64_array(counts.stride()), counts.dim(),
+                *_dist._tensor_args(exp_x),
+                *_dist._tensor_args(row_idx),
+                *_dist._tensor_args(counts),
                 _npu_dev_index(x_in),
             )
         )
@@ -1332,19 +1349,27 @@ def _npu_moe_finalize_routing(
         s1_sh = s1_st = None
         s1_ndim = 0
         if skip1 is not None and _is_npu_tensor(skip1):
-            s1_c = skip1 if skip1.is_contiguous() and skip1.dtype == ex_in.dtype else skip1.to(ex_in.dtype).contiguous()
+            s1_c = (
+                skip1
+                if skip1.is_contiguous() and skip1.dtype == ex_in.dtype
+                else skip1.to(ex_in.dtype).contiguous()
+            )
             s1_ptr = _dist._handle(s1_c)
-            s1_sh, s1_st, s1_ndim = _dist._i64_array(s1_c.shape), _dist._i64_array(s1_c.stride()), s1_c.dim()
+            s1_sh, s1_st, s1_ndim = (
+                _dist._i64_array(s1_c.shape),
+                _dist._i64_array(s1_c.stride()),
+                s1_c.dim(),
+            )
         lib = _dist._bindings()
         rc = int(
             lib.tp_npu_moe_finalize_routing_v2(
-                _dist._handle(ex_in), _dist._i64_array(ex_in.shape), _dist._i64_array(ex_in.stride()), ex_in.dim(), _dist._dtype_code(ex_in),
-                _dist._handle(ridx), _dist._i64_array(ridx.shape), _dist._i64_array(ridx.stride()), ridx.dim(),
+                *_dist._tensor_args(ex_in), _dist._dtype_code(ex_in),
+                *_dist._tensor_args(ridx),
                 s1_ptr, s1_sh, s1_st, s1_ndim,
-                _dist._handle(sc_in), _dist._i64_array(sc_in.shape), _dist._i64_array(sc_in.stride()), sc_in.dim(), _dist._dtype_code(sc_in),
-                _dist._handle(eidx), _dist._i64_array(eidx.shape), _dist._i64_array(eidx.stride()), eidx.dim(),
+                *_dist._tensor_args(sc_in), _dist._dtype_code(sc_in),
+                *_dist._tensor_args(eidx),
                 2,  # drop_pad_mode=2 matches MoeInitRoutingV2 expanded_row_idx
-                _dist._handle(out), _dist._i64_array(out.shape), _dist._i64_array(out.stride()), out.dim(),
+                *_dist._tensor_args(out),
                 _npu_dev_index(ex_in),
             )
         )
@@ -1383,7 +1408,10 @@ def _npu_matmul_all_reduce(
                 x2d = x.reshape(-1, int(x.shape[-1]))
                 x1_c = x2d if x2d.is_contiguous() else x2d.contiguous()
                 # Accept either standard [N, K] weight or pre-transposed [K, N].
-                if int(weight.shape[0]) == int(x1_c.shape[-1]) and int(weight.shape[1]) != int(x1_c.shape[-1]):
+                if (
+                    int(weight.shape[0]) == int(x1_c.shape[-1])
+                    and int(weight.shape[1]) != int(x1_c.shape[-1])
+                ):
                     x2_c = weight if weight.is_contiguous() else weight.contiguous()
                     out_n = int(x2_c.shape[1])
                 else:
@@ -1396,13 +1424,17 @@ def _npu_matmul_all_reduce(
                 if bias is not None:
                     b_c = bias if bias.is_contiguous() else bias.contiguous()
                     b_ptr = _dist._handle(b_c)
-                    b_sh, b_st, b_nd = _dist._i64_array(b_c.shape), _dist._i64_array(b_c.stride()), int(b_c.dim())
+                    b_sh, b_st, b_nd = (
+                        _dist._i64_array(b_c.shape),
+                        _dist._i64_array(b_c.stride()),
+                        int(b_c.dim()),
+                    )
                 rc = int(
                     lib.tp_npu_matmul_all_reduce(
-                        _dist._handle(x1_c), _dist._i64_array(x1_c.shape), _dist._i64_array(x1_c.stride()), int(x1_c.dim()), _dist._dtype_code(x1_c),
-                        _dist._handle(x2_c), _dist._i64_array(x2_c.shape), _dist._i64_array(x2_c.stride()), int(x2_c.dim()),
+                        *_dist._tensor_args(x1_c), _dist._dtype_code(x1_c),
+                        *_dist._tensor_args(x2_c),
                         b_ptr, b_sh, b_st, b_nd,
-                        _dist._handle(out2d), _dist._i64_array(out2d.shape), _dist._i64_array(out2d.stride()), int(out2d.dim()),
+                        *_dist._tensor_args(out2d),
                         group_name.encode("utf-8"),
                         b"sum",
                         0,
@@ -1474,15 +1506,15 @@ def _npu_fused_qkv_norm_rope_cache_write(
         lib = _dist._bindings()
         rc = int(
             lib.tp_npu_qkv_rms_norm_rope_cache(
-                _dist._handle(qkv_in), _dist._i64_array(qkv_in.shape), _dist._i64_array(qkv_in.stride()), qkv_in.dim(), _dist._dtype_code(qkv_in),
-                _dist._handle(qg_c), _dist._i64_array(qg_c.shape), _dist._i64_array(qg_c.stride()), qg_c.dim(),
-                _dist._handle(kg_c), _dist._i64_array(kg_c.shape), _dist._i64_array(kg_c.stride()), kg_c.dim(),
-                _dist._handle(cos_f), _dist._i64_array(cos_f.shape), _dist._i64_array(cos_f.stride()), cos_f.dim(),
-                _dist._handle(sin_f), _dist._i64_array(sin_f.shape), _dist._i64_array(sin_f.stride()), sin_f.dim(),
-                _dist._handle(idx_i64), _dist._i64_array(idx_i64.shape), _dist._i64_array(idx_i64.stride()), idx_i64.dim(),
-                _dist._handle(q_out), _dist._i64_array(q_out.shape), _dist._i64_array(q_out.stride()), q_out.dim(),
-                _dist._handle(key_cache), _dist._i64_array(key_cache.shape), _dist._i64_array(key_cache.stride()), key_cache.dim(),
-                _dist._handle(value_cache), _dist._i64_array(value_cache.shape), _dist._i64_array(value_cache.stride()), value_cache.dim(),
+                *_dist._tensor_args(qkv_in), _dist._dtype_code(qkv_in),
+                *_dist._tensor_args(qg_c),
+                *_dist._tensor_args(kg_c),
+                *_dist._tensor_args(cos_f),
+                *_dist._tensor_args(sin_f),
+                *_dist._tensor_args(idx_i64),
+                *_dist._tensor_args(q_out),
+                *_dist._tensor_args(key_cache),
+                *_dist._tensor_args(value_cache),
                 q_size, kv_size, kv_size, num_query_heads, num_kv_heads,
                 float(eps), _npu_dev_index(qkv_in),
             )
@@ -1545,16 +1577,16 @@ def _npu_kv_rms_norm_rope_cache(
         lib = _dist._bindings()
         rc = int(
             lib.tp_npu_kv_rms_norm_rope_cache_v2(
-                _dist._handle(kv_in), _dist._i64_array(kv_in.shape), _dist._i64_array(kv_in.stride()), kv_in.dim(), _dist._dtype_code(kv_in),
-                _dist._handle(g_in), _dist._i64_array(g_in.shape), _dist._i64_array(g_in.stride()), g_in.dim(),
-                _dist._handle(cos_in), _dist._i64_array(cos_in.shape), _dist._i64_array(cos_in.stride()), cos_in.dim(),
-                _dist._handle(sin_in), _dist._i64_array(sin_in.shape), _dist._i64_array(sin_in.stride()), sin_in.dim(),
-                _dist._handle(idx_in), _dist._i64_array(idx_in.shape), _dist._i64_array(idx_in.stride()), idx_in.dim(),
-                _dist._handle(k_rope_cache), _dist._i64_array(k_rope_cache.shape), _dist._i64_array(k_rope_cache.stride()), k_rope_cache.dim(),
-                _dist._handle(ckv_cache), _dist._i64_array(ckv_cache.shape), _dist._i64_array(ckv_cache.stride()), ckv_cache.dim(),
+                *_dist._tensor_args(kv_in), _dist._dtype_code(kv_in),
+                *_dist._tensor_args(g_in),
+                *_dist._tensor_args(cos_in),
+                *_dist._tensor_args(sin_in),
+                *_dist._tensor_args(idx_in),
+                *_dist._tensor_args(k_rope_cache),
+                *_dist._tensor_args(ckv_cache),
                 float(eps), 1,
-                _dist._handle(kro), _dist._i64_array(kro.shape), _dist._i64_array(kro.stride()), kro.dim(),
-                _dist._handle(ckvo), _dist._i64_array(ckvo.shape), _dist._i64_array(ckvo.stride()), ckvo.dim(),
+                *_dist._tensor_args(kro),
+                *_dist._tensor_args(ckvo),
                 _npu_dev_index(kv_in),
             )
         )
@@ -1597,21 +1629,25 @@ def _npu_fused_add_rms_norm_dynamic_quant(
         if smooth_scale is not None:
             sm_c = smooth_scale.to(x1.dtype).contiguous()
             sm_ptr = _dist._handle(sm_c)
-            sm_sh, sm_st, sm_nd = _dist._i64_array(sm_c.shape), _dist._i64_array(sm_c.stride()), sm_c.dim()
+            sm_sh, sm_st, sm_nd = (
+                _dist._i64_array(sm_c.shape),
+                _dist._i64_array(sm_c.stride()),
+                sm_c.dim(),
+            )
         y1 = tp.empty(x1.shape, dtype=tp.int8, device=x1.device)
         x_out = tp.empty_like(x1)
         scale1 = tp.empty(tuple(x1.shape[:-1]), dtype=tp.float32, device=x1.device)
         lib = _dist._bindings()
         rc = int(
             lib.tp_npu_add_rms_norm_dynamic_quant_v2(
-                _dist._handle(x1), _dist._i64_array(x1.shape), _dist._i64_array(x1.stride()), x1.dim(), _dist._dtype_code(x1),
-                _dist._handle(x2), _dist._i64_array(x2.shape), _dist._i64_array(x2.stride()), x2.dim(),
-                _dist._handle(g), _dist._i64_array(g.shape), _dist._i64_array(g.stride()), g.dim(),
+                *_dist._tensor_args(x1), _dist._dtype_code(x1),
+                *_dist._tensor_args(x2),
+                *_dist._tensor_args(g),
                 sm_ptr, sm_sh, sm_st, sm_nd,
                 float(eps),
-                _dist._handle(y1), _dist._i64_array(y1.shape), _dist._i64_array(y1.stride()), y1.dim(),
-                _dist._handle(x_out), _dist._i64_array(x_out.shape), _dist._i64_array(x_out.stride()), x_out.dim(),
-                _dist._handle(scale1), _dist._i64_array(scale1.shape), _dist._i64_array(scale1.stride()), scale1.dim(),
+                *_dist._tensor_args(y1),
+                *_dist._tensor_args(x_out),
+                *_dist._tensor_args(scale1),
                 _npu_dev_index(x1),
             )
         )
@@ -1657,25 +1693,41 @@ def _npu_w4a16_mm(
                 if zeros is not None:
                     aqo_c = zeros.to(compute_dtype).contiguous()
                     aqo_ptr = _dist._handle(aqo_c)
-                    aqo_sh, aqo_st, aqo_ndim = _dist._i64_array(aqo_c.shape), _dist._i64_array(aqo_c.stride()), aqo_c.dim()
+                    aqo_sh, aqo_st, aqo_ndim = (
+                        _dist._i64_array(aqo_c.shape),
+                        _dist._i64_array(aqo_c.stride()),
+                        aqo_c.dim(),
+                    )
                 b_ptr = b_sh = b_st = None
                 b_ndim = b_dt = 0
                 if bias is not None:
                     b_c = bias.to(compute_dtype).contiguous()
                     b_ptr = _dist._handle(b_c)
-                    b_sh, b_st, b_ndim, b_dt = _dist._i64_array(b_c.shape), _dist._i64_array(b_c.stride()), b_c.dim(), _dist._dtype_code(b_c)
+                    b_sh, b_st, b_ndim, b_dt = (
+                        _dist._i64_array(b_c.shape),
+                        _dist._i64_array(b_c.stride()),
+                        b_c.dim(),
+                        _dist._dtype_code(b_c),
+                    )
                 out2d = tp.empty((int(x2d.shape[0]), n_out), dtype=compute_dtype, device=x2d.device)
-                gs = int(group_size) if (aqs.dim() == 2 and int(aqs.shape[0]) == k_in // max(int(group_size), 1)) else 0
+                gs = (
+                    int(group_size)
+                    if (
+                        aqs.dim() == 2
+                        and int(aqs.shape[0]) == k_in // max(int(group_size), 1)
+                    )
+                    else 0
+                )
                 lib = _dist._bindings()
                 rc = int(
                     lib.tp_npu_weight_quant_matmul_v2(
-                        _dist._handle(x2d), _dist._i64_array(x2d.shape), _dist._i64_array(x2d.stride()), x2d.dim(), _dist._dtype_code(x2d),
-                        _dist._handle(w_in), _dist._i64_array(w_in.shape), _dist._i64_array(w_in.stride()), w_in.dim(), _dist._dtype_code(w_in),
-                        _dist._handle(aqs), _dist._i64_array(aqs.shape), _dist._i64_array(aqs.stride()), aqs.dim(), _dist._dtype_code(aqs),
+                        *_dist._tensor_args(x2d), _dist._dtype_code(x2d),
+                        *_dist._tensor_args(w_in), _dist._dtype_code(w_in),
+                        *_dist._tensor_args(aqs), _dist._dtype_code(aqs),
                         aqo_ptr, aqo_sh, aqo_st, aqo_ndim,
                         b_ptr, b_sh, b_st, b_ndim, b_dt,
                         gs,
-                        _dist._handle(out2d), _dist._i64_array(out2d.shape), _dist._i64_array(out2d.stride()), out2d.dim(),
+                        *_dist._tensor_args(out2d),
                         _npu_dev_index(x2d),
                     )
                 )
@@ -1895,7 +1947,12 @@ def _npu_fused_ce(
         if native is not None:
             return native
 
-    from tensorplay.ops.mega import _chunked_linear_cross_entropy, _default_fused_ce
+    from tensorplay.ops.mega import _default_fused_ce
+
+    try:
+        from tensorplay.ops.mega import _chunked_linear_cross_entropy
+    except ImportError:
+        _chunked_linear_cross_entropy = None
 
     # On Ascend Cube/Vector separated architecture, stream huge vocabularies
     # in chunks when explicitly requested or when full logits would exceed ~2 GB
@@ -1910,7 +1967,11 @@ def _npu_fused_ce(
             chunk_sz = int(env_chunk)
         if chunk_sz is None and (n_rows * vocab_size) >= 512_000_000:
             chunk_sz = 32768
-        if chunk_sz is not None and chunk_sz > 0:
+        if (
+            chunk_sz is not None
+            and chunk_sz > 0
+            and _chunked_linear_cross_entropy is not None
+        ):
             return _chunked_linear_cross_entropy(
                 input_or_logits,
                 linear_weight,
@@ -1922,17 +1983,17 @@ def _npu_fused_ce(
                 vocab_chunk=chunk_sz,
             )
 
-    return _default_fused_ce(
-        input_or_logits,
-        target,
+    ce_kwargs: dict[str, Any] = dict(
         linear_weight=linear_weight,
         linear_bias=linear_bias,
         weight=weight,
         reduction=reduction,
         ignore_index=ignore_index,
         label_smoothing=label_smoothing,
-        vocab_chunk=vocab_chunk,
     )
+    if "vocab_chunk" in inspect.signature(_default_fused_ce).parameters:
+        ce_kwargs["vocab_chunk"] = vocab_chunk
+    return _default_fused_ce(input_or_logits, target, **ce_kwargs)
 
 
 def _npu_fused_adamw(

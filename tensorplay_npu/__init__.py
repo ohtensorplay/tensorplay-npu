@@ -368,13 +368,32 @@ def _register_native_lstm_for_npu() -> None:
             saved = ctx.saved_tensors
             has_biases = ctx.has_biases
             if has_biases:
-                x_c, h0_c, c0_c, wih_c, whh_c, bih_c, bhh_c, i_o, j_o, f_o, o_o, h_o, c_o, tc_o = saved
+                (
+                    x_c,
+                    h0_c,
+                    c0_c,
+                    wih_c,
+                    whh_c,
+                    bih_c,
+                    bhh_c,
+                    i_o,
+                    j_o,
+                    f_o,
+                    o_o,
+                    h_o,
+                    c_o,
+                    tc_o,
+                ) = saved
             else:
                 x_c, h0_c, c0_c, wih_c, whh_c, i_o, j_o, f_o, o_o, h_o, c_o, tc_o = saved
                 bih_c = bhh_c = None
 
             T, B, D, H = ctx.dims
-            dy_c = grad_y.contiguous() if grad_y is not None else tp.zeros((T, B, H), dtype=x_c.dtype, device=x_c.device)
+            dy_c = (
+                grad_y.contiguous()
+                if grad_y is not None
+                else tp.zeros((T, B, H), dtype=x_c.dtype, device=x_c.device)
+            )
             dh_c = grad_hy.contiguous() if grad_hy is not None else None
             dc_c = grad_cy.contiguous() if grad_cy is not None else None
 
@@ -407,7 +426,15 @@ def _register_native_lstm_for_npu() -> None:
             return dx, dh0, dc0, dwih, dwhh, dbih, dbhh, None, None
 
     def _run_native_npu_lstm(
-        input, hx, flat_weights, has_biases, num_layers, dropout_p, train, bidirectional, batch_first
+        input,
+        hx,
+        flat_weights,
+        has_biases,
+        num_layers,
+        dropout_p,
+        train,
+        bidirectional,
+        batch_first,
     ):
         if input.dim() != 3 or input.dtype not in _DTYPE_CODES or not flat_weights:
             return None
@@ -454,7 +481,10 @@ def _register_native_lstm_for_npu() -> None:
         h0 = hx[0] if hx[0].dtype == compute_dtype else hx[0].to(compute_dtype)
         c0 = hx[1] if hx[1].dtype == compute_dtype else hx[1].to(compute_dtype)
         if any(w.dtype != compute_dtype for w in flat_weights):
-            flat_weights = [w if w.dtype == compute_dtype else w.to(compute_dtype) for w in flat_weights]
+            flat_weights = [
+                w if w.dtype == compute_dtype else w.to(compute_dtype)
+                for w in flat_weights
+            ]
         x = input.transpose(0, 1).contiguous() if batch_first else input
         dirs = 2 if bidirectional else 1
         step = 4 if has_biases else 2

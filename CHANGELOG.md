@@ -62,6 +62,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Added compatibility fallbacks for TensorPlay nightlies that predate the
+  SwiftGMM tiling cache, chunked linear cross-entropy, or NPU serialization
+  regex (`mega_ops.py`, `tests/test_npu_maturity_runtime.py`), and cleared
+  Ruff lint violations across the runtime, distributed, and compiler modules.
 - Fixed `aclnnRmsNormGrad` (`NormalizationKernels.cpp`) to always allocate
   `dgammaOut` / `rstd` in `Float32` per CANN 9.2 OpDef and registered `"npu"` in
   `tp.nn.functional._FUSED_RMS_NORM_DEVICES` (**3.71× faster** across 256
