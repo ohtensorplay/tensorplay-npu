@@ -1166,6 +1166,15 @@ const OpApi& ctc_loss_api() {
     return api;
 }
 
+const OpApi& ctc_loss_backward_api() {
+    static const OpApi api("aclnnCtcLossBackward");
+    return api;
+}
+
+bool ctc_target_dtype_ok(DType dt) {
+    return dt == DType::Int32 || dt == DType::Int64;
+}
+
 // The launch reads the sequence lengths as plain integers, so they are read
 // back from wherever the caller placed them.
 std::vector<int64_t> lengths_on_host(const Tensor& lengths) {
@@ -1185,8 +1194,9 @@ std::tuple<Tensor, Tensor> _ctc_loss_kernel(const Tensor& log_probs, const Tenso
             log_probs, targets, input_lengths, target_lengths, blank, zero_infinity);
     };
     if (!log_probs.device().is_privateuse1() || !targets.device().is_privateuse1() ||
-        log_probs.dtype() != DType::Float32 || targets.dtype() != DType::Float32 ||
-        (log_probs.dim() != 2 && log_probs.dim() != 3) || targets.dim() != 2 ||
+        log_probs.dtype() != DType::Float32 || !ctc_target_dtype_ok(targets.dtype()) ||
+        (log_probs.dim() != 2 && log_probs.dim() != 3) ||
+        (targets.dim() != 1 && targets.dim() != 2) ||
         has_negative_stride(log_probs) || has_negative_stride(targets) ||
         !ctc_loss_api().valid()) {
         return host();
@@ -1278,10 +1288,58 @@ Tensor ctc_loss_tensor_kernel(const Tensor& log_probs, const Tensor& targets,
                                  reduction, zero_infinity);
 }
 
+Tensor _ctc_loss_backward_kernel(const Tensor& grad_output, const Tensor& log_probs,
+                                 const Tensor& targets, const Tensor& input_lengths,
+                                 const Tensor& target_lengths, const Tensor& neg_log_likelihood,
+                                 const Tensor& log_alpha, int64_t blank, bool zero_infinity) {
+    auto host = [&] {
+        return cpu_fallback::Kernel<"_ctc_loss_backward", sig::_ctc_loss_backward>::call(
+            grad_output, log_probs, targets, input_lengths, target_lengths,
+            neg_log_likelihood, log_alpha, blank, zero_infinity);
+    };
+    if (!grad_output.device().is_privateuse1() || !log_probs.device().is_privateuse1() ||
+        !targets.device().is_privateuse1() || !neg_log_likelihood.device().is_privateuse1() ||
+        !log_alpha.device().is_privateuse1() || log_probs.dtype() != DType::Float32 ||
+        grad_output.dtype() != DType::Float32 || neg_log_likelihood.dtype() != DType::Float32 ||
+        log_alpha.dtype() != DType::Float32 || !ctc_target_dtype_ok(targets.dtype()) ||
+        (log_probs.dim() != 2 && log_probs.dim() != 3) ||
+        (targets.dim() != 1 && targets.dim() != 2) ||
+        has_negative_stride(grad_output) || has_negative_stride(log_probs) ||
+        has_negative_stride(targets) || has_negative_stride(neg_log_likelihood) ||
+        has_negative_stride(log_alpha) || !ctc_loss_backward_api().valid()) {
+        return host();
+    }
+    const std::vector<int64_t> il = lengths_on_host(input_lengths);
+    const std::vector<int64_t> tl = lengths_on_host(target_lengths);
+    const bool unbatched = log_probs.dim() == 2;
+    const Tensor lp = unbatched ? ops::unsqueeze(log_probs, 1) : log_probs;
+    const Tensor go = grad_output.dim() == 0 ? grad_output.reshape({1}) : grad_output;
+    const Tensor nll =
+        neg_log_likelihood.dim() == 0 ? neg_log_likelihood.reshape({1}) : neg_log_likelihood;
+    const int index = index_of(log_probs.device());
+    Tensor out = empty_on(lp.sizes().vec(), DType::Float32, index);
+    AclArgs args;
+    const AclTensorRef gor = args.tensor_format(go, ACL_FORMAT_ND);
+    const AclTensorRef lpr = args.tensor_format(lp, ACL_FORMAT_ND);
+    const AclTensorRef tr = args.tensor_format(targets, ACL_FORMAT_ND);
+    const AclIntArrayRef ilr = args.ints(il);
+    const AclIntArrayRef tlr = args.ints(tl);
+    const AclTensorRef nllr = args.tensor_format(nll, ACL_FORMAT_ND);
+    const AclTensorRef lar = args.tensor_format(log_alpha, ACL_FORMAT_ND);
+    const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_ND);
+    ctc_loss_backward_api().run(index, gor, lpr, tr, ilr, tlr, nllr, lar, blank, zero_infinity,
+                                outr);
+    return unbatched ? ops::squeeze(out, 1) : out;
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPULossKernels) {
     m.impl("_ctc_loss", static_cast<sig::_ctc_loss*>(&_ctc_loss_kernel));
+    m.impl("_ctc_loss_backward",
+           static_cast<sig::_ctc_loss_backward*>(&_ctc_loss_backward_kernel));
+    m.impl("_ctc_loss_backward.Tensor",
+           static_cast<sig::_ctc_loss_backward__Tensor*>(&_ctc_loss_backward_kernel));
     m.impl("ctc_loss.IntList",
            static_cast<sig::ctc_loss__IntList*>(&ctc_loss_intlist_kernel));
     m.impl("ctc_loss.Tensor",

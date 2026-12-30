@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import ctypes
+import dataclasses
 import sys
 
 import tensorplay as tp
@@ -28,12 +29,23 @@ __all__ = [
     "empty_cache",
     "empty_pinned_cache",
     "get_allocator_backend",
+    "get_device_capability",
     "get_device_name",
+    "get_device_properties",
+    "get_rng_state",
+    "get_rng_state_all",
     "graph",
     "graph_pool_handle",
+    "init",
+    "initial_seed",
+    "ipc_collect",
     "is_available",
+    "is_bf16_supported",
     "is_current_stream_capturing",
     "is_initialized",
+    "make_graphed_callables",
+    "manual_seed",
+    "manual_seed_all",
     "max_memory_allocated",
     "max_memory_reserved",
     "mem_get_info",
@@ -41,10 +53,16 @@ __all__ = [
     "memory_reserved",
     "memory_stats",
     "memory_stats_as_nested_dict",
+    "memory_summary",
     "record_stream",
     "reset_accumulated_memory_stats",
     "reset_peak_memory_stats",
+    "seed",
+    "seed_all",
     "set_device",
+    "set_per_process_memory_fraction",
+    "set_rng_state",
+    "set_rng_state_all",
     "set_stream",
     "stream",
     "synchronize",
@@ -65,6 +83,119 @@ def is_available() -> bool:
 
 def is_initialized() -> bool:
     return True
+
+
+def init() -> None:
+    """Ensure the Ascend NPU runtime is initialized."""
+    if is_available():
+        current_device()
+
+
+def is_bf16_supported(including_emulation: bool = True) -> bool:
+    """Whether the current Ascend NPU supports native BF16 arithmetic."""
+    del including_emulation
+    if not is_available():
+        return False
+    name = get_device_name().upper()
+    # Ascend 910B / 910C / A2 / A3 (910_93*) and 310P+ support native BF16.
+    return not ("910A" in name or name == "ASCEND910")
+
+
+@dataclasses.dataclass(frozen=True)
+class _NpuDeviceProperties:
+    """Device properties reported for an Ascend NPU chip."""
+
+    name: str
+    total_memory: int
+    multi_processor_count: int
+    major: int
+    minor: int
+    is_integrated: bool = False
+    is_multi_gpu_board: bool = False
+
+
+def get_device_capability(device=None) -> tuple[int, int]:
+    """Return ``(major, minor)`` architecture capability tuple for the NPU."""
+    name = get_device_name(device).upper()
+    if "910_93" in name or "910C" in name or "A3" in name:
+        return (9, 3)
+    if "910B" in name or "A2" in name:
+        return (9, 2)
+    return (9, 0)
+
+
+def get_device_properties(device=None) -> _NpuDeviceProperties:
+    """Return device name, total HBM bytes, core count, and capability."""
+    idx = _index(device)
+    name = get_device_name(idx)
+    _, total_mem = mem_get_info(idx)
+    major, minor = get_device_capability(idx)
+    # Ascend 910C/A3 exposes 24 cube + 48 vector cores per chip (20-24 AIC).
+    upper = name.upper()
+    cores = 24 if ("910_93" in upper or "910C" in upper or "910B" in upper) else 32
+    return _NpuDeviceProperties(
+        name=name,
+        total_memory=int(total_mem),
+        multi_processor_count=cores,
+        major=major,
+        minor=minor,
+        is_integrated=False,
+        is_multi_gpu_board=("910_93" in upper or "910C" in upper),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Deterministic RNG state & seeding (wired to the active native generator)
+# ---------------------------------------------------------------------------
+
+
+def manual_seed(seed: int) -> None:
+    """Seed the NPU random number generator deterministically."""
+    tp.manual_seed(int(seed))
+
+
+def manual_seed_all(seed: int) -> None:
+    """Seed the NPU random number generator on all NPU devices."""
+    tp.manual_seed(int(seed))
+
+
+def seed() -> int:
+    """Set the NPU RNG seed to a fresh non-deterministic value and return it."""
+    return int(tp.seed())
+
+
+def seed_all() -> int:
+    """Set the NPU RNG seed on all devices to a fresh value and return it."""
+    return int(tp.seed())
+
+
+def initial_seed() -> int:
+    """Return the current initial seed of the NPU RNG."""
+    return int(tp.initial_seed())
+
+
+def get_rng_state(device=None):
+    """Return the NPU RNG state as a ``ByteTensor``."""
+    _index(device)
+    return tp.get_rng_state()
+
+
+def set_rng_state(new_state, device=None) -> None:
+    """Restore the NPU RNG state from a ``ByteTensor``."""
+    _index(device)
+    tp.set_rng_state(new_state)
+
+
+def get_rng_state_all() -> list:
+    """Return a list of RNG state tensors, one per available NPU device."""
+    n = device_count() if is_available() else 0
+    return [get_rng_state(i) for i in range(n)]
+
+
+def set_rng_state_all(new_states) -> None:
+    """Restore the NPU RNG state across all available NPU devices."""
+    for i, state in enumerate(new_states):
+        set_rng_state(state, i)
 
 
 def device_count() -> int:
@@ -729,3 +860,110 @@ def caching_allocator_delete(pointer: int) -> None:
     addr = int(pointer)
     if addr:
         _library().tp_npu_raw_delete(ctypes.c_void_p(addr))
+
+
+_MEMORY_FRACTIONS: dict[int, float] = {}
+
+
+def set_per_process_memory_fraction(fraction: float, device=None) -> None:
+    """Record a soft per-process HBM budget fraction ``(0.0, 1.0]`` for ``device``."""
+    frac = float(fraction)
+    if not (0.0 <= frac <= 1.0):
+        raise ValueError(f"Invalid memory fraction {fraction}; must be in [0.0, 1.0]")
+    _MEMORY_FRACTIONS[_index(device)] = frac
+
+
+def ipc_collect() -> None:
+    """Trigger collection of unused inter-process / cached NPU allocations."""
+    empty_cache()
+
+
+def _format_size(num_bytes: int) -> str:
+    n = int(num_bytes)
+    for unit, scale in (("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
+        if abs(n) >= scale:
+            return f"{n / scale:.2f} {unit}"
+    return f"{n} B"
+
+
+def memory_summary(device=None, abbreviated: bool = False) -> str:
+    """Return a human-readable summary of NPU allocator statistics."""
+    idx = _index(device)
+    stats = memory_stats_as_nested_dict(idx)
+    free_b, total_b = mem_get_info(idx)
+    backend = get_allocator_backend()
+    lines = [
+        f"|===========================================================================|",
+        f"|          TensorPlay NPU Memory Summary (npu:{idx}, backend={backend})          |",
+        f"|---------------------------------------------------------------------------|",
+        f"|  Device: {get_device_name(idx)} | HBM Free: {_format_size(free_b)} / {_format_size(total_b)}",
+        f"|---------------------------------------------------------------------------|",
+        f"| Metric                     | Current       | Peak          | Alloc / Free |",
+        f"|----------------------------|---------------|---------------|--------------|",
+    ]
+    families = (
+        ("allocated_bytes", "Allocated memory"),
+        ("active_bytes", "Active memory"),
+        ("reserved_bytes", "Reserved memory"),
+        ("requested_bytes", "Requested memory"),
+    ) if abbreviated else (
+        ("allocated_bytes", "Allocated memory"),
+        ("active_bytes", "Active memory"),
+        ("reserved_bytes", "Reserved memory"),
+        ("inactive_split_bytes", "Inactive split"),
+        ("requested_bytes", "Requested memory"),
+    )
+    for key, label in families:
+        row = stats[key]["all"]
+        lines.append(
+            f"| {label:26s} | {_format_size(row['current']):13s} | "
+            f"{_format_size(row['peak']):13s} | {row['allocated']} / {row['freed']}"
+        )
+    lines.append(
+        f"| Alloc retries / OOMs       | {stats['num_alloc_retries']} / {stats['num_ooms']}"
+    )
+    lines.append(
+        f"|===========================================================================|"
+    )
+    return "\n".join(lines)
+
+
+def make_graphed_callables(
+    callables,
+    sample_args,
+    num_warmup_iters: int = 3,
+    allow_unused_input: bool = False,
+    pool=None,
+):
+    """Capture one or more NPU callables into replayable ``NPUGraph`` wrappers."""
+    del allow_unused_input
+    single = callable(callables)
+    fn_list = (callables,) if single else tuple(callables)
+    args_list = (sample_args,) if single else tuple(sample_args)
+    if len(fn_list) != len(args_list):
+        raise ValueError("callables and sample_args must have the same length")
+    shared_pool = pool if pool is not None else graph_pool_handle()
+    wrapped = []
+    for fn, sargs in zip(fn_list, args_list):
+        static_args = tuple(
+            a.detach().clone() if isinstance(a, tp.Tensor) else a for a in sargs
+        )
+        for _ in range(max(1, int(num_warmup_iters))):
+            _ = fn(*static_args)
+        synchronize()
+        g = NPUGraph()
+        with graph(g, pool=shared_pool):
+            static_out = fn(*static_args)
+        synchronize()
+
+        def _make_runner(captured_graph, buf_in, buf_out):
+            def _runner(*new_args):
+                for dst, src in zip(buf_in, new_args):
+                    if isinstance(dst, tp.Tensor) and isinstance(src, tp.Tensor):
+                        dst.copy_(src)
+                captured_graph.replay()
+                return buf_out
+            return _runner
+
+        wrapped.append(_make_runner(g, static_args, static_out))
+    return wrapped[0] if single else tuple(wrapped)

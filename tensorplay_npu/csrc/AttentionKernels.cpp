@@ -644,7 +644,8 @@ bool sdpa_math_device_ok(const Tensor& query, const Tensor& key, const Tensor& v
         query.dtype() != value.dtype()) {
         return false;
     }
-    if (dropout_p != 0.0 || dropout_mask.has_value()) return false;
+    if (dropout_mask.has_value() && dropout_mask->defined()) return false;
+    if (dropout_p < 0.0 || dropout_p > 1.0) return false;
     if (is_causal && attn_mask.has_value() && attn_mask->defined()) return false;
     if (query.dim() < 2 || key.dim() != query.dim() || value.dim() != query.dim() ||
         query.dim() > kMaxAclDims || query.numel() == 0 || key.numel() == 0 ||
@@ -727,6 +728,9 @@ std::tuple<Tensor, Tensor> sdpa_math_kernel(
     }
     Tensor probs = (is_causal || has_mask) ? sdpa_safe_softmax_bwd(scores)
                                            : Tensor::_softmax(scores, -1, false);
+    if (dropout_p > 0.0) {
+        probs = Tensor::dropout(probs, dropout_p, true);
+    }
     Tensor out = probs.matmul(v);
     if (widen) {
         out = cast_on_device(out, origin);

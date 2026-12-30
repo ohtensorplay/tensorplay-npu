@@ -321,12 +321,32 @@ Tensor fft_c2c_1d(const Tensor& self, int64_t n, int64_t dim, const std::string&
     return join_complex(out.first, out.second);
 }
 
+Tensor fft_r2c_1d(const Tensor& self, int64_t n, int64_t dim, const std::string& norm,
+                  bool inverse) {
+    const int64_t ndim = self.dim();
+    const int64_t d = norm_dim(dim, ndim);
+    const int64_t length = n > 0 ? n : self.size(d);
+    if (d < 0 || d >= ndim || length < 1 || length > kFftMaxLength) return Tensor();
+    Tensor re = resize_dim(self, d, length);
+    auto out = real_full_spectrum(re, d, length);
+    if (inverse) out.second = ops::neg(out.second);
+    apply_scale(out.first, out.second, norm_scale(norm, length, inverse));
+    return join_complex(out.first, out.second);
+}
+
 Tensor fft_fft_kernel(const Tensor& self, int64_t n, int64_t dim, const std::string& norm) {
     auto host = [&] {
         return cpu_fallback::Kernel<"fft_fft", sig::fft_fft>::call(self, n, dim, norm);
     };
-    if (!complex_input(self) || !valid_norm(norm)) return host();
-    Tensor out = fft_c2c_1d(self, n, dim, norm, false);
+    if (!valid_norm(norm)) return host();
+    Tensor out;
+    if (complex_input(self)) {
+        out = fft_c2c_1d(self, n, dim, norm, false);
+    } else if (real_input(self)) {
+        out = fft_r2c_1d(self, n, dim, norm, false);
+    } else {
+        return host();
+    }
     if (!out.defined()) return host();
     return out;
 }
@@ -335,8 +355,15 @@ Tensor fft_ifft_kernel(const Tensor& self, int64_t n, int64_t dim, const std::st
     auto host = [&] {
         return cpu_fallback::Kernel<"fft_ifft", sig::fft_ifft>::call(self, n, dim, norm);
     };
-    if (!complex_input(self) || !valid_norm(norm)) return host();
-    Tensor out = fft_c2c_1d(self, n, dim, norm, true);
+    if (!valid_norm(norm)) return host();
+    Tensor out;
+    if (complex_input(self)) {
+        out = fft_c2c_1d(self, n, dim, norm, true);
+    } else if (real_input(self)) {
+        out = fft_r2c_1d(self, n, dim, norm, true);
+    } else {
+        return host();
+    }
     if (!out.defined()) return host();
     return out;
 }
@@ -402,13 +429,35 @@ Tensor fft_c2c_2d(const Tensor& self, const std::optional<std::vector<int64_t>>&
     return join_complex(out.first, out.second);
 }
 
+Tensor fft_r2c_2d(const Tensor& self, const std::optional<std::vector<int64_t>>& s,
+                  const std::vector<int64_t>& dim, const std::string& norm, bool inverse) {
+    int64_t d0 = 0, d1 = 0;
+    Fft2Sizes sz{0, 0};
+    if (!resolve_fft2(self, s, dim, d0, d1, sz)) return Tensor();
+    Tensor re0 = resize_dim(self, d0, sz.n0);
+    auto step0 = real_full_spectrum(re0, d0, sz.n0);
+    if (inverse) step0.second = ops::neg(step0.second);
+    Tensor re = resize_dim(step0.first, d1, sz.n1);
+    Tensor im = resize_dim(step0.second, d1, sz.n1);
+    auto out = c2c_dim(re, im, d1, sz.n1, inverse);
+    apply_scale(out.first, out.second, norm_scale(norm, sz.n0 * sz.n1, inverse));
+    return join_complex(out.first, out.second);
+}
+
 Tensor fft_fft2_kernel(const Tensor& self, const std::optional<std::vector<int64_t>>& s,
                        const std::vector<int64_t>& dim, const std::string& norm) {
     auto host = [&] {
         return cpu_fallback::Kernel<"fft_fft2", sig::fft_fft2>::call(self, s, dim, norm);
     };
-    if (!complex_input(self) || !valid_norm(norm)) return host();
-    Tensor out = fft_c2c_2d(self, s, dim, norm, false);
+    if (!valid_norm(norm)) return host();
+    Tensor out;
+    if (complex_input(self)) {
+        out = fft_c2c_2d(self, s, dim, norm, false);
+    } else if (real_input(self)) {
+        out = fft_r2c_2d(self, s, dim, norm, false);
+    } else {
+        return host();
+    }
     if (!out.defined()) return host();
     return out;
 }
@@ -418,8 +467,15 @@ Tensor fft_ifft2_kernel(const Tensor& self, const std::optional<std::vector<int6
     auto host = [&] {
         return cpu_fallback::Kernel<"fft_ifft2", sig::fft_ifft2>::call(self, s, dim, norm);
     };
-    if (!complex_input(self) || !valid_norm(norm)) return host();
-    Tensor out = fft_c2c_2d(self, s, dim, norm, true);
+    if (!valid_norm(norm)) return host();
+    Tensor out;
+    if (complex_input(self)) {
+        out = fft_c2c_2d(self, s, dim, norm, true);
+    } else if (real_input(self)) {
+        out = fft_r2c_2d(self, s, dim, norm, true);
+    } else {
+        return host();
+    }
     if (!out.defined()) return host();
     return out;
 }

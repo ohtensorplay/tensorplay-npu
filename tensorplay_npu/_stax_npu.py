@@ -56,7 +56,6 @@ _HELPER_ABI = "tp-triton-ascend-3.6-v2"
 _LAZY_TRIGGER_MODULES = frozenset(
     {
         "triton.backends.ascend",
-        "triton.runtime.driver",
         "tensorplay.compiler.backends.stax.graph_lowering",
         "tensorplay.compiler.backends.stax.runtime.device_interface",
         "tensorplay.compiler.backends.stax.runtime.benchmarking",
@@ -155,6 +154,7 @@ def _standalone_npu_utils_source() -> str:
 
     companion = r"""
 
+#include "acl/acl.h"
 #include <atomic>
 #include <cstdint>
 #include <dlfcn.h>
@@ -194,7 +194,7 @@ void* tp_alloc_block(uint64_t size) {
     return g_tp_raw_alloc(size, -1);
   }
   void* ptr = nullptr;
-  if (cann_malloc(&ptr, static_cast<size_t>(size)) != CANN_SUCCESS) {
+  if (aclrtMalloc(&ptr, static_cast<size_t>(size), ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
     return nullptr;
   }
   std::lock_guard<std::mutex> guard(g_fallback_lock);
@@ -210,7 +210,7 @@ void tp_free_block(void* ptr) {
     auto it = g_fallback_ptrs.find(ptr);
     if (it != g_fallback_ptrs.end()) {
       g_fallback_ptrs.erase(it);
-      cann_free(ptr);
+      aclrtFree(ptr);
       return;
     }
   }
@@ -253,7 +253,7 @@ extern "C" void triton_async_launch(void* func_obj, const char* name) {
   if (g_tp_flush_launches != nullptr) {
     g_tp_flush_launches(-1);
   }
-  (*static_cast<std::function<cann_error()>*>(func_obj))();
+  (*static_cast<std::function<aclError()>*>(func_obj))();
 }
 
 // Query device attributes directly through CANN 9.1+ aclrtGetDeviceInfo so
@@ -310,12 +310,14 @@ def _standalone_npu_utils_path() -> str:
     launcher's ``dlopen`` resolves the exact binary under ``TRITON_CACHE_DIR``.
     """
 
-    from triton.backends.ascend.utils import _build_npu_ext, get_cann_version
+    from triton.backends.ascend import utils as _ascend_utils
     from triton.runtime.cache import get_cache_manager
 
+    _build_npu_ext = _ascend_utils._build_npu_ext
+    _get_cann_version = getattr(_ascend_utils, "get_cann_version", None)
     suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
     source = _standalone_npu_utils_source()
-    cann_version = get_cann_version()
+    cann_version = _get_cann_version() if callable(_get_cann_version) else ()
     cann_str = ".".join(map(str, cann_version)) if cann_version else ""
     key = hashlib.sha256(
         f"{_HELPER_ABI}\0{cann_str}\0{suffix}\0{_STRATEGY}\0{source}".encode(

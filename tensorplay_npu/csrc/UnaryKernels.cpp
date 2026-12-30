@@ -86,11 +86,27 @@ TP_NPU_UNARY(cosh, "aclnnCosh", cosh)
 TP_NPU_UNARY(asinh, "aclnnAsinh", asinh)
 TP_NPU_UNARY(acosh, "aclnnAcosh", acosh)
 TP_NPU_UNARY(atanh, "aclnnAtanh", atanh)
+// Rounding ops support Float64 (Double) natively on CANN as well as Float16/BFloat16/Float32.
+bool native_round_operand(const Tensor& t) {
+    return t.device().is_privateuse1() &&
+           (is_native_float(t.dtype()) || t.dtype() == DType::Float64) &&
+           t.dim() <= kMaxAclDims && !has_negative_stride(t);
+}
+
+#define TP_NPU_UNARY_ROUND(NAME, API, SYM)                                        \
+    Tensor NAME##_kernel(const Tensor& self) {                                    \
+        static const OpApi api(API);                                              \
+        if (!native_round_operand(self) || !api.valid()) {                        \
+            return cpu_fallback::Kernel<#SYM, sig::SYM>::call(self);              \
+        }                                                                         \
+        return unary(self, api);                                                  \
+    }
+
 // Rounding and remaining math.
-TP_NPU_UNARY(ceil, "aclnnCeil", ceil)
-TP_NPU_UNARY(floor, "aclnnFloor", floor)
-TP_NPU_UNARY(round, "aclnnRound", round)
-TP_NPU_UNARY(trunc, "aclnnTrunc", trunc)
+TP_NPU_UNARY_ROUND(ceil, "aclnnCeil", ceil)
+TP_NPU_UNARY_ROUND(floor, "aclnnFloor", floor)
+TP_NPU_UNARY_ROUND(round, "aclnnRound", round)
+TP_NPU_UNARY_ROUND(trunc, "aclnnTrunc", trunc)
 TP_NPU_UNARY(log1p, "aclnnLog1p", log1p)
 TP_NPU_UNARY(log2, "aclnnLog2", log2)
 TP_NPU_UNARY(log10, "aclnnLog10", log10)

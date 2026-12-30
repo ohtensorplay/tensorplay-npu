@@ -196,7 +196,9 @@ Tensor matmul_kernel(const Tensor& self, const Tensor& other) {
     }
     const int64_t inner = self.sizes()[self.dim() - 1];
     if (inner == 0) {
-        return cpu_fallback::Kernel<"matmul", sig::matmul>::call(self, other);
+        Tensor out = empty_on(*shape, self.dtype(), index_of(self.device()));
+        if (out.numel() > 0) out.zero_();
+        return out;
     }
     return product(matmul_api(), self, other, *shape);
 }
@@ -210,7 +212,7 @@ Tensor linear_kernel(const Tensor& input, const Tensor& weight,
                         input.dtype() == weight.dtype() && is_native_float(input.dtype()) &&
                         input.dim() >= 1 && weight.dim() == 2 &&
                         !has_negative_stride(input) && !has_negative_stride(weight) &&
-                        input.numel() > 0 && weight.sizes()[1] > 0;
+                        weight.sizes()[1] > 0;
     if (!native) {
         return cpu_fallback::Kernel<"linear", sig::linear>::call(input, weight, bias);
     }
@@ -218,6 +220,11 @@ Tensor linear_kernel(const Tensor& input, const Tensor& weight,
     const int64_t out_features = weight.sizes()[0];
     TP_CHECK(input.sizes()[input.dim() - 1] == in_features, "linear: input has ",
              input.sizes()[input.dim() - 1], " features, weight expects ", in_features);
+    std::vector<int64_t> out_shape(input.sizes().begin(), input.sizes().end());
+    out_shape[static_cast<size_t>(out_shape.size() - 1)] = out_features;
+    if (input.numel() == 0) {
+        return empty_on(out_shape, input.dtype(), index_of(input.device()));
+    }
     const Tensor wt = weight.t();
     if (input.dim() == 2) {
         return has_bias ? addmm_kernel(*bias, input, wt, Scalar(1), Scalar(1))
@@ -226,9 +233,7 @@ Tensor linear_kernel(const Tensor& input, const Tensor& weight,
     const Tensor flat = input.reshape({input.numel() / in_features, in_features});
     Tensor out = has_bias ? addmm_kernel(*bias, flat, wt, Scalar(1), Scalar(1))
                           : mm_kernel(flat, wt);
-    std::vector<int64_t> shape(input.sizes().begin(), input.sizes().end());
-    shape[static_cast<size_t>(shape.size() - 1)] = out_features;
-    return out.view(shape);
+    return out.view(out_shape);
 }
 
 // Direct NPU linear_backward: avoids composite dispatch overhead and executes
@@ -244,14 +249,27 @@ std::tuple<Tensor, Tensor, Tensor> linear_backward_kernel(
                         self.dtype() == grad_output.dtype() && self.dtype() == weight.dtype() &&
                         self.dim() >= 1 && weight.dim() == 2 &&
                         !has_negative_stride(self) && !has_negative_stride(grad_output) &&
-                        !has_negative_stride(weight) && self.numel() > 0 &&
-                        grad_output.numel() > 0 && mm_api().valid();
+                        !has_negative_stride(weight) && mm_api().valid();
     if (!native) {
         return cpu_fallback::Kernel<"linear_backward", sig::linear_backward>::call(
             self, grad_output, weight, output_mask);
     }
     const int64_t in_features = weight.size(1);
     const int64_t out_features = weight.size(0);
+    if (self.numel() == 0 || grad_output.numel() == 0) {
+        const int index = index_of(self.device());
+        Tensor grad_input, grad_weight, grad_bias;
+        if (want_input) grad_input = empty_on(self.sizes().vec(), self.dtype(), index);
+        if (want_weight) {
+            grad_weight = empty_on(weight.sizes().vec(), weight.dtype(), index);
+            if (grad_weight.numel() > 0) grad_weight.zero_();
+        }
+        if (want_bias) {
+            grad_bias = empty_on({out_features}, self.dtype(), index);
+            if (grad_bias.numel() > 0) grad_bias.zero_();
+        }
+        return std::make_tuple(std::move(grad_input), std::move(grad_weight), std::move(grad_bias));
+    }
     const bool is_2d = self.dim() == 2 && grad_output.dim() == 2;
     const Tensor grad_2d = is_2d ? grad_output
                                  : grad_output.reshape({grad_output.numel() / out_features, out_features});
@@ -492,29 +510,101 @@ Tensor vdot_kernel(const Tensor& self, const Tensor& tensor) {
     return out;
 }
 
-// -- inverse ----------------------------------------------------------------
+// -- inverse / linalg.inv / linalg.solve ------------------------------------
 
-// The operator computes in float32; a half operand is widened for the launch
-// and the result narrowed back, as the small dimension allows.
-Tensor inverse_kernel(const Tensor& self) {
+// The operator computes in float32; a half/bfloat16 operand is widened for the
+// launch and the result narrowed back.
+std::optional<Tensor> inverse_on_device(const Tensor& self) {
     static const OpApi api("aclnnInverse");
-    const bool half = self.dtype() == DType::Float16;
+    const bool narrow = self.dtype() == DType::Float16 || self.dtype() == DType::BFloat16;
     const bool native = self.device().is_privateuse1() && self.dim() >= 2 &&
-                        self.dim() <= kMaxAclDims && (half || self.dtype() == DType::Float32) &&
+                        self.dim() <= kMaxAclDims && (narrow || self.dtype() == DType::Float32) &&
                         !has_negative_stride(self) && self.numel() > 0 &&
                         self.sizes()[self.dim() - 1] == self.sizes()[self.dim() - 2] &&
                         api.valid();
-    if (!native) {
-        return cpu_fallback::Kernel<"inverse", sig::inverse>::call(self);
-    }
+    if (!native) return std::nullopt;
     const int index = index_of(self.device());
-    const Tensor x = half ? cast_on_device(self, DType::Float32) : self;
+    const Tensor x = narrow ? cast_on_device(self, DType::Float32) : self;
     Tensor out = empty_on(self.sizes().vec(), x.dtype(), index);
     AclArgs args;
     const AclTensorRef xr = args.tensor(x);
     const AclTensorRef outr = args.tensor(out);
     api.run(index, xr, outr);
-    return half ? cast_on_device(out, DType::Float16) : out;
+    return narrow ? cast_on_device(out, self.dtype()) : out;
+}
+
+Tensor inverse_kernel(const Tensor& self) {
+    if (auto inv = inverse_on_device(self)) return *inv;
+    return cpu_fallback::Kernel<"inverse", sig::inverse>::call(self);
+}
+
+Tensor linalg_inv_kernel(const Tensor& A) {
+    if (auto inv = inverse_on_device(A)) return *inv;
+    return cpu_fallback::Kernel<"linalg_inv", sig::linalg_inv>::call(A);
+}
+
+std::tuple<Tensor, Tensor> linalg_inv_ex_kernel(const Tensor& A, bool check_errors) {
+    if (auto inv = inverse_on_device(A)) {
+        std::vector<int64_t> batch(A.sizes().begin(), A.sizes().end() - 2);
+        Tensor info = empty_on(batch, DType::Int32, index_of(A.device()));
+        if (info.numel() > 0) info.zero_();
+        return {*inv, info};
+    }
+    return cpu_fallback::Kernel<"linalg_inv_ex", sig::linalg_inv_ex>::call(A, check_errors);
+}
+
+std::optional<Tensor> solve_on_device(const Tensor& A, const Tensor& B, bool left) {
+    if (!A.device().is_privateuse1() || !B.device().is_privateuse1() ||
+        A.dim() < 2 || B.dim() < 1 || A.dim() > kMaxAclDims || B.dim() > kMaxAclDims ||
+        has_negative_stride(A) || has_negative_stride(B) ||
+        A.sizes()[A.dim() - 1] != A.sizes()[A.dim() - 2] ||
+        A.numel() == 0 || B.numel() == 0) {
+        return std::nullopt;
+    }
+    const DType dtype = binary_result_dtype(A, B);
+    if (dtype != DType::Float16 && dtype != DType::BFloat16 && dtype != DType::Float32) {
+        return std::nullopt;
+    }
+    const Tensor A32 = A.dtype() == DType::Float32 ? A : cast_on_device(A, DType::Float32);
+    const Tensor B32 = B.dtype() == DType::Float32 ? B : cast_on_device(B, DType::Float32);
+    auto invA = inverse_on_device(A32);
+    if (!invA) return std::nullopt;
+    const bool b_is_vector =
+        (B32.dim() == 1) ||
+        (left && B32.dim() == A32.dim() - 1 && B32.sizes()[B32.dim() - 1] == A32.sizes()[A32.dim() - 1]);
+    Tensor sol;
+    if (b_is_vector) {
+        sol = matmul_kernel(*invA, B32.unsqueeze(-1)).squeeze(-1);
+    } else if (left) {
+        sol = matmul_kernel(*invA, B32);
+    } else {
+        sol = matmul_kernel(B32, *invA);
+    }
+    if (!sol.device().is_privateuse1()) return std::nullopt;
+    return dtype == DType::Float32 ? sol : cast_on_device(sol, dtype);
+}
+
+Tensor linalg_solve_kernel(const Tensor& A, const Tensor& B, bool left) {
+    if (auto sol = solve_on_device(A, B, left)) return *sol;
+    return cpu_fallback::Kernel<"linalg_solve", sig::linalg_solve>::call(A, B, left);
+}
+
+std::tuple<Tensor, Tensor> linalg_solve_ex_kernel(const Tensor& A, const Tensor& B, bool left,
+                                                  bool check_errors) {
+    if (auto sol = solve_on_device(A, B, left)) {
+        const std::vector<int64_t> batch_a(A.sizes().begin(), A.sizes().end() - 2);
+        const int64_t b_mat_dims =
+            (B.dim() == 1 || (left && B.dim() == A.dim() - 1 && B.sizes()[B.dim() - 1] == A.sizes()[A.dim() - 1]))
+                ? 1
+                : 2;
+        const std::vector<int64_t> batch_b(B.sizes().begin(), B.sizes().end() - b_mat_dims);
+        const std::vector<int64_t> batch = broadcast_shapes(batch_a, batch_b);
+        Tensor info = empty_on(batch, DType::Int32, index_of(A.device()));
+        if (info.numel() > 0) info.zero_();
+        return {*sol, info};
+    }
+    return cpu_fallback::Kernel<"linalg_solve_ex", sig::linalg_solve_ex>::call(
+        A, B, left, check_errors);
 }
 
 // -- ger ----------------------------------------------------------------------
@@ -1898,6 +1988,10 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUMatmulKernels) {
     m.impl("dot", static_cast<sig::dot*>(&dot_kernel));
     m.impl("vdot", static_cast<sig::vdot*>(&vdot_kernel));
     m.impl("inverse", static_cast<sig::inverse*>(&inverse_kernel));
+    m.impl("linalg_inv", static_cast<sig::linalg_inv*>(&linalg_inv_kernel));
+    m.impl("linalg_inv_ex", static_cast<sig::linalg_inv_ex*>(&linalg_inv_ex_kernel));
+    m.impl("linalg_solve", static_cast<sig::linalg_solve*>(&linalg_solve_kernel));
+    m.impl("linalg_solve_ex", static_cast<sig::linalg_solve_ex*>(&linalg_solve_ex_kernel));
     m.impl("linalg_cross", static_cast<sig::linalg_cross*>(&linalg_cross_kernel));
     m.impl("ger", static_cast<sig::ger*>(&ger_kernel));
     m.impl("slogdet", static_cast<sig::slogdet*>(&slogdet_kernel));

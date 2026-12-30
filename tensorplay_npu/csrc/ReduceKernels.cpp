@@ -146,6 +146,12 @@ bool native_reduce(const Tensor& self, DType out_dtype, const OpApi& api) {
            self.numel() > 0 && !has_negative_stride(self) && api.valid();
 }
 
+bool native_reduce_numeric(const Tensor& self, DType out_dtype, const OpApi& api) {
+    return self.device().is_privateuse1() && self.dim() <= kMaxAclDims &&
+           is_native_sum_dtype(self.dtype()) && is_native_sum_dtype(out_dtype) &&
+           self.numel() > 0 && !has_negative_stride(self) && api.valid();
+}
+
 // ``Nansum`` skips the not-a-number elements instead of carrying them
 // through the fold.
 enum class ReduceMode { Sum, Mean, Nansum };
@@ -418,8 +424,8 @@ Tensor log_softmax_backward_kernel(const Tensor& grad_output, const Tensor& outp
 // -- global max / min -------------------------------------------------------
 
 Tensor max_kernel(const Tensor& self) {
-    const DType out = reduce_out_dtype(self, DType::Undefined);
-    if (!native_reduce(self, out, max_api())) {
+    const DType out = self.dtype();
+    if (!native_reduce_numeric(self, out, max_api())) {
         return cpu_fallback::Kernel<"max", sig::max>::call(self);
     }
     const int index = index_of(self.device());
@@ -433,8 +439,8 @@ Tensor max_kernel(const Tensor& self) {
 }
 
 Tensor min_kernel(const Tensor& self) {
-    const DType out = reduce_out_dtype(self, DType::Undefined);
-    if (!native_reduce(self, out, min_api())) {
+    const DType out = self.dtype();
+    if (!native_reduce_numeric(self, out, min_api())) {
         return cpu_fallback::Kernel<"min", sig::min>::call(self);
     }
     const int index = index_of(self.device());
@@ -450,8 +456,8 @@ Tensor min_kernel(const Tensor& self) {
 // -- max_dim / min_dim (return values + indices) ----------------------------
 
 std::tuple<Tensor, Tensor> max_dim_kernel(const Tensor& self, int64_t dim, bool keepdim) {
-    const DType out = reduce_out_dtype(self, DType::Undefined);
-    if (!native_reduce(self, out, max_dim_api())) {
+    const DType out = self.dtype();
+    if (!native_reduce_numeric(self, out, max_dim_api())) {
         return cpu_fallback::Kernel<"max.dim", sig::max__dim>::call(self, dim, keepdim);
     }
     const int index = index_of(self.device());
@@ -464,20 +470,31 @@ std::tuple<Tensor, Tensor> max_dim_kernel(const Tensor& self, int64_t dim, bool 
     for (int64_t i = 0; i < nd; ++i) {
         if (i != axis) final_shape.push_back(self.sizes()[static_cast<size_t>(i)]);
     }
-    Tensor vals = empty_on(keep_shape, out, index);
+    // CANN aclnnMaxDim supports Float/Half/BFloat16/Int64/Bool; widen narrower ints to Int64.
+    const bool widen_int =
+        isIntegralType(out, /*includeBool=*/false) && out != DType::Int64;
+    const DType calc_dtype = widen_int ? DType::Int64 : out;
+    const Tensor src = widen_int ? cast_on_device(self, DType::Int64) : self;
+    Tensor vals = empty_on(keep_shape, calc_dtype, index);
     Tensor idx = empty_on(keep_shape, DType::Int64, index);
-    if (vals.numel() == 0) return {vals, idx};
+    if (vals.numel() == 0) {
+        return {widen_int ? empty_on(keepdim ? keep_shape : final_shape, out, index)
+                          : (keepdim ? vals : vals.view(final_shape)),
+                keepdim ? idx : idx.view(final_shape)};
+    }
     AclArgs args;
-    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef xr = args.tensor(src);
     const AclTensorRef vr = args.tensor(vals);
     const AclTensorRef ir = args.tensor(idx);
     max_dim_api().run(index, xr, axis, true, vr, ir);
-    return {keepdim ? vals : vals.view(final_shape), keepdim ? idx : idx.view(final_shape)};
+    Tensor out_vals = widen_int ? cast_on_device(vals, out) : vals;
+    return {keepdim ? out_vals : out_vals.view(final_shape),
+            keepdim ? idx : idx.view(final_shape)};
 }
 
 std::tuple<Tensor, Tensor> min_dim_kernel(const Tensor& self, int64_t dim, bool keepdim) {
-    const DType out = reduce_out_dtype(self, DType::Undefined);
-    if (!native_reduce(self, out, min_dim_api())) {
+    const DType out = self.dtype();
+    if (!native_reduce_numeric(self, out, min_dim_api())) {
         return cpu_fallback::Kernel<"min.dim", sig::min__dim>::call(self, dim, keepdim);
     }
     const int index = index_of(self.device());
@@ -490,31 +507,47 @@ std::tuple<Tensor, Tensor> min_dim_kernel(const Tensor& self, int64_t dim, bool 
     for (int64_t i = 0; i < nd; ++i) {
         if (i != axis) final_shape.push_back(self.sizes()[static_cast<size_t>(i)]);
     }
-    Tensor vals = empty_on(keep_shape, out, index);
+    // CANN aclnnMinDim supports Float/Half/BFloat16/Int64/Bool; widen narrower ints to Int64.
+    const bool widen_int =
+        isIntegralType(out, /*includeBool=*/false) && out != DType::Int64;
+    const DType calc_dtype = widen_int ? DType::Int64 : out;
+    const Tensor src = widen_int ? cast_on_device(self, DType::Int64) : self;
+    Tensor vals = empty_on(keep_shape, calc_dtype, index);
     Tensor idx = empty_on(keep_shape, DType::Int64, index);
-    if (vals.numel() == 0) return {vals, idx};
+    if (vals.numel() == 0) {
+        return {widen_int ? empty_on(keepdim ? keep_shape : final_shape, out, index)
+                          : (keepdim ? vals : vals.view(final_shape)),
+                keepdim ? idx : idx.view(final_shape)};
+    }
     AclArgs args;
-    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef xr = args.tensor(src);
     const AclTensorRef vr = args.tensor(vals);
     const AclTensorRef ir = args.tensor(idx);
     min_dim_api().run(index, xr, axis, true, vr, ir);
-    return {keepdim ? vals : vals.view(final_shape), keepdim ? idx : idx.view(final_shape)};
+    Tensor out_vals = widen_int ? cast_on_device(vals, out) : vals;
+    return {keepdim ? out_vals : out_vals.view(final_shape),
+            keepdim ? idx : idx.view(final_shape)};
 }
 
 // -- prod -------------------------------------------------------------------
 
 Tensor prod_kernel(const Tensor& self, DType dtype) {
     const DType out = reduce_out_dtype(self, dtype);
-    if (!native_reduce(self, out, prod_api())) {
+    if (!native_reduce_numeric(self, out, prod_api()) || out == DType::Bool) {
         return cpu_fallback::Kernel<"prod", sig::prod>::call(self, dtype);
     }
     const int index = index_of(self.device());
     Tensor result = empty_on({}, out, index);
     if (result.numel() == 0) return result;
+    const Tensor src =
+        (self.dtype() == DType::Bool ||
+         (isIntegralType(self.dtype(), false) && self.dtype() != out))
+            ? cast_on_device(self, out)
+            : self;
     aclDataType acl_out = ACL_DT_UNDEFINED;
     TP_CHECK(acl_dtype_of(out, &acl_out), "prod: no device element type for the result");
     AclArgs args;
-    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef xr = args.tensor(src);
     const AclTensorRef outr = args.tensor(result);
     prod_api().run(index, xr, acl_out, outr);
     return result;
@@ -523,15 +556,15 @@ Tensor prod_kernel(const Tensor& self, DType dtype) {
 Tensor prod_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim,
                        DType dtype) {
     const DType out = reduce_out_dtype(self, dtype);
-    if (!native_reduce(self, out, prod_dim_api())) {
+    if (!native_reduce_numeric(self, out, prod_dim_api()) || out == DType::Bool) {
         return cpu_fallback::Kernel<"prod.dim_IntList", sig::prod__dim_IntList>::call(self, dim,
                                                                                        keepdim, dtype);
     }
     const int index = index_of(self.device());
     const int64_t nd = self.dim();
     if (nd == 0) {
-        Tensor result = empty_on({}, out, index);
-        if (result.numel() > 0) strided_copy(result, self);
+        Tensor result = self.dtype() == out ? empty_on({}, out, index) : cast_on_device(self, out);
+        if (self.dtype() == out && result.numel() > 0) strided_copy(result, self);
         return keepdim ? result.view({1}) : result;
     }
     std::vector<bool> reduced_axis(static_cast<size_t>(nd), false);
@@ -557,10 +590,15 @@ Tensor prod_dim_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool
         }
     }
     Tensor result = empty_on(keep_shape, out, index);
+    const Tensor src =
+        (self.dtype() == DType::Bool ||
+         (isIntegralType(self.dtype(), false) && self.dtype() != out))
+            ? cast_on_device(self, out)
+            : self;
     aclDataType acl_out = ACL_DT_UNDEFINED;
     TP_CHECK(acl_dtype_of(out, &acl_out), "prod: no device element type for the result");
     AclArgs args;
-    const AclTensorRef xr = args.tensor(self);
+    const AclTensorRef xr = args.tensor(src);
     const AclIntArrayRef dimsr = args.ints(axes);
     const AclTensorRef outr = args.tensor(result);
     prod_dim_api().run(index, xr, axes.empty() ? 0 : axes[0], true, acl_out, outr);

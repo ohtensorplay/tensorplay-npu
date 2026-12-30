@@ -1771,9 +1771,7 @@ Tensor adaptive_avg_pool3d_backward_op_kernel(const Tensor& grad_output, const T
 }
 
 // The pooled values together with the in-plane position of every maximum.
-// The operator writes the positions as 32-bit and the public form publishes
-// them as 64-bit, so the buffer stays narrow here and is widened once at the
-// call site.
+// CANN 9.x aclnnAdaptiveMaxPool2d writes the indices as 64-bit integers.
 std::optional<std::pair<Tensor, Tensor>> adaptive_max_pool2d_on(
         const Tensor& input, const std::vector<int64_t>& output_size) {
     static const OpApi api("aclnnAdaptiveMaxPool2d");
@@ -1785,7 +1783,7 @@ std::optional<std::pair<Tensor, Tensor>> adaptive_max_pool2d_on(
     const std::vector<int64_t> sizes = adaptive_output_size(input, output_size);
     const std::vector<int64_t> shape = {input.sizes()[0], input.sizes()[1], sizes[0], sizes[1]};
     Tensor out = empty_on(shape, input.dtype(), index);
-    Tensor idx = empty_on(shape, DType::Int32, index);
+    Tensor idx = empty_on(shape, DType::Int64, index);
     if (out.numel() == 0) return std::make_pair(out, idx);
     AclArgs args;
     const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_NCHW);
@@ -1805,7 +1803,7 @@ Tensor adaptive_max_pool2d_kernel(const Tensor& input, const std::vector<int64_t
 std::tuple<Tensor, Tensor> adaptive_max_pool2d_indices_kernel(
     const Tensor& input, const std::vector<int64_t>& output_size) {
     if (auto r = adaptive_max_pool2d_on(input, output_size)) {
-        return {r->first, cast_on_device(r->second, DType::Int64)};
+        return {r->first, r->second};
     }
     return cpu_fallback::Kernel<"adaptive_max_pool2d_with_indices",
                                 sig::adaptive_max_pool2d_with_indices>::call(input, output_size);
@@ -1848,8 +1846,7 @@ std::tuple<Tensor, Tensor> adaptive_max_pool1d_kernel(const Tensor& self,
             if (auto pooled = adaptive_max_pool2d_on(*x, {1, output_size[0]})) {
                 const std::vector<int64_t> shape =
                     pool1d_result_shape(self, pooled->first.sizes()[3]);
-                return {pooled->first.reshape(shape),
-                        cast_on_device(pooled->second, DType::Int64).reshape(shape)};
+                return {pooled->first.reshape(shape), pooled->second.reshape(shape)};
             }
         }
     }
@@ -1870,6 +1867,7 @@ std::tuple<Tensor, Tensor> adaptive_max_pool3d_kernel(const Tensor& input,
     const std::vector<int64_t> shape = {input.sizes()[0], input.sizes()[1],
                                         sizes[0], sizes[1], sizes[2]};
     Tensor out = empty_on(shape, input.dtype(), index);
+    // CANN 9.x aclnnAdaptiveMaxPool3d requires Int32 indices (unlike 2d which requires Int64).
     Tensor idx = empty_on(shape, DType::Int32, index);
     if (out.numel() == 0) return {out, cast_on_device(idx, DType::Int64)};
     AclArgs args;
@@ -1930,8 +1928,8 @@ Tensor adaptive_max_pool2d_with_indices_backward_kernel(
     const int index = index_of(input.device());
     Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);
     if (dx.numel() == 0) return dx;
-    const Tensor idx = indices.dtype() == DType::Int32 ? indices
-                                                      : cast_on_device(indices, DType::Int32);
+    const Tensor idx = indices.dtype() == DType::Int64 ? indices
+                                                      : cast_on_device(indices, DType::Int64);
     AclArgs args;
     const AclTensorRef dyr = args.tensor_format(grad_output, ACL_FORMAT_NCHW);
     const AclTensorRef xr = args.tensor_format(input, ACL_FORMAT_NCHW);
@@ -1956,8 +1954,7 @@ Tensor adaptive_max_pool3d_backward_kernel(const Tensor& grad_output, const Tens
             grad_output, input, indices);
     }
     const int index = index_of(input.device());
-    // The positions travel as the operator wrote them, then are published
-    // wide, so the narrow form is what the gradient expects back.
+    // CANN 9.x aclnnAdaptiveMaxPool3dBackward expects Int32 indices (matching forward).
     const Tensor idx = indices.dtype() == DType::Int32 ? indices
                                                       : cast_on_device(indices, DType::Int32);
     Tensor dx = empty_on(input.sizes().vec(), input.dtype(), index);

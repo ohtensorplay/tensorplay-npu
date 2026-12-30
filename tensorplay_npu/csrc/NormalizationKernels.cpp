@@ -332,7 +332,7 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_kernel(const Tensor& input,
                                                     const std::optional<Tensor>& weight,
                                                     const std::optional<Tensor>& bias, double eps) {
     bool native = native_float_on_device(input) &&
-                  input.numel() > 0 && trailing_shape_matches(input, normalized_shape) &&
+                  trailing_shape_matches(input, normalized_shape) &&
                   layer_norm_api().valid();
     if (native && weight.has_value() && weight->defined()) {
         native = native_float_on_device(*weight) && weight->sizes().vec() == normalized_shape;
@@ -354,7 +354,7 @@ Tensor layer_norm_plain_kernel(const Tensor& input,
                                const std::optional<Tensor>& weight,
                                const std::optional<Tensor>& bias, double eps) {
     bool native = native_float_on_device(input) &&
-                  input.numel() > 0 && trailing_shape_matches(input, normalized_shape) &&
+                  trailing_shape_matches(input, normalized_shape) &&
                   layer_norm_api().valid();
     if (native && weight.has_value() && weight->defined()) {
         native = native_float_on_device(*weight) && weight->sizes().vec() == normalized_shape;
@@ -377,7 +377,7 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_kernel(
     const bool want_w = mask.size() > 1 && mask[1];
     const bool want_b = mask.size() > 2 && mask[2];
     const bool native = native_float_on_device(input) &&
-                        input.numel() > 0 && native_float_on_device(grad_out) &&
+                        native_float_on_device(grad_out) &&
                         native_float_on_device(mean) &&
                         native_float_on_device(rstd) &&
                         (!weight.has_value() || !weight->defined() ||
@@ -401,7 +401,10 @@ std::tuple<Tensor, Tensor, Tensor> layer_norm_backward_kernel(
     Tensor db = empty_on(normalized_shape, dtype, index);
     std::optional<Tensor> w = align_norm_param(weight, dtype);
     std::optional<Tensor> b = align_norm_param(bias, dtype);
-    if (dx.numel() != 0) {
+    if (dx.numel() == 0) {
+        if (dw.numel() > 0) dw.zero_();
+        if (db.numel() > 0) db.zero_();
+    } else {
         const Tensor mc = ensure_contiguous_dtype(mean, DType::Float32);
         const Tensor rc = ensure_contiguous_dtype(rstd, DType::Float32);
         AclArgs args;
