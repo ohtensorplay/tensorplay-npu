@@ -613,19 +613,36 @@ std::tuple<Tensor, Tensor> linalg_solve_ex_kernel(const Tensor& A, const Tensor&
 // describe; the operands stay one-dimensional.
 Tensor ger_kernel(const Tensor& self, const Tensor& vec2) {
     static const OpApi api("aclnnGer");
+    static const OpApi mul_api("aclnnMul");
     const DType dtype = binary_result_dtype(self, vec2);
     const bool native = self.device().is_privateuse1() && vec2.device().is_privateuse1() &&
                         self.dim() == 1 && vec2.dim() == 1 && is_native_float(dtype) &&
-                        !has_negative_stride(self) && !has_negative_stride(vec2) && api.valid();
+                        !has_negative_stride(self) && !has_negative_stride(vec2) &&
+                        (dtype == DType::BFloat16 ? mul_api.valid() : api.valid());
     if (!native) {
         return cpu_fallback::Kernel<"ger", sig::ger>::call(self, vec2);
     }
     const int index = index_of(self.device());
-    Tensor out = empty_on({self.sizes()[0], vec2.sizes()[0]}, dtype, index);
+    const int64_t m = self.sizes()[0];
+    const int64_t n = vec2.sizes()[0];
+    Tensor out = empty_on({m, n}, dtype, index);
     if (out.numel() == 0) return out;
+    Tensor a = compute_operand(self, dtype);
+    Tensor b = compute_operand(vec2, dtype);
+    if (dtype == DType::BFloat16) {
+        // CANN aclnnGer does not implement DT_BFLOAT16 (EZ1001); broadcast
+        // outer product via aclnnMul runs natively in BF16 in a single kernel.
+        if (!a.is_contiguous()) a = contiguous_on_device(a);
+        if (!b.is_contiguous()) b = contiguous_on_device(b);
+        Tensor a2 = a.view({m, 1});
+        Tensor b2 = b.view({1, n});
+        AclArgs args;
+        mul_api.run(index, args.tensor(a2), args.tensor(b2), args.tensor(out));
+        return out;
+    }
     AclArgs args;
-    const AclTensorRef ar = args.tensor(compute_operand(self, dtype));
-    const AclTensorRef br = args.tensor(compute_operand(vec2, dtype));
+    const AclTensorRef ar = args.tensor(a);
+    const AclTensorRef br = args.tensor(b);
     const AclTensorRef outr = args.tensor(out);
     api.run(index, ar, br, outr);
     return out;

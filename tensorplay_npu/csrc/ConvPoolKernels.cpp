@@ -537,11 +537,14 @@ std::tuple<Tensor, Tensor, Tensor> conv_backward_launch(
     const std::vector<int64_t>& output_padding, int64_t groups, const std::vector<bool>& mask) {
     const int index = index_of(input.device());
     const DType dtype = input.dtype();
-    Tensor grad_input = empty_on(input.sizes().vec(), dtype, index);
-    Tensor grad_weight = empty_on(weight.sizes().vec(), dtype, index);
+    const bool want_dx = mask.size() > 0 && mask[0];
+    const bool want_dw = mask.size() > 1 && mask[1];
+    const bool want_db = mask.size() > 2 && mask[2];
+    Tensor grad_input = want_dx ? empty_on(input.sizes().vec(), dtype, index) : Tensor();
+    Tensor grad_weight = want_dw ? empty_on(weight.sizes().vec(), dtype, index) : Tensor();
     const std::vector<int64_t> bias_shape =
         bias_sizes.empty() ? std::vector<int64_t>{grad_output.sizes()[1]} : bias_sizes;
-    Tensor grad_bias = empty_on(bias_shape, dtype, index);
+    Tensor grad_bias = want_db ? empty_on(bias_shape, dtype, index) : Tensor();
     const aclFormat format = input.dim() == 3 ? ACL_FORMAT_NCL
                              : input.dim() == 4 ? ACL_FORMAT_NCHW
                                                 : ACL_FORMAT_NCDHW;
@@ -557,15 +560,98 @@ std::tuple<Tensor, Tensor, Tensor> conv_backward_launch(
                                              ? std::vector<int64_t>(input.dim() - 2, 0)
                                              : output_padding);
     const AclBoolArrayRef maskr = args.bools(mask);
-    const AclTensorRef dxr = args.tensor_format(grad_input, format);
-    const AclTensorRef dwr = args.tensor_format(grad_weight, format);
-    const AclTensorRef dbr = args.tensor(grad_bias);
+    const AclTensorRef dxr = want_dx ? args.tensor_format(grad_input, format) : AclTensorRef{};
+    const AclTensorRef dwr = want_dw ? args.tensor_format(grad_weight, format) : AclTensorRef{};
+    const AclTensorRef dbr = want_db ? args.tensor(grad_bias) : AclTensorRef{};
     convolution_backward_api().run(index, gr, ir, wr, bsr, strr, padr, dilr, transposed, opr,
                                    static_cast<int>(groups), maskr, conv_cube_math_type(dtype),
                                    dxr, dwr, dbr);
-    return {mask.size() > 0 && mask[0] ? grad_input : Tensor(),
-            mask.size() > 1 && mask[1] ? grad_weight : Tensor(),
-            mask.size() > 2 && mask[2] ? grad_bias : Tensor()};
+    return {grad_input, grad_weight, grad_bias};
+}
+
+// Autograd invokes conv2d_grad_input immediately followed by conv2d_grad_weight
+// with identical operands. Coalescing both into a single aclnnConvolutionBackward
+// ({true, true, false}) halves backward kernel setup and launch overhead.
+struct CoalescedConv2dDwCache {
+    bool valid = false;
+    const void* go_ptr = nullptr;
+    const void* in_ptr = nullptr;
+    const void* w_ptr = nullptr;
+    std::vector<int64_t> go_shape;
+    std::vector<int64_t> in_shape;
+    std::vector<int64_t> w_shape;
+    std::vector<int64_t> stride;
+    std::vector<int64_t> padding;
+    std::vector<int64_t> dilation;
+    int64_t groups = 0;
+    DType dtype = DType::Float32;
+    Tensor grad_weight;
+
+    void clear() {
+        valid = false;
+        grad_weight = Tensor();
+    }
+};
+
+thread_local CoalescedConv2dDwCache t_conv2d_dw_cache;
+
+Tensor conv2d_grad_input_kernel(const Tensor& grad_output, const Tensor& input,
+                                const Tensor& weight, const std::vector<int64_t>& stride,
+                                const std::vector<int64_t>& padding,
+                                const std::vector<int64_t>& dilation, int64_t groups) {
+    t_conv2d_dw_cache.clear();
+    if (!conv_backward_operands(grad_output, input, weight, groups)) {
+        return cpu_fallback::Kernel<"conv2d_grad_input", sig::conv2d_grad_input>::call(
+            grad_output, input, weight, stride, padding, dilation, groups);
+    }
+    auto [dx, dw, _db] = conv_backward_launch(
+        grad_output, input, weight, {}, stride, padding, dilation, false, {},
+        groups, {true, true, false});
+    (void)_db;
+    t_conv2d_dw_cache.valid = true;
+    t_conv2d_dw_cache.go_ptr = grad_output.data_ptr();
+    t_conv2d_dw_cache.in_ptr = input.data_ptr();
+    t_conv2d_dw_cache.w_ptr = weight.data_ptr();
+    t_conv2d_dw_cache.go_shape = grad_output.sizes().vec();
+    t_conv2d_dw_cache.in_shape = input.sizes().vec();
+    t_conv2d_dw_cache.w_shape = weight.sizes().vec();
+    t_conv2d_dw_cache.stride = stride;
+    t_conv2d_dw_cache.padding = padding;
+    t_conv2d_dw_cache.dilation = dilation;
+    t_conv2d_dw_cache.groups = groups;
+    t_conv2d_dw_cache.dtype = input.dtype();
+    t_conv2d_dw_cache.grad_weight = std::move(dw);
+    return dx;
+}
+
+Tensor conv2d_grad_weight_kernel(const Tensor& grad_output, const Tensor& input,
+                                 const Tensor& weight, const std::vector<int64_t>& stride,
+                                 const std::vector<int64_t>& padding,
+                                 const std::vector<int64_t>& dilation, int64_t groups) {
+    if (t_conv2d_dw_cache.valid &&
+        t_conv2d_dw_cache.go_ptr == grad_output.data_ptr() &&
+        t_conv2d_dw_cache.in_ptr == input.data_ptr() &&
+        t_conv2d_dw_cache.w_ptr == weight.data_ptr() &&
+        t_conv2d_dw_cache.groups == groups &&
+        t_conv2d_dw_cache.dtype == input.dtype() &&
+        t_conv2d_dw_cache.go_shape == grad_output.sizes().vec() &&
+        t_conv2d_dw_cache.in_shape == input.sizes().vec() &&
+        t_conv2d_dw_cache.w_shape == weight.sizes().vec() &&
+        t_conv2d_dw_cache.stride == stride &&
+        t_conv2d_dw_cache.padding == padding &&
+        t_conv2d_dw_cache.dilation == dilation) {
+        Tensor dw = std::move(t_conv2d_dw_cache.grad_weight);
+        t_conv2d_dw_cache.clear();
+        return dw;
+    }
+    t_conv2d_dw_cache.clear();
+    if (!conv_backward_operands(grad_output, input, weight, groups)) {
+        return cpu_fallback::Kernel<"conv2d_grad_weight", sig::conv2d_grad_weight>::call(
+            grad_output, input, weight, stride, padding, dilation, groups);
+    }
+    return std::get<1>(conv_backward_launch(
+        grad_output, input, weight, {}, stride, padding, dilation, false, {},
+        groups, {false, true, false}));
 }
 
 #define TP_NPU_CONV_GRAD(NAME, WANT)                                              \
@@ -591,8 +677,6 @@ std::tuple<Tensor, Tensor, Tensor> conv_backward_launch(
 TP_NPU_CONV_GRAD(conv1d_grad_input, 0)
 TP_NPU_CONV_GRAD(conv1d_grad_weight, 1)
 TP_NPU_CONV_GRAD(conv1d_grad_bias, 2)
-TP_NPU_CONV_GRAD(conv2d_grad_input, 0)
-TP_NPU_CONV_GRAD(conv2d_grad_weight, 1)
 TP_NPU_CONV_GRAD(conv2d_grad_bias, 2)
 TP_NPU_CONV_GRAD(conv3d_grad_input, 0)
 TP_NPU_CONV_GRAD(conv3d_grad_weight, 1)
@@ -954,6 +1038,25 @@ std::tuple<Tensor, Tensor> max_pool2d_indices_kernel(
     return {out, cast_on_device(idx, DType::Int64)};
 }
 
+// Cache the Int32 indices computed during max_pool2d forward so the matching
+// max_pool2d_backward avoids both re-running forward and Int32->Int64->Int32 casts.
+struct MaxPool2dIdxCache {
+    bool valid = false;
+    const void* in_ptr = nullptr;
+    std::vector<int64_t> in_shape;
+    int64_t kH = 0, kW = 0, sH = 0, sW = 0, pH = 0, pW = 0, dH = 0, dW = 0;
+    bool ceil_mode = false;
+    DType dtype = DType::Float32;
+    Tensor idx_i32;
+
+    void clear() {
+        valid = false;
+        idx_i32 = Tensor();
+    }
+};
+
+thread_local MaxPool2dIdxCache t_maxpool2d_idx_cache;
+
 Tensor max_pool2d_kernel(const Tensor& input, const std::vector<int64_t>& kernel_size,
                          const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
                          const std::vector<int64_t>& dilation, bool ceil_mode) {
@@ -977,6 +1080,16 @@ Tensor max_pool2d_kernel(const Tensor& input, const std::vector<int64_t>& kernel
     const AclTensorRef outr = args.tensor_format(out, ACL_FORMAT_ND);
     const AclTensorRef idxr = args.tensor_format(idx, ACL_FORMAT_ND);
     max_pool2d_api().run(index, ir, kr, strr, padr, dilr, ceil_mode, outr, idxr);
+    t_maxpool2d_idx_cache.valid = true;
+    t_maxpool2d_idx_cache.in_ptr = input.data_ptr();
+    t_maxpool2d_idx_cache.in_shape = input.sizes().vec();
+    t_maxpool2d_idx_cache.kH = g.kH; t_maxpool2d_idx_cache.kW = g.kW;
+    t_maxpool2d_idx_cache.sH = g.sH; t_maxpool2d_idx_cache.sW = g.sW;
+    t_maxpool2d_idx_cache.pH = g.pH; t_maxpool2d_idx_cache.pW = g.pW;
+    t_maxpool2d_idx_cache.dH = g.dH; t_maxpool2d_idx_cache.dW = g.dW;
+    t_maxpool2d_idx_cache.ceil_mode = ceil_mode;
+    t_maxpool2d_idx_cache.dtype = input.dtype();
+    t_maxpool2d_idx_cache.idx_i32 = std::move(idx);
     return out;
 }
 
@@ -999,14 +1112,37 @@ Tensor max_pool2d_backward_kernel(const Tensor& grad_output, const Tensor& input
         return cpu_fallback::Kernel<"max_pool2d_backward", sig::max_pool2d_backward>::call(
             grad_output, input, kernel_size, stride, padding, dilation, ceil_mode);
     }
-    // The fused backward has no indices to hand it, so they are recomputed
-    // from the same window the forward used.
-    const auto [values, indices] = max_pool2d_indices_kernel(input, kernel_size, stride, padding,
-                                                             dilation, ceil_mode);
-    (void)values;
+    Tensor idx_i32;
+    if (t_maxpool2d_idx_cache.valid &&
+        t_maxpool2d_idx_cache.in_ptr == input.data_ptr() &&
+        t_maxpool2d_idx_cache.dtype == input.dtype() &&
+        t_maxpool2d_idx_cache.kH == g.kH && t_maxpool2d_idx_cache.kW == g.kW &&
+        t_maxpool2d_idx_cache.sH == g.sH && t_maxpool2d_idx_cache.sW == g.sW &&
+        t_maxpool2d_idx_cache.pH == g.pH && t_maxpool2d_idx_cache.pW == g.pW &&
+        t_maxpool2d_idx_cache.dH == g.dH && t_maxpool2d_idx_cache.dW == g.dW &&
+        t_maxpool2d_idx_cache.ceil_mode == ceil_mode &&
+        t_maxpool2d_idx_cache.in_shape == input.sizes().vec()) {
+        idx_i32 = std::move(t_maxpool2d_idx_cache.idx_i32);
+        t_maxpool2d_idx_cache.clear();
+    } else {
+        t_maxpool2d_idx_cache.clear();
+        const int index = index_of(input.device());
+        const std::vector<int64_t> out_shape = {g.N, g.C, g.H_out, g.W_out};
+        Tensor tmp_out = empty_on(out_shape, input.dtype(), index);
+        idx_i32 = empty_on(out_shape, DType::Int32, index);
+        AclArgs args;
+        const AclTensorRef ir = args.tensor_format(input, ACL_FORMAT_ND);
+        const AclIntArrayRef kr = args.ints({g.kH, g.kW});
+        const AclIntArrayRef strr = args.ints({g.sH, g.sW});
+        const AclIntArrayRef padr = args.ints({g.pH, g.pW});
+        const AclIntArrayRef dilr = args.ints({g.dH, g.dW});
+        const AclTensorRef outr = args.tensor_format(tmp_out, ACL_FORMAT_ND);
+        const AclTensorRef idxr = args.tensor_format(idx_i32, ACL_FORMAT_ND);
+        max_pool2d_api().run(index, ir, kr, strr, padr, dilr, ceil_mode, outr, idxr);
+    }
     return max_pool2d_with_indices_backward_kernel(
         grad_output, input, kernel_size, stride, padding, dilation, ceil_mode,
-        std::make_optional(indices));
+        std::make_optional(idx_i32));
 }
 
 Tensor max_pool2d_with_indices_backward_kernel(

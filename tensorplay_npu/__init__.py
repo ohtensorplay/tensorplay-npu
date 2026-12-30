@@ -214,6 +214,34 @@ def _configure_c_api(lib: ctypes.CDLL) -> None:
     ]
     lib.tp_npu_host_call_counts.restype = ctypes.c_int
 
+    # Native CANN aclnnLSTM + aclnnLstmBackward single-layer fast path.
+    lib.tp_npu_aclnn_lstm_available.argtypes = []
+    lib.tp_npu_aclnn_lstm_available.restype = ctypes.c_int
+    lib.tp_npu_aclnn_lstm_layer_fwd.argtypes = [
+        ctypes.c_int, ctypes.c_int,
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.tp_npu_aclnn_lstm_layer_fwd.restype = ctypes.c_int
+    lib.tp_npu_aclnn_lstm_layer_bwd.argtypes = [
+        ctypes.c_int, ctypes.c_int,
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.tp_npu_aclnn_lstm_layer_bwd.restype = ctypes.c_int
+
 
 def load(verbose: bool = False) -> None:
     """Build (once) and load the native backend, then name the device."""
@@ -254,10 +282,227 @@ def load(verbose: bool = False) -> None:
         _stax_npu.register_stax_npu_backend()
         _patch_optim_for_npu()
         _patch_checkpoint_for_npu()
+        _register_native_lstm_for_npu()
 
         from . import mega_ops as _mega_ops
 
         _mega_ops.register_mega_backend()
+
+
+def _register_native_lstm_for_npu() -> None:
+    """Register CANN aclnnLSTM + aclnnLstmBackward per-layer-direction fast path."""
+    if _LIB is None or _LIB.tp_npu_aclnn_lstm_available() == 0:
+        return
+    try:
+        import tensorplay as tp
+        import tensorplay.nn.functional as F
+        from tensorplay.nn.modules import rnn as _rnn_mod
+    except Exception:
+        return
+    if not hasattr(_rnn_mod, "register_native_lstm_backend"):
+        return
+
+    _DTYPE_CODES = {
+        tp.float32: 0,
+        tp.float16: 1,
+        tp.bfloat16: 2,
+    }
+
+    class _AclnnLstmSingleLayer(tp.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, h0, c0, w_ih, w_hh, b_ih, b_hh, has_biases: bool, train: bool):
+            x_c = x.contiguous()
+            h0_c = h0.contiguous()
+            c0_c = c0.contiguous()
+            wih_c = w_ih.contiguous()
+            whh_c = w_hh.contiguous()
+            bih_c = b_ih.contiguous() if (has_biases and b_ih is not None) else None
+            bhh_c = b_hh.contiguous() if (has_biases and b_hh is not None) else None
+
+            T, B, D = x_c.shape
+            H = h0_c.shape[2]
+            dev = 0 if x_c.device.index is None else int(x_c.device.index)
+            dt_code = _DTYPE_CODES[x_c.dtype]
+            y = tp.empty((T, B, H), dtype=x_c.dtype, device=x_c.device)
+            hy = tp.empty((1, B, H), dtype=x_c.dtype, device=x_c.device)
+            cy = tp.empty((1, B, H), dtype=x_c.dtype, device=x_c.device)
+            i_o = tp.empty((T, B, H), dtype=x_c.dtype, device=x_c.device)
+            j_o = tp.empty((T, B, H), dtype=x_c.dtype, device=x_c.device)
+            f_o = tp.empty((T, B, H), dtype=x_c.dtype, device=x_c.device)
+            o_o = tp.empty((T, B, H), dtype=x_c.dtype, device=x_c.device)
+            h_o = tp.empty((T, B, H), dtype=x_c.dtype, device=x_c.device)
+            c_o = tp.empty((T, B, H), dtype=x_c.dtype, device=x_c.device)
+            tc_o = tp.empty((T, B, H), dtype=x_c.dtype, device=x_c.device)
+
+            st = _LIB.tp_npu_aclnn_lstm_layer_fwd(
+                dev, dt_code, T, B, D, H,
+                1 if has_biases else 0, 1 if train else 0,
+                x_c.data_ptr(), h0_c.data_ptr(), c0_c.data_ptr(),
+                wih_c.data_ptr(), whh_c.data_ptr(),
+                bih_c.data_ptr() if bih_c is not None else 0,
+                bhh_c.data_ptr() if bhh_c is not None else 0,
+                y.data_ptr(), hy.data_ptr(), cy.data_ptr(),
+                i_o.data_ptr(), j_o.data_ptr(), f_o.data_ptr(), o_o.data_ptr(),
+                h_o.data_ptr(), c_o.data_ptr(), tc_o.data_ptr(),
+            )
+            if st != 0:
+                raise RuntimeError(f"aclnnLSTM failed with status {st}")
+            ctx.has_biases = bool(has_biases)
+            ctx.dev = dev
+            ctx.dt_code = dt_code
+            ctx.dims = (T, B, D, H)
+            if has_biases:
+                ctx.save_for_backward(
+                    x_c, h0_c, c0_c, wih_c, whh_c, bih_c, bhh_c,
+                    i_o, j_o, f_o, o_o, h_o, c_o, tc_o,
+                )
+            else:
+                ctx.save_for_backward(
+                    x_c, h0_c, c0_c, wih_c, whh_c,
+                    i_o, j_o, f_o, o_o, h_o, c_o, tc_o,
+                )
+            return y, hy, cy
+
+        @staticmethod
+        def backward(ctx, grad_y, grad_hy, grad_cy):
+            saved = ctx.saved_tensors
+            has_biases = ctx.has_biases
+            if has_biases:
+                x_c, h0_c, c0_c, wih_c, whh_c, bih_c, bhh_c, i_o, j_o, f_o, o_o, h_o, c_o, tc_o = saved
+            else:
+                x_c, h0_c, c0_c, wih_c, whh_c, i_o, j_o, f_o, o_o, h_o, c_o, tc_o = saved
+                bih_c = bhh_c = None
+
+            T, B, D, H = ctx.dims
+            dy_c = grad_y.contiguous() if grad_y is not None else tp.zeros((T, B, H), dtype=x_c.dtype, device=x_c.device)
+            dh_c = grad_hy.contiguous() if grad_hy is not None else None
+            dc_c = grad_cy.contiguous() if grad_cy is not None else None
+
+            dx = tp.empty((T, B, D), dtype=x_c.dtype, device=x_c.device)
+            dh0 = tp.empty((1, B, H), dtype=x_c.dtype, device=x_c.device)
+            dc0 = tp.empty((1, B, H), dtype=x_c.dtype, device=x_c.device)
+            dwih = tp.empty((4 * H, D), dtype=x_c.dtype, device=x_c.device)
+            dwhh = tp.empty((4 * H, H), dtype=x_c.dtype, device=x_c.device)
+            dbih = tp.empty((4 * H,), dtype=x_c.dtype, device=x_c.device) if has_biases else None
+            dbhh = tp.empty((4 * H,), dtype=x_c.dtype, device=x_c.device) if has_biases else None
+
+            st = _LIB.tp_npu_aclnn_lstm_layer_bwd(
+                ctx.dev, ctx.dt_code, T, B, D, H, 1 if has_biases else 0,
+                x_c.data_ptr(), h0_c.data_ptr(), c0_c.data_ptr(),
+                wih_c.data_ptr(), whh_c.data_ptr(),
+                bih_c.data_ptr() if bih_c is not None else 0,
+                bhh_c.data_ptr() if bhh_c is not None else 0,
+                dy_c.data_ptr(),
+                dh_c.data_ptr() if dh_c is not None else 0,
+                dc_c.data_ptr() if dc_c is not None else 0,
+                i_o.data_ptr(), j_o.data_ptr(), f_o.data_ptr(), o_o.data_ptr(),
+                h_o.data_ptr(), c_o.data_ptr(), tc_o.data_ptr(),
+                dx.data_ptr(), dh0.data_ptr(), dc0.data_ptr(),
+                dwih.data_ptr(), dwhh.data_ptr(),
+                dbih.data_ptr() if dbih is not None else 0,
+                dbhh.data_ptr() if dbhh is not None else 0,
+            )
+            if st != 0:
+                raise RuntimeError(f"aclnnLstmBackward failed with status {st}")
+            return dx, dh0, dc0, dwih, dwhh, dbih, dbhh, None, None
+
+    def _run_native_npu_lstm(
+        input, hx, flat_weights, has_biases, num_layers, dropout_p, train, bidirectional, batch_first
+    ):
+        if input.dim() != 3 or input.dtype not in _DTYPE_CODES or not flat_weights:
+            return None
+        seq_len = input.size(1) if batch_first else input.size(0)
+        batch_size = input.size(0) if batch_first else input.size(1)
+        if seq_len <= 0 or batch_size <= 0 or num_layers <= 0:
+            return None
+        if any(t.device.type != "npu" for t in (hx[0], hx[1], *flat_weights)):
+            return None
+
+        try:
+            autocast_on = bool(tp.is_autocast_enabled("npu"))
+            ac_dtype = tp.get_autocast_dtype("npu") if autocast_on else None
+        except Exception:
+            autocast_on = False
+            ac_dtype = None
+
+        w0_dtype = flat_weights[0].dtype
+        if not autocast_on:
+            if hx[0].dtype != input.dtype or hx[1].dtype != input.dtype:
+                return None
+            if any(w.dtype != input.dtype for w in flat_weights):
+                return None
+
+        # CANN aclnnLSTM supports DT_FLOAT and DT_FLOAT16 (not DT_BFLOAT16).
+        # Under BF16 autocast with FP32 weights, run directly in FP32 without
+        # redundant fp32->bf16->fp32 weight casts (matching torch_npu's FP32
+        # LSTM autocast policy). Explicit BF16 weights cast back to BF16.
+        if autocast_on and ac_dtype == tp.float16:
+            compute_dtype = tp.float16
+            out_dtype = tp.float16
+        elif autocast_on and ac_dtype == tp.bfloat16:
+            compute_dtype = tp.float32
+            out_dtype = tp.bfloat16 if w0_dtype == tp.bfloat16 else tp.float32
+        elif input.dtype == tp.bfloat16:
+            compute_dtype = tp.float32
+            out_dtype = tp.bfloat16
+        else:
+            compute_dtype = input.dtype
+            out_dtype = input.dtype
+
+        if input.dtype != compute_dtype:
+            input = input.to(compute_dtype)
+        h0 = hx[0] if hx[0].dtype == compute_dtype else hx[0].to(compute_dtype)
+        c0 = hx[1] if hx[1].dtype == compute_dtype else hx[1].to(compute_dtype)
+        if any(w.dtype != compute_dtype for w in flat_weights):
+            flat_weights = [w if w.dtype == compute_dtype else w.to(compute_dtype) for w in flat_weights]
+        x = input.transpose(0, 1).contiguous() if batch_first else input
+        dirs = 2 if bidirectional else 1
+        step = 4 if has_biases else 2
+        hns = []
+        cns = []
+        grad_on = tp.is_grad_enabled()
+        layer_in = x
+        idx = 0
+        for layer in range(num_layers):
+            dir_outs = []
+            for d in range(dirs):
+                w_ih = flat_weights[idx]
+                w_hh = flat_weights[idx + 1]
+                b_ih = flat_weights[idx + 2] if has_biases else None
+                b_hh = flat_weights[idx + 3] if has_biases else None
+                idx += step
+                lh0 = h0.narrow(0, layer * dirs + d, 1)
+                lc0 = c0.narrow(0, layer * dirs + d, 1)
+                inp_d = tp.flip(layer_in, [0]) if d == 1 else layer_in
+                if grad_on:
+                    y_d, hy_d, cy_d = _AclnnLstmSingleLayer.apply(
+                        inp_d, lh0, lc0, w_ih, w_hh, b_ih, b_hh, has_biases, train
+                    )
+                else:
+                    y_d, hy_d, cy_d = _AclnnLstmSingleLayer.forward(
+                        type("_Dummy", (), {"save_for_backward": lambda *a: None})(),
+                        inp_d, lh0, lc0, w_ih, w_hh, b_ih, b_hh, has_biases, False,
+                    )
+                if d == 1:
+                    y_d = tp.flip(y_d, [0])
+                dir_outs.append(y_d)
+                hns.append(hy_d)
+                cns.append(cy_d)
+            layer_out = dir_outs[0] if dirs == 1 else tp.cat(dir_outs, 2)
+            if dropout_p != 0.0 and train and layer < num_layers - 1:
+                layer_in = F.dropout(layer_out, dropout_p, True)
+            else:
+                layer_in = layer_out
+        out = layer_in.transpose(0, 1) if batch_first else layer_in
+        hn = tp.cat(hns, 0)
+        cn = tp.cat(cns, 0)
+        if out_dtype != compute_dtype:
+            out = out.to(out_dtype)
+            hn = hn.to(out_dtype)
+            cn = cn.to(out_dtype)
+        return out, hn, cn
+
+    _rnn_mod.register_native_lstm_backend("npu", _run_native_npu_lstm)
 
 
 def _patch_optim_for_npu() -> None:

@@ -897,15 +897,27 @@ bool thp_aligned_memcpy(void* dst, const void* src, size_t nbytes, aclrtMemcpyKi
     return true;
 }
 
-// A blocking transfer orders itself by waiting for the stream and then copying.
-// Small or already 2 MiB-aligned buffers take a single synchronous aclrtMemcpy;
-// large buffers straddling a 2 MiB THP boundary use the overlapped THP+pinned
-// edge split above.
+// Stage pageable H2D copies up to 32 MiB through the caching pinned host pool
+// so aclrtMemcpyAsync overlaps cleanly with the NPU stream without draining it,
+// while completing the CPU read of host_src synchronously before returning.
 void copy_to_device(void* device_dst, const void* host_src, size_t nbytes, int index) {
     if (nbytes == 0) return;
     flush_launches(index);
     DeviceGuard guard(index);
     const aclrtStream s = stream(index);
+    constexpr size_t kPinnedStageMaxBytes = size_t(32) << 20;
+    if (!is_stream_capturing(index, s) && nbytes <= kPinnedStageMaxBytes) {
+        if (Allocator* pinned = pinned_allocator()) {
+            DataPtr staged = pinned->allocate(nbytes);
+            if (void* p = staged.get()) {
+                std::memcpy(p, host_src, nbytes);
+                TP_ACL_CHECK(aclrtMemcpyAsync(device_dst, nbytes, p, nbytes,
+                                              ACL_MEMCPY_HOST_TO_DEVICE, s));
+                record_pinned_stream(index, p);
+                return;
+            }
+        }
+    }
     if (!is_pinned_ptr(host_src) && !is_stream_capturing(index, s) &&
         thp_aligned_memcpy(device_dst, host_src, nbytes, ACL_MEMCPY_HOST_TO_DEVICE, index, s)) {
         return;

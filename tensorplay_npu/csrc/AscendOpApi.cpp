@@ -625,8 +625,64 @@ Tensor cast_fp8_on_device(const Tensor& t, DType dst_dtype) {
     return Tensor(u8_out.impl()->storage(), orig_sizes, dst_dtype);
 }
 
+bool is_complex_dtype(DType dt) {
+    return dt == DType::ComplexFloat || dt == DType::ComplexDouble;
+}
+
+DType complex_component_dtype(DType dt) {
+    return dt == DType::ComplexDouble ? DType::Float64 : DType::Float32;
+}
+
+Tensor cast_complex_on_device(const Tensor& t, DType dst_dtype) {
+    const int index = index_of(t.device());
+    const std::vector<int64_t> orig_sizes = t.sizes().vec();
+    const int64_t n = t.numel();
+    if (n == 0) return empty_on(orig_sizes, dst_dtype, index);
+    const bool src_c = is_complex_dtype(t.dtype());
+    const bool dst_c = is_complex_dtype(dst_dtype);
+    const Tensor dense = t.is_contiguous() ? t : contiguous_on_device(t);
+
+    if (src_c && dst_c) {
+        // ComplexFloat <-> ComplexDouble: cast the interleaved 2*N real scalars.
+        const DType src_base = complex_component_dtype(t.dtype());
+        const DType dst_base = complex_component_dtype(dst_dtype);
+        Tensor flat_src(dense.impl()->storage(), {2 * n}, {1}, src_base,
+                        dense.impl()->storage_offset() * 2);
+        Tensor flat_dst = cast_on_device(flat_src, dst_base);
+        return Tensor(flat_dst.impl()->storage(), orig_sizes, dst_dtype);
+    }
+    if (!src_c && dst_c) {
+        // Real/Int -> Complex: pack [re, 0] along dim 1 into contiguous complex storage.
+        const DType base_dt = complex_component_dtype(dst_dtype);
+        Tensor re_full = dense.dtype() == base_dt ? dense : cast_on_device(dense, base_dt);
+        if (!re_full.is_contiguous()) re_full = contiguous_on_device(re_full);
+        Tensor re_1d(re_full.impl()->storage(), {n}, {1}, base_dt,
+                     re_full.impl()->storage_offset());
+        Tensor im_1d = empty_on({n}, base_dt, index);
+        memset_on_device(bytes_of(im_1d), 0,
+                         static_cast<size_t>(n) * elementSize(base_dt), index);
+        Tensor out = empty_on(orig_sizes, dst_dtype, index);
+        Tensor out_2d(out.impl()->storage(), {n, 2}, {2, 1}, base_dt, 0);
+        static const OpApi stack_api("aclnnStack");
+        TP_CHECK(stack_api.valid(), "aclnnStack is missing from the operator library");
+        AclArgs args;
+        stack_api.run(index, args.tensor_list({re_1d, im_1d}), int64_t{1}, args.tensor(out_2d));
+        return out;
+    }
+    // Complex -> Real/Int: extract real component (column 0 of {n, 2}) and cast.
+    const DType base_dt = complex_component_dtype(t.dtype());
+    Tensor pair(dense.impl()->storage(), {n, 2}, {2, 1}, base_dt,
+                dense.impl()->storage_offset() * 2);
+    Tensor re_1d = contiguous_on_device(pair.select(1, 0));
+    Tensor re_shaped(re_1d.impl()->storage(), orig_sizes, base_dt);
+    return dst_dtype == base_dt ? re_shaped : cast_on_device(re_shaped, dst_dtype);
+}
+
 Tensor cast_on_device(const Tensor& t, DType dtype) {
     if (t.dtype() == dtype) return t;
+    if (is_complex_dtype(t.dtype()) || is_complex_dtype(dtype)) {
+        return cast_complex_on_device(t, dtype);
+    }
     if (is_fp8_dtype(t.dtype()) || is_fp8_dtype(dtype)) {
         return cast_fp8_on_device(t, dtype);
     }
@@ -654,6 +710,13 @@ Tensor cast_on_device(const Tensor& t, DType dtype) {
 
 void cast_into(const Tensor& dst, const Tensor& src) {
     if (dst.numel() == 0) return;
+    if (is_complex_dtype(src.dtype()) || is_complex_dtype(dst.dtype())) {
+        Tensor converted = cast_complex_on_device(src, dst.dtype());
+        copy_on_device(bytes_of(dst), bytes_of(converted),
+                       static_cast<size_t>(dst.numel()) * elementSize(dst.dtype()),
+                       index_of(dst.device()));
+        return;
+    }
     if (is_fp8_dtype(src.dtype()) || is_fp8_dtype(dst.dtype())) {
         Tensor converted = cast_fp8_on_device(src, dst.dtype());
         copy_on_device(bytes_of(dst), bytes_of(converted),

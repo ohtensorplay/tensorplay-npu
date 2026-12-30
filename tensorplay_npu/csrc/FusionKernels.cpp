@@ -1634,6 +1634,120 @@ void fused_adam_tensor_lr_npu_impl(std::vector<Tensor> self, std::vector<Tensor>
                         exact);
 }
 
+// ============================================================================
+// Native Fused SGD (CANN 9.1+ aclnnFusedSgd)
+// ============================================================================
+
+const OpApi& fused_sgd_api() {
+    static const OpApi api("aclnnFusedSgd");
+    return api;
+}
+
+void fused_sgd_npu_impl(
+    std::vector<Tensor> self, std::vector<Tensor> grads,
+    std::vector<Tensor> momentum_buffer_list, double weight_decay,
+    double momentum, double lr, double dampening, bool nesterov,
+    bool maximize, bool is_first_step,
+    const std::optional<Tensor>& grad_scale,
+    const std::optional<Tensor>& found_inf) {
+    const size_t n = self.size();
+    if (n == 0) return;
+    TP_CHECK(grads.size() == n, "_fused_sgd_: params and grads list sizes must match");
+    const bool has_mom = (momentum != 0.0) && !momentum_buffer_list.empty();
+    if (has_mom) {
+        TP_CHECK(momentum_buffer_list.size() == n,
+                 "_fused_sgd_: momentum_buffer_list size must match params");
+    }
+
+    const int dev_idx = self[0].device().is_privateuse1() ? index_of(self[0].device()) : -1;
+    const DType dt = self[0].dtype();
+    bool native_ok = (dev_idx >= 0) && is_native_float(dt) && fused_sgd_api().valid() &&
+                     !(found_inf.has_value() && found_inf->defined());
+    if (native_ok && grad_scale.has_value() && grad_scale->defined()) {
+        native_ok = grad_scale->device().is_privateuse1() &&
+                    index_of(grad_scale->device()) == dev_idx &&
+                    grad_scale->dtype() == DType::Float32;
+    }
+    if (native_ok) {
+        for (size_t i = 0; i < n; ++i) {
+            if (!self[i].device().is_privateuse1() || index_of(self[i].device()) != dev_idx ||
+                !grads[i].device().is_privateuse1() || index_of(grads[i].device()) != dev_idx ||
+                self[i].dtype() != dt || grads[i].dtype() != dt ||
+                !self[i].is_contiguous() || !grads[i].is_contiguous()) {
+                native_ok = false;
+                break;
+            }
+            if (has_mom) {
+                if (!momentum_buffer_list[i].defined() ||
+                    !momentum_buffer_list[i].device().is_privateuse1() ||
+                    index_of(momentum_buffer_list[i].device()) != dev_idx ||
+                    momentum_buffer_list[i].dtype() != dt ||
+                    !momentum_buffer_list[i].is_contiguous()) {
+                    native_ok = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (native_ok) {
+        auto norm_nd = [](const Tensor& t) -> Tensor {
+            return t.dim() >= 1 ? t : t.view({1});
+        };
+        std::optional<Tensor> gs_opt =
+            (grad_scale.has_value() && grad_scale->defined()) ? grad_scale : std::nullopt;
+        constexpr size_t kMaxListChunk = 48;
+        size_t pos = 0;
+        while (pos < n) {
+            std::vector<Tensor> cp, cg, cm;
+            cp.reserve(kMaxListChunk);
+            cg.reserve(kMaxListChunk);
+            if (has_mom) cm.reserve(kMaxListChunk);
+            while (pos < n && cp.size() < kMaxListChunk) {
+                if (self[pos].numel() > 0) {
+                    cp.push_back(norm_nd(self[pos]));
+                    cg.push_back(norm_nd(grads[pos]));
+                    if (has_mom) cm.push_back(norm_nd(momentum_buffer_list[pos]));
+                }
+                ++pos;
+            }
+            if (cp.empty()) continue;
+            AclArgs args;
+            const AclTensorListRef pr = args.tensor_list(cp);
+            const AclTensorListRef gr = args.tensor_list(cg);
+            const AclTensorListRef mr = has_mom ? args.tensor_list(cm) : AclTensorListRef{};
+            const AclMaybeTensorRef gsr = args.maybe_tensor(gs_opt);
+            fused_sgd_api().run(dev_idx, pr, gr, mr, gsr,
+                                static_cast<float>(weight_decay),
+                                static_cast<float>(momentum),
+                                static_cast<float>(lr),
+                                static_cast<float>(dampening),
+                                nesterov, maximize, is_first_step);
+        }
+        return;
+    }
+
+    cpu_fallback::Kernel<"_fused_sgd_", sig::_fused_sgd_>::call(
+        self, grads, momentum_buffer_list, weight_decay, momentum, lr, dampening,
+        nesterov, maximize, is_first_step, grad_scale, found_inf);
+}
+
+void fused_sgd_tensor_lr_npu_impl(
+    std::vector<Tensor> self, std::vector<Tensor> grads,
+    std::vector<Tensor> momentum_buffer_list, double weight_decay,
+    double momentum, const Tensor& lr, double dampening, bool nesterov,
+    bool maximize, bool is_first_step,
+    const std::optional<Tensor>& grad_scale,
+    const std::optional<Tensor>& found_inf) {
+    const double lr_val =
+        lr.device().is_cpu()
+            ? lr.to(DType::Float64).item().to<double>()
+            : lr.to(Device(DeviceType::CPU)).to(DType::Float64).item().to<double>();
+    fused_sgd_npu_impl(std::move(self), std::move(grads), std::move(momentum_buffer_list),
+                       weight_decay, momentum, lr_val, dampening, nesterov, maximize,
+                       is_first_step, grad_scale, found_inf);
+}
+
 } // namespace
 
 TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUFusionKernels) {
@@ -1659,6 +1773,9 @@ TENSORPLAY_LIBRARY_IMPL(PrivateUse1, NPUFusionKernels) {
     m.impl("_fused_adam_", static_cast<sig::_fused_adam_*>(&fused_adam_npu_impl));
     m.impl("_fused_adam_.tensor_lr",
            static_cast<sig::_fused_adam___tensor_lr*>(&fused_adam_tensor_lr_npu_impl));
+    m.impl("_fused_sgd_", static_cast<sig::_fused_sgd_*>(&fused_sgd_npu_impl));
+    m.impl("_fused_sgd_.tensor_lr",
+           static_cast<sig::_fused_sgd___tensor_lr*>(&fused_sgd_tensor_lr_npu_impl));
 }
 
 } // namespace npu

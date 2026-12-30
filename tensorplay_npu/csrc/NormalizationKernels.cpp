@@ -1008,6 +1008,56 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_native_kernel(
     return answers;
 }
 
+// Cache the (save_mean, save_invstd) computed during training batch_norm
+// forward so stateless batch_norm_backward skips re-running aclnnBatchNorm.
+struct BnForwardStatsEntry {
+    const void* in_ptr = nullptr;
+    std::vector<int64_t> in_shape;
+    DType dtype = DType::Float32;
+    double eps = 0.0;
+    Tensor save_mean;
+    Tensor save_invstd;
+};
+
+constexpr size_t kBnStatsCacheCap = 64;
+thread_local std::vector<BnForwardStatsEntry> t_bn_stats_cache;
+
+void bn_stats_cache_put(const Tensor& input, double eps,
+                        const Tensor& save_mean, const Tensor& save_invstd) {
+    const void* ptr = input.data_ptr();
+    for (auto& e : t_bn_stats_cache) {
+        if (e.in_ptr == ptr) {
+            e.in_shape = input.sizes().vec();
+            e.dtype = input.dtype();
+            e.eps = eps;
+            e.save_mean = save_mean;
+            e.save_invstd = save_invstd;
+            return;
+        }
+    }
+    if (t_bn_stats_cache.size() >= kBnStatsCacheCap) {
+        t_bn_stats_cache.erase(t_bn_stats_cache.begin());
+    }
+    t_bn_stats_cache.push_back(
+        {ptr, input.sizes().vec(), input.dtype(), eps, save_mean, save_invstd});
+}
+
+bool bn_stats_cache_take(const Tensor& input, double eps,
+                         Tensor& out_mean, Tensor& out_invstd) {
+    const void* ptr = input.data_ptr();
+    for (size_t i = t_bn_stats_cache.size(); i > 0; --i) {
+        auto& e = t_bn_stats_cache[i - 1];
+        if (e.in_ptr == ptr && e.dtype == input.dtype() && e.eps == eps &&
+            e.in_shape == input.sizes().vec()) {
+            out_mean = std::move(e.save_mean);
+            out_invstd = std::move(e.save_invstd);
+            t_bn_stats_cache.erase(t_bn_stats_cache.begin() + static_cast<ptrdiff_t>(i - 1));
+            return true;
+        }
+    }
+    return false;
+}
+
 Tensor batch_norm_kernel(const Tensor& input, const std::optional<Tensor>& weight,
                          const std::optional<Tensor>& bias,
                          const std::optional<Tensor>& running_mean,
@@ -1031,8 +1081,10 @@ Tensor batch_norm_kernel(const Tensor& input, const std::optional<Tensor>& weigh
         return cpu_fallback::Kernel<"batch_norm", sig::batch_norm>::call(
             input, weight, bias, running_mean, running_var, training, momentum, eps);
     }
-    return std::get<0>(
-        batch_norm_launch(input, weight, bias, running_mean, running_var, training, momentum, eps));
+    auto [out, save_mean, save_invstd] =
+        batch_norm_launch(input, weight, bias, running_mean, running_var, training, momentum, eps);
+    bn_stats_cache_put(input, eps, save_mean, save_invstd);
+    return out;
 }
 
 // -- batch normalization, training surface -----------------------------------
@@ -1275,13 +1327,18 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_kernel(
                                                  running_var, std::nullopt, std::nullopt, false,
                                                  eps, mask);
     }
-    // The batch statistics come from the forward operator itself, so their
-    // convention is exactly the one the backward operator expects.
-    auto stats = batch_norm_launch(input, weight, std::nullopt, std::nullopt, std::nullopt, true,
-                                   /*momentum=*/0.0, eps);
+    Tensor save_mean;
+    Tensor save_invstd;
+    if (!bn_stats_cache_take(input, eps, save_mean, save_invstd)) {
+        // Cache miss: recompute batch statistics from the forward operator so
+        // their convention matches what aclnnBatchNormBackward expects.
+        auto stats = batch_norm_launch(input, weight, std::nullopt, std::nullopt, std::nullopt,
+                                       true, /*momentum=*/0.0, eps);
+        save_mean = std::move(std::get<1>(stats));
+        save_invstd = std::move(std::get<2>(stats));
+    }
     return native_batch_norm_backward_kernel(grad_output, input, weight, std::nullopt,
-                                             std::nullopt, std::get<1>(stats),
-                                             std::get<2>(stats), true, eps, mask);
+                                             std::nullopt, save_mean, save_invstd, true, eps, mask);
 }
 
 // -- batch normalization, distributed backward -------------------------------

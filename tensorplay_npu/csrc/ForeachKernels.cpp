@@ -651,10 +651,45 @@ void foreach_mul_scalar_list_(TensorList self, const std::vector<Scalar>& scalar
 }
 
 TensorList foreach_mul_tensor(const TensorList& self, const Tensor& other) {
+    static const OpApi api("aclnnForeachMulScalar");
+    if (fused_list_ok(self) && other.device().is_privateuse1() &&
+        index_of(other.device()) == index_of(self.front().device()) &&
+        other.numel() == 1 && is_native_float(other.dtype()) && api.valid()) {
+        const int dev = index_of(self.front().device());
+        const DType dt = self.front().dtype();
+        Tensor s = other.dtype() == dt ? other : cast_on_device(other, dt);
+        if (!s.is_contiguous()) s = contiguous_on_device(s);
+        Tensor s1d = s.dim() == 1 ? s : s.reshape({1});
+        TensorList out = fresh_results(self);
+        run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+            const TensorList xc = slice_vec(self, off, n);
+            const TensorList oc = slice_vec(out, off, n);
+            AclArgs args;
+            api.run(dev, args.tensor_list(xc), args.tensor(s1d), args.tensor_list(oc));
+        });
+        return out;
+    }
     return map_item(self, other, [](const Tensor& t, const Tensor& o) { return t.mul(o); });
 }
 
 void foreach_mul_tensor_(TensorList self, const Tensor& other) {
+    static const OpApi api("aclnnForeachMulScalar");
+    if (fused_list_ok(self) && other.device().is_privateuse1() &&
+        index_of(other.device()) == index_of(self.front().device()) &&
+        other.numel() == 1 && is_native_float(other.dtype()) && api.valid()) {
+        const int dev = index_of(self.front().device());
+        const DType dt = self.front().dtype();
+        Tensor s = other.dtype() == dt ? other : cast_on_device(other, dt);
+        if (!s.is_contiguous()) s = contiguous_on_device(s);
+        Tensor s1d = s.dim() == 1 ? s : s.reshape({1});
+        run_foreach_chunked(self.size(), [&](size_t off, size_t n) {
+            const TensorList xc = slice_vec(self, off, n);
+            AclArgs args;
+            const AclTensorListRef xr = args.tensor_list(xc);
+            api.run(dev, xr, args.tensor(s1d), xr);
+        });
+        return;
+    }
     each_item_inplace(self, other, [](Tensor& t, const Tensor& o) { t.mul_(o); });
 }
 
